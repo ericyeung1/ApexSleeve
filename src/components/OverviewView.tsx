@@ -1,0 +1,653 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AreaSeries,
+  ColorType,
+  createChart,
+  type IChartApi,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import { RefreshCw } from 'lucide-react';
+import type { DashboardState, NetExposureStatus, Position } from '../../shared/schemas/trading';
+import {
+  formatCountdown,
+  formatPct,
+  formatPrice,
+  formatUsdt,
+  getChartPalette,
+} from '../utils/format';
+import { EmptyPanelState } from './StateViews';
+
+interface OverviewViewProps {
+  state: DashboardState;
+  onClosePosition: (sleeveId: string) => Promise<void>;
+  onSync: () => Promise<{ ok: boolean; error?: string }>;
+  onNavigateTab: (tab: 'sleeves' | 'charts' | 'risk') => void;
+}
+
+function formatExposureStatusLabel(status: NetExposureStatus): { label: string; className: string } {
+  switch (status) {
+    case 'SYNCED':
+      return { label: 'Synced', className: 'text-semantic-green' };
+    case 'PAPER_VIRTUAL':
+      return { label: 'Paper Virtual', className: 'text-accent-primary' };
+    case 'DRIFT_DETECTED':
+      return { label: 'Drift Detected', className: 'text-semantic-red' };
+    case 'MISSING_STOP':
+      return { label: 'Missing Stop', className: 'text-semantic-amber' };
+  }
+}
+
+function computeSlTpProgress(pos: Position): { pct: number; targetLabel: string } {
+  const upperTarget = pos.takeProfit ?? pos.trailingStopPrice ?? pos.entryPrice;
+  const low = Math.min(pos.stopLoss, upperTarget);
+  const high = Math.max(pos.stopLoss, upperTarget);
+  const span = high - low;
+  if (span <= 0) return { pct: 50, targetLabel: pos.takeProfit ? 'TP' : 'Trail' };
+  const raw =
+    pos.side === 'LONG'
+      ? ((pos.markPrice - pos.stopLoss) / span) * 100
+      : ((pos.stopLoss - pos.markPrice) / span) * 100;
+  return {
+    pct: Math.max(2, Math.min(98, raw)),
+    targetLabel: pos.takeProfit ? 'TP' : 'Trail',
+  };
+}
+
+export const OverviewView: React.FC<OverviewViewProps> = ({
+  state,
+  onClosePosition,
+  onSync,
+  onNavigateTab,
+}) => {
+  const { kpis, wallet, positions, sleeves, netExposures, equityHistory, config } = state;
+  const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [closingId, setClosingId] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const equityData = useMemo(() => {
+    const dedup = new Map<number, number>();
+    for (const pt of equityHistory) {
+      const sec = Math.floor(pt.timestamp / 1000);
+      dedup.set(sec, pt.totalEquity);
+    }
+    return Array.from(dedup.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
+  }, [equityHistory]);
+
+  useEffect(() => {
+    const el = chartContainerRef.current;
+    if (!el) return;
+
+    const { surfaceElevated, borderSubtle, textMuted, accentPrimary } = getChartPalette();
+
+    const chart = createChart(el, {
+      layout: {
+        background: { type: ColorType.Solid, color: surfaceElevated },
+        textColor: textMuted,
+        fontFamily: 'IBM Plex Mono, monospace',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: borderSubtle },
+        horzLines: { color: borderSubtle },
+      },
+      rightPriceScale: {
+        borderColor: borderSubtle,
+      },
+      timeScale: {
+        borderColor: borderSubtle,
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      crosshair: {
+        vertLine: { color: accentPrimary, width: 1, style: 2 },
+        horzLine: { color: accentPrimary, width: 1, style: 2 },
+      },
+      autoSize: true,
+    });
+
+    const area = chart.addSeries(AreaSeries, {
+      lineColor: accentPrimary,
+      topColor: 'rgba(59, 130, 246, 0.28)',
+      bottomColor: 'rgba(59, 130, 246, 0.02)',
+      lineWidth: 2,
+      priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+    });
+
+    if (equityData.length > 0) {
+      area.setData(equityData);
+      chart.timeScale().fitContent();
+    }
+
+    const observer = new ResizeObserver(() => {
+      chart.timeScale().fitContent();
+    });
+    observer.observe(el);
+
+    chartRef.current = chart;
+    return () => {
+      observer.disconnect();
+      chart.remove();
+      chartRef.current = null;
+    };
+  }, [equityData]);
+
+  const handleClose = async (sleeveId: string) => {
+    setClosingId(sleeveId);
+    try {
+      await onClosePosition(sleeveId);
+    } finally {
+      setClosingId(null);
+    }
+  };
+
+  const handleSyncClick = async () => {
+    setSyncing(true);
+    try {
+      await onSync();
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const enabledSleevesCount = sleeves.filter((s) => s.enabled).length;
+  const hasDriftOrMissingStop = netExposures.some(
+    (e) => e.status === 'DRIFT_DETECTED' || e.status === 'MISSING_STOP'
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* KPI Strip */}
+      <section aria-label="Portfolio performance summary">
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+            <p className="text-xs text-text-muted">Total Equity</p>
+            <p className="mt-1.5 font-mono text-lg font-semibold text-text-primary tabular-nums truncate">
+              {formatUsdt(kpis.totalEquity)}
+            </p>
+            <p className="mt-0.5 text-[11px] text-text-muted font-mono tabular-nums truncate">
+              {wallet.source === 'BYBIT_UNIFIED'
+                ? `UTA Avail ${formatUsdt(wallet.availableBalanceUsdt)}`
+                : `Base ${formatUsdt(kpis.startingEquity)}`}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+            <p className="text-xs text-text-muted">Daily PnL</p>
+            <p
+              className={`mt-1.5 font-mono text-lg font-semibold tabular-nums truncate ${
+                kpis.dailyPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+              }`}
+            >
+              {formatUsdt(kpis.dailyPnl, true)}
+            </p>
+            <p
+              className={`mt-0.5 text-[11px] font-mono tabular-nums ${
+                kpis.dailyPnlPct >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+              }`}
+            >
+              {formatPct(kpis.dailyPnlPct)} today
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+            <p className="text-xs text-text-muted">Unrealized PnL</p>
+            <p
+              className={`mt-1.5 font-mono text-lg font-semibold tabular-nums truncate ${
+                kpis.unrealizedPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+              }`}
+            >
+              {formatUsdt(kpis.unrealizedPnl, true)}
+            </p>
+            <p className="mt-0.5 text-[11px] text-text-muted font-mono tabular-nums truncate">
+              {positions.length} open · Fund {formatUsdt(kpis.cumulativeFundingUsdt, true)}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+            <p className="text-xs text-text-muted">Gross Leverage</p>
+            <p
+              className={`mt-1.5 font-mono text-lg font-semibold tabular-nums ${
+                kpis.activeGrossLeverage >= config.maxGrossLeverageCap * 0.85
+                  ? 'text-semantic-amber'
+                  : 'text-text-primary'
+              }`}
+            >
+              {kpis.activeGrossLeverage.toFixed(2)}x
+            </p>
+            <p className="mt-0.5 text-[11px] text-text-muted font-mono tabular-nums">
+              Cap {config.maxGrossLeverageCap}x · Isolated
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+            <p className="text-xs text-text-muted">Win Rate</p>
+            <p className="mt-1.5 font-mono text-lg font-semibold text-text-primary tabular-nums">
+              {kpis.winRatePct.toFixed(1)}%
+            </p>
+            <p className="mt-0.5 text-[11px] text-text-muted font-mono tabular-nums">
+              PF {kpis.profitFactor.toFixed(2)} · {kpis.totalTrades} trades
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+            <p className="text-xs text-text-muted">Next 4H Candle</p>
+            <p className="mt-1.5 font-mono text-lg font-semibold text-accent-primary tabular-nums">
+              {formatCountdown(kpis.nextCandleCloseMs, nowMs)}
+            </p>
+            <p className="mt-0.5 text-[11px] text-text-muted">
+              {enabledSleevesCount}/{sleeves.length} sleeves active
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Equity Curve */}
+      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-text-primary">Equity Curve (USDT)</h2>
+            <p className="text-xs text-text-muted">
+              Preset: {config.preset} · Risk: {config.riskPerTradePct}% / {config.maxLeverage}x max · Max DD:{' '}
+              <span className="font-mono tabular-nums text-text-secondary">-{kpis.maxDrawdownPct.toFixed(2)}%</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('charts')}
+            className="text-xs font-medium text-accent-primary hover:underline whitespace-nowrap"
+          >
+            Inspect Price Charts
+          </button>
+        </div>
+
+        <div
+          ref={chartContainerRef}
+          data-testid="overview-equity-chart"
+          className="w-full aspect-[16/9] sm:aspect-auto sm:h-[250px]"
+        />
+      </section>
+
+      {/* Live Positions — Desktop Compact Table + Mobile Stacked Cards */}
+      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-text-primary">Live Positions</h2>
+            <p className="text-xs text-text-muted">
+              Isolated margin virtual sleeves with exchange-native SL/TP protection
+            </p>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-text-muted whitespace-nowrap shrink-0">
+            {positions.length} active
+          </span>
+        </div>
+
+        {positions.length === 0 ? (
+          <EmptyPanelState
+            title="No open positions"
+            description={
+              config.botPaused
+                ? 'All sleeves are paused. Resume sleeves in Risk & Logs or Sleeves & Strategy to trade the next confirmed candle close.'
+                : 'Sleeves are monitoring confirmed 4H/12H closes for Keltner breakouts and Supertrend + EMA200 entries.'
+            }
+            actionLabel="Manage Sleeves"
+            onAction={() => onNavigateTab('sleeves')}
+          />
+        ) : (
+          <>
+            {/* Desktop table (zero horizontal scroll at 1280px & 1440px) */}
+            <div className="hidden md:block">
+              <table className="w-full table-fixed text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
+                    <th className="py-2 pr-2 w-[15%]">Sleeve</th>
+                    <th className="py-2 px-2 w-[9%]">Side</th>
+                    <th className="py-2 px-2 w-[9%] text-right">Size</th>
+                    <th className="py-2 px-2 w-[12%] text-right">Entry</th>
+                    <th className="py-2 px-2 w-[12%] text-right">Mark</th>
+                    <th className="py-2 px-2 w-[19%] text-right">SL / TP</th>
+                    <th className="py-2 px-2 w-[7%] text-right">Lev</th>
+                    <th className="py-2 px-2 w-[11%] text-right">Unreal. PnL</th>
+                    <th className="py-2 pl-2 w-[6%] text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle/70 text-xs">
+                  {positions.map((pos) => (
+                    <tr key={pos.id} className="hover:bg-surface-hover/50 transition-colors">
+                      <td className="py-2.5 pr-2 truncate">
+                        <div className="font-semibold text-text-primary truncate">{pos.symbol}</div>
+                        <div className="text-[11px] text-text-muted truncate">
+                          {pos.engine === 'KELTNER_BREAKOUT' ? 'Keltner L/S' : 'Supertrend'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 whitespace-nowrap">
+                        <span
+                          className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-semibold font-mono ${
+                            pos.side === 'LONG'
+                              ? 'bg-semantic-green-muted text-semantic-green'
+                              : 'bg-semantic-red-muted text-semantic-red'
+                          }`}
+                        >
+                          {pos.side}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary truncate">
+                        {pos.qty}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary truncate">
+                        {formatPrice(pos.symbol, pos.entryPrice)}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-primary truncate">
+                        {formatPrice(pos.symbol, pos.markPrice)}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums truncate">
+                        <span className="text-semantic-red">{formatPrice(pos.symbol, pos.stopLoss)}</span>
+                        <span className="text-text-muted mx-1">/</span>
+                        <span className="text-semantic-green">
+                          {pos.takeProfit
+                            ? formatPrice(pos.symbol, pos.takeProfit)
+                            : `T ${formatPrice(pos.symbol, pos.trailingStopPrice)}`}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
+                        {pos.leverage.toFixed(1)}x
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums truncate">
+                        <div
+                          className={
+                            pos.unrealizedPnl >= 0 ? 'text-semantic-green font-medium' : 'text-semantic-red font-medium'
+                          }
+                        >
+                          {formatUsdt(pos.unrealizedPnl, true)}
+                        </div>
+                        <div className="text-[11px] text-text-muted">
+                          {formatPct(pos.unrealizedPnlPct)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 pl-2 text-right">
+                        <button
+                          type="button"
+                          disabled={closingId === pos.sleeveId}
+                          onClick={() => handleClose(pos.sleeveId)}
+                          aria-label={`Close ${pos.symbol} ${pos.engine} position`}
+                          className="rounded border border-border-strong px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red transition-colors disabled:opacity-40"
+                        >
+                          {closingId === pos.sleeveId ? '...' : 'Close'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile stacked cards (< md) */}
+            <div className="md:hidden space-y-3">
+              {positions.map((pos) => {
+                const { pct, targetLabel } = computeSlTpProgress(pos);
+                return (
+                  <div
+                    key={pos.id}
+                    className="rounded-lg border border-border-subtle bg-surface p-3.5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-sm font-semibold text-text-primary">{pos.symbol}</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[11px] font-semibold font-mono ${
+                            pos.side === 'LONG'
+                              ? 'bg-semantic-green-muted text-semantic-green'
+                              : 'bg-semantic-red-muted text-semantic-red'
+                          }`}
+                        >
+                          {pos.side}
+                        </span>
+                        <span className="text-xs font-mono tabular-nums text-text-muted">
+                          {pos.leverage.toFixed(1)}x
+                        </span>
+                      </div>
+                      <div className="text-right font-mono tabular-nums">
+                        <div
+                          className={`text-sm font-semibold ${
+                            pos.unrealizedPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                          }`}
+                        >
+                          {formatUsdt(pos.unrealizedPnl, true)}
+                        </div>
+                        <div className="text-[11px] text-text-muted">
+                          {formatPct(pos.unrealizedPnlPct)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div>
+                        <span className="text-text-muted">Entry </span>
+                        <span className="font-mono tabular-nums text-text-secondary">
+                          {formatPrice(pos.symbol, pos.entryPrice)}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-text-muted">Mark </span>
+                        <span className="font-mono tabular-nums text-text-primary">
+                          {formatPrice(pos.symbol, pos.markPrice)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* SL -> TP progress bar */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                        <span className="text-semantic-red">
+                          SL {formatPrice(pos.symbol, pos.stopLoss)}
+                        </span>
+                        <span className="text-semantic-green">
+                          {targetLabel}{' '}
+                          {formatPrice(pos.symbol, pos.takeProfit ?? pos.trailingStopPrice)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-surface-hover overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            pos.unrealizedPnl >= 0 ? 'bg-semantic-green' : 'bg-semantic-red'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1 border-t border-border-subtle/70">
+                      <span className="text-[11px] text-text-muted truncate">
+                        {pos.engine === 'KELTNER_BREAKOUT' ? 'Engine A · Keltner' : 'Engine B · Supertrend'} · Qty {pos.qty}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={closingId === pos.sleeveId}
+                        onClick={() => handleClose(pos.sleeveId)}
+                        className="rounded-md border border-border-strong px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red min-h-[44px]"
+                      >
+                        {closingId === pos.sleeveId ? 'Closing...' : 'Close'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Net Symbol Exposure vs Virtual Sleeves (Partial TP/SL Reconciliation) */}
+      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-text-primary">
+              Net Exchange Exposure vs. Virtual Sleeves
+            </h2>
+            <p className="text-xs text-text-muted">
+              Shared-symbol Partial TP/SL protection and live Bybit One-Way net reconciliation
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={handleSyncClick}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[36px] ${
+              hasDriftOrMissingStop
+                ? 'border-semantic-amber/60 bg-semantic-amber-muted text-semantic-amber hover:opacity-90'
+                : 'border-border-strong bg-surface text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+            }`}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>{syncing ? 'Reconciling...' : 'Reconcile Now'}</span>
+          </button>
+        </div>
+
+        {/* Desktop Compact Table */}
+        <div className="hidden md:block">
+          <table className="w-full table-fixed text-left border-collapse">
+            <thead>
+              <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
+                <th className="py-2 pr-2 w-[14%]">Symbol</th>
+                <th className="py-2 px-2 w-[24%]">Virtual Sleeves (L / S)</th>
+                <th className="py-2 px-2 w-[16%] text-right">Virtual Net</th>
+                <th className="py-2 px-2 w-[16%] text-right">Exchange Pos</th>
+                <th className="py-2 px-2 w-[14%] text-right">Partial Stops</th>
+                <th className="py-2 pl-2 w-[16%] text-right">Reconciliation</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border-subtle/70 text-xs">
+              {netExposures.map((exp) => {
+                const statusMeta = formatExposureStatusLabel(exp.status);
+                return (
+                  <tr key={exp.symbol} className="hover:bg-surface-hover/50 transition-colors">
+                    <td className="py-2.5 pr-2 font-semibold text-text-primary">{exp.symbol}</td>
+                    <td className="py-2.5 px-2 font-mono tabular-nums text-text-secondary truncate">
+                      <span className="text-semantic-green">L {exp.virtualLongQty}</span>
+                      <span className="text-text-muted mx-1.5">/</span>
+                      <span className="text-semantic-red">S {exp.virtualShortQty}</span>
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-primary">
+                      {exp.virtualNetSide === 'FLAT'
+                        ? 'FLAT'
+                        : `${exp.virtualNetSide} ${exp.virtualNetQty}`}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
+                      {exp.exchangeSide === 'FLAT'
+                        ? 'FLAT'
+                        : `${exp.exchangeSide} ${exp.exchangeQty}`}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
+                      {exp.exchangeStopCount} active
+                    </td>
+                    <td className={`py-2.5 pl-2 text-right font-mono text-[11px] font-semibold ${statusMeta.className}`}>
+                      {statusMeta.label}
+                      {exp.driftQty > 0 && ` (Δ${exp.driftQty})`}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Mobile Stacked Cards */}
+        <div className="md:hidden space-y-2.5">
+          {netExposures.map((exp) => {
+            const statusMeta = formatExposureStatusLabel(exp.status);
+            return (
+              <div
+                key={exp.symbol}
+                className="rounded-md border border-border-subtle bg-surface p-3 space-y-1.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-text-primary">{exp.symbol}</span>
+                  <span className={`font-mono text-[11px] font-semibold ${statusMeta.className}`}>
+                    {statusMeta.label}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between font-mono tabular-nums text-text-secondary">
+                  <span>
+                    Net: {exp.virtualNetSide === 'FLAT' ? 'FLAT' : `${exp.virtualNetSide} ${exp.virtualNetQty}`}
+                  </span>
+                  <span>
+                    Exch: {exp.exchangeSide === 'FLAT' ? 'FLAT' : `${exp.exchangeSide} ${exp.exchangeQty}`}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-text-muted font-mono tabular-nums">
+                  <span>
+                    Sleeves L {exp.virtualLongQty} / S {exp.virtualShortQty}
+                  </span>
+                  <span>{exp.exchangeStopCount} Partial SL/TP</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Active Sleeve Status Compact Strip */}
+      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h2 className="text-sm font-semibold text-text-primary">Active Sleeve Status</h2>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('sleeves')}
+            className="text-xs font-medium text-accent-primary hover:underline"
+          >
+            Configure Sleeves
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {sleeves.map((s) => (
+            <div
+              key={s.id}
+              className="rounded-md border border-border-subtle bg-surface px-3 py-2.5 flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-text-primary truncate">{s.symbol}</span>
+                  <span className="text-[11px] text-text-muted">· {s.timeframe}</span>
+                </div>
+                <p className="text-[11px] text-text-muted truncate mt-0.5">
+                  {s.engine === 'KELTNER_BREAKOUT' ? 'Keltner L/S' : 'Supertrend + EMA200'}
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p
+                  className={`text-[11px] font-mono font-semibold ${
+                    !s.enabled
+                      ? 'text-text-muted'
+                      : s.currentSide === 'LONG'
+                        ? 'text-semantic-green'
+                        : s.currentSide === 'SHORT'
+                          ? 'text-semantic-red'
+                          : s.lockoutDirection
+                            ? 'text-semantic-amber'
+                            : 'text-text-secondary'
+                  }`}
+                >
+                  {!s.enabled
+                    ? 'PAUSED'
+                    : s.currentSide ?? (s.lockoutDirection ? `LOCK ${s.lockoutDirection}` : 'FLAT')}
+                </p>
+                <p className="text-[11px] font-mono tabular-nums text-text-muted mt-0.5">
+                  {formatUsdt(s.allocatedEquity)}
+                </p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};

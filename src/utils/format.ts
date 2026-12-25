@@ -1,0 +1,71 @@
+import type { TradingSymbol } from '../../shared/schemas/trading';
+
+export function formatUsdt(value: number, showSign: boolean = false): string {
+  const abs = Math.abs(value);
+  const formatted = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (value < 0) return `-$${formatted}`;
+  if (showSign && value > 0) return `+$${formatted}`;
+  return `$${formatted}`;
+}
+
+export function formatPrice(symbol: TradingSymbol, price: number | null): string {
+  if (price === null || !Number.isFinite(price)) return '—';
+  if (symbol === 'DOGEUSDT') return price.toFixed(5);
+  if (symbol === 'SOLUSDT' || symbol === 'ETHUSDT') return price.toFixed(2);
+  return price.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+export function formatPct(value: number, showSign: boolean = true): string {
+  const sign = showSign && value > 0 ? '+' : '';
+  return `${sign}${value.toFixed(2)}%`;
+}
+
+export function formatCountdown(targetMs: number, nowMs: number): string {
+  const diff = Math.max(0, targetMs - nowMs);
+  const totalSec = Math.floor(diff / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatShortTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleTimeString('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function formatDateTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export function readCssToken(varName: string): string {
+  if (typeof window === 'undefined') return '';
+  return getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+}
+
+export function getChartPalette() {
+  return {
+    surfaceElevated: readCssToken('--surface-elevated'),
+    borderSubtle: readCssToken('--border-subtle'),
+    textMuted: readCssToken('--text-muted'),
+    accentPrimary: readCssToken('--accent-primary'),
+    semanticGreen: readCssToken('--semantic-green'),
+    semanticRed: readCssToken('--semantic-red'),
+    semanticAmber: readCssToken('--semantic-amber'),
+  };
+}

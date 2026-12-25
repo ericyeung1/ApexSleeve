@@ -1,0 +1,6 @@
+{
+  "name": "ApexSleeve — Bybit V5 Multi-Sleeve Trading Bot",
+  "description": "Containerized Bybit V5 USDT Perpetual auto-trading bot with isolated-sleeve Keltner & Supertrend engines, real-time WebSocket dashboard, and PWA mobile control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

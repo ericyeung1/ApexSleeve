@@ -1,0 +1,422 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  CandlestickSeries,
+  ColorType,
+  createChart,
+  createSeriesMarkers,
+  LineSeries,
+  LineStyle,
+  type SeriesMarker,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import type {
+  ChartPayload,
+  DashboardState,
+  Timeframe,
+  TradingSymbol,
+} from '../../shared/schemas/trading';
+import { formatPrice, getChartPalette } from '../utils/format';
+import { ErrorRetryBanner } from './StateViews';
+
+const SYMBOLS: TradingSymbol[] = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'];
+
+interface ChartsViewProps {
+  state: DashboardState;
+}
+
+export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
+  const [symbol, setSymbol] = useState<TradingSymbol>('BTCUSDT');
+  const [timeframe, setTimeframe] = useState<Timeframe>(state.config.btcTimeframeOverride);
+  const [payload, setPayload] = useState<ChartPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [showKeltner, setShowKeltner] = useState(true);
+  const [showSupertrend, setShowSupertrend] = useState(true);
+  const [showEma200, setShowEma200] = useState(true);
+  const [showLevels, setShowLevels] = useState(true);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const effectiveTf: Timeframe = symbol === 'BTCUSDT' ? timeframe : '4H';
+
+  const loadChart = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/candles/${symbol}?timeframe=${effectiveTf}`);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch chart data (${res.status})`);
+      }
+      const data = (await res.json()) as ChartPayload;
+      setPayload(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load candles');
+    } finally {
+      setLoading(false);
+    }
+  }, [symbol, effectiveTf]);
+
+  useEffect(() => {
+    void loadChart();
+  }, [loadChart]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !payload || payload.candles.length === 0) return;
+
+    const {
+      surfaceElevated,
+      borderSubtle,
+      textMuted,
+      accentPrimary,
+      semanticGreen,
+      semanticRed,
+      semanticAmber,
+    } = getChartPalette();
+
+    const precision = symbol === 'DOGEUSDT' ? 5 : symbol === 'BTCUSDT' ? 1 : 2;
+    const minMove = symbol === 'DOGEUSDT' ? 0.00001 : symbol === 'BTCUSDT' ? 0.1 : 0.01;
+
+    const chart = createChart(el, {
+      layout: {
+        background: { type: ColorType.Solid, color: surfaceElevated },
+        textColor: textMuted,
+        fontFamily: 'IBM Plex Mono, monospace',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: borderSubtle },
+        horzLines: { color: borderSubtle },
+      },
+      rightPriceScale: {
+        borderColor: borderSubtle,
+      },
+      timeScale: {
+        borderColor: borderSubtle,
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      autoSize: true,
+    });
+
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: semanticGreen,
+      downColor: semanticRed,
+      borderVisible: false,
+      wickUpColor: semanticGreen,
+      wickDownColor: semanticRed,
+      priceFormat: { type: 'price', precision, minMove },
+    });
+
+    const candleData = payload.candles.map((c) => ({
+      time: Math.floor(c.openTime / 1000) as UTCTimestamp,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+    }));
+    candleSeries.setData(candleData);
+
+    // Indicator Overlays
+    if (showKeltner) {
+      const upperData = payload.indicators
+        .filter((i) => i.keltnerUpper !== null)
+        .map((i) => ({
+          time: Math.floor(i.timestamp / 1000) as UTCTimestamp,
+          value: i.keltnerUpper as number,
+        }));
+      const midData = payload.indicators
+        .filter((i) => i.ema20 !== null)
+        .map((i) => ({
+          time: Math.floor(i.timestamp / 1000) as UTCTimestamp,
+          value: i.ema20 as number,
+        }));
+      const lowerData = payload.indicators
+        .filter((i) => i.keltnerLower !== null)
+        .map((i) => ({
+          time: Math.floor(i.timestamp / 1000) as UTCTimestamp,
+          value: i.keltnerLower as number,
+        }));
+
+      const upperLine = chart.addSeries(LineSeries, {
+        color: accentPrimary,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const midLine = chart.addSeries(LineSeries, {
+        color: accentPrimary,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const lowerLine = chart.addSeries(LineSeries, {
+        color: accentPrimary,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      upperLine.setData(upperData);
+      midLine.setData(midData);
+      lowerLine.setData(lowerData);
+    }
+
+    if (showSupertrend) {
+      const stData = payload.indicators
+        .filter((i) => i.supertrendValue !== null)
+        .map((i) => ({
+          time: Math.floor(i.timestamp / 1000) as UTCTimestamp,
+          value: i.supertrendValue as number,
+          color: i.supertrendDir === 1 ? semanticGreen : semanticRed,
+        }));
+      const stLine = chart.addSeries(LineSeries, {
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      stLine.setData(stData);
+    }
+
+    if (showEma200) {
+      const e200Data = payload.indicators
+        .filter((i) => i.ema200 !== null)
+        .map((i) => ({
+          time: Math.floor(i.timestamp / 1000) as UTCTimestamp,
+          value: i.ema200 as number,
+        }));
+      const e200Line = chart.addSeries(LineSeries, {
+        color: semanticAmber,
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      e200Line.setData(e200Data);
+    }
+
+    // Active Entry / SL / TP Horizontal Lines
+    if (showLevels) {
+      for (const pos of payload.activePositions) {
+        const prefix = pos.engine === 'KELTNER_BREAKOUT' ? 'KLT' : 'ST';
+        candleSeries.createPriceLine({
+          price: pos.entryPrice,
+          color: accentPrimary,
+          lineWidth: 1,
+          lineStyle: LineStyle.Solid,
+          axisLabelVisible: true,
+          title: `${prefix} ${pos.side} Entry`,
+        });
+        candleSeries.createPriceLine({
+          price: pos.stopLoss,
+          color: semanticRed,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `${prefix} SL`,
+        });
+        if (pos.takeProfit !== null) {
+          candleSeries.createPriceLine({
+            price: pos.takeProfit,
+            color: semanticGreen,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `${prefix} TP`,
+          });
+        } else if (pos.trailingStopPrice !== null) {
+          candleSeries.createPriceLine({
+            price: pos.trailingStopPrice,
+            color: semanticAmber,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `${prefix} Trail`,
+          });
+        }
+      }
+    }
+
+    // Historical Trade Entry/Exit Markers
+    const candleTimes = new Set(candleData.map((c) => c.time));
+    const snapTime = (ms: number): UTCTimestamp => {
+      const intervalSec = effectiveTf === '12H' ? 43200 : 14400;
+      const bucket = (Math.floor(ms / 1000 / intervalSec) * intervalSec) as UTCTimestamp;
+      if (candleTimes.has(bucket)) return bucket;
+      return candleData[candleData.length - 1].time;
+    };
+
+    const markers: SeriesMarker<Time>[] = [];
+    for (const t of payload.trades.slice(0, 20)) {
+      markers.push({
+        time: snapTime(t.openedAt),
+        position: t.side === 'LONG' ? 'belowBar' : 'aboveBar',
+        color: t.side === 'LONG' ? semanticGreen : semanticRed,
+        shape: t.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+        text: `${t.side === 'LONG' ? 'L' : 'S'}`,
+      });
+    }
+    markers.sort((a, b) => Number(a.time) - Number(b.time));
+    if (markers.length > 0) {
+      createSeriesMarkers(candleSeries, markers);
+    }
+
+    chart.timeScale().fitContent();
+
+    return () => {
+      chart.remove();
+    };
+  }, [payload, symbol, effectiveTf, showKeltner, showSupertrend, showEma200, showLevels]);
+
+  const latestInd = payload?.indicators.at(-1);
+  const ticker = state.tickers[symbol];
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Symbol Tabs */}
+          <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Chart symbol">
+            {SYMBOLS.map((sym) => (
+              <button
+                key={sym}
+                type="button"
+                role="tab"
+                aria-selected={symbol === sym}
+                onClick={() => setSymbol(sym)}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold font-mono transition-colors min-h-[40px] whitespace-nowrap ${
+                  symbol === sym
+                    ? 'bg-accent-primary text-text-primary'
+                    : 'border border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
+                }`}
+              >
+                {sym.replace('USDT', '')}
+              </button>
+            ))}
+
+            {symbol === 'BTCUSDT' && (
+              <div className="flex items-center gap-1 ml-1 pl-2 border-l border-border-subtle">
+                {(['4H', '12H'] as Timeframe[]).map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => setTimeframe(tf)}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors min-h-[40px] ${
+                      timeframe === tf
+                        ? 'bg-surface-hover text-text-primary border border-border-strong'
+                        : 'text-text-muted hover:text-text-primary'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Overlay toggles */}
+          <div className="flex items-center gap-3 flex-wrap text-xs text-text-secondary">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={showKeltner}
+                onChange={(e) => setShowKeltner(e.target.checked)}
+                className="accent-accent-primary"
+              />
+              <span>Keltner(20, 2x)</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={showSupertrend}
+                onChange={(e) => setShowSupertrend(e.target.checked)}
+                className="accent-accent-primary"
+              />
+              <span>Supertrend(14, 4)</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={showEma200}
+                onChange={(e) => setShowEma200(e.target.checked)}
+                className="accent-accent-primary"
+              />
+              <span>EMA(200)</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={showLevels}
+                onChange={(e) => setShowLevels(e.target.checked)}
+                className="accent-accent-primary"
+              />
+              <span>SL / TP</span>
+            </label>
+          </div>
+        </div>
+
+        {/* Live Symbol Readout Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 rounded-md border border-border-subtle bg-surface p-3 text-xs font-mono tabular-nums">
+          <div>
+            <span className="block text-[11px] font-sans text-text-muted">Live Mark</span>
+            <span className="text-text-primary font-semibold">
+              {formatPrice(symbol, ticker?.price ?? null)}
+            </span>
+          </div>
+          <div>
+            <span className="block text-[11px] font-sans text-text-muted">EMA(20)</span>
+            <span className="text-accent-primary">{formatPrice(symbol, latestInd?.ema20 ?? null)}</span>
+          </div>
+          <div>
+            <span className="block text-[11px] font-sans text-text-muted">Keltner Bands</span>
+            <span className="text-text-secondary">
+              {formatPrice(symbol, latestInd?.keltnerLower ?? null)} –{' '}
+              {formatPrice(symbol, latestInd?.keltnerUpper ?? null)}
+            </span>
+          </div>
+          <div>
+            <span className="block text-[11px] font-sans text-text-muted">ATR(14)</span>
+            <span className="text-text-secondary">{formatPrice(symbol, latestInd?.atr14 ?? null)}</span>
+          </div>
+          <div>
+            <span className="block text-[11px] font-sans text-text-muted">Supertrend</span>
+            <span
+              className={
+                latestInd?.supertrendDir === 1
+                  ? 'text-semantic-green'
+                  : latestInd?.supertrendDir === -1
+                    ? 'text-semantic-red'
+                    : 'text-text-muted'
+              }
+            >
+              {formatPrice(symbol, latestInd?.supertrendValue ?? null)}
+            </span>
+          </div>
+          <div>
+            <span className="block text-[11px] font-sans text-text-muted">EMA(200)</span>
+            <span className="text-semantic-amber">{formatPrice(symbol, latestInd?.ema200 ?? null)}</span>
+          </div>
+        </div>
+
+        {error ? (
+          <ErrorRetryBanner message={error} onRetry={loadChart} />
+        ) : (
+          <div className="relative">
+            {loading && (
+              <div className="absolute inset-0 z-10 flex items-center justify-center rounded-md bg-surface-elevated/80 text-xs text-text-muted">
+                Loading {symbol} {effectiveTf} candles...
+              </div>
+            )}
+            <div
+              ref={containerRef}
+              data-testid="strategy-price-chart"
+              className="w-full aspect-[4/3] sm:aspect-auto sm:h-[430px]"
+            />
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

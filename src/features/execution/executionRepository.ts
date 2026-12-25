@@ -1,0 +1,872 @@
+import type Database from 'better-sqlite3';
+import type {
+  EngineType,
+  ExitReason,
+  FillRecord,
+  FundingEvent,
+  OrderMode,
+  OrderRecord,
+  OrderStatus,
+  Position,
+  PositionSide,
+  SignalDirection,
+  SleeveState,
+  Timeframe,
+  TradeRecord,
+  TradingSymbol,
+  WalletSnapshot,
+} from '../../../shared/schemas/trading';
+
+interface SleeveRow {
+  id: string;
+  symbol: TradingSymbol;
+  engine: EngineType;
+  timeframe: Timeframe;
+  enabled: number;
+  allocated_equity: number;
+  realized_pnl: number;
+  current_side: PositionSide | null;
+  raw_signal: number;
+  lockout_direction: PositionSide | null;
+  lockout_reason: ExitReason | null;
+  ema20: number | null;
+  atr14: number | null;
+  keltner_upper: number | null;
+  keltner_lower: number | null;
+  supertrend_value: number | null;
+  supertrend_dir: number;
+  ema200: number | null;
+  last_evaluated_close_time: number | null;
+}
+
+interface PositionRow {
+  id: string;
+  sleeve_id: string;
+  symbol: TradingSymbol;
+  engine: EngineType;
+  side: PositionSide;
+  qty: number;
+  entry_price: number;
+  mark_price: number;
+  stop_loss: number;
+  take_profit: number | null;
+  trailing_stop_price: number | null;
+  leverage: number;
+  notional_usdt: number;
+  margin_usdt: number;
+  sl_distance_pct: number;
+  exchange_order_id: string;
+  opened_at: number;
+}
+
+interface OrderRow {
+  id: string;
+  sleeve_id: string;
+  symbol: TradingSymbol;
+  side: PositionSide;
+  order_type: OrderMode;
+  qty: number;
+  filled_qty: number;
+  remaining_qty: number;
+  price: number | null;
+  avg_fill_price: number | null;
+  stop_loss: number | null;
+  take_profit: number | null;
+  tpsl_mode: string;
+  stop_order_type: string | null;
+  reduce_only: number;
+  status: OrderStatus;
+  exchange_order_id: string | null;
+  order_link_id: string;
+  expires_at: number | null;
+  benchmark_price: number | null;
+  slippage_bps: number | null;
+  slippage_usdt: number | null;
+  chase_attempts: number;
+  slice_index: number | null;
+  slice_total: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface FillRow {
+  id: string;
+  order_id: string;
+  sleeve_id: string;
+  symbol: TradingSymbol;
+  side: PositionSide;
+  qty: number;
+  fill_price: number;
+  benchmark_price: number | null;
+  slippage_bps: number | null;
+  slippage_usdt: number | null;
+  fee_usdt: number;
+  is_maker: number;
+  algo_type: OrderMode;
+  chase_attempts: number;
+  filled_at: number;
+}
+
+interface FundingEventRow {
+  id: string;
+  exec_id: string;
+  symbol: TradingSymbol;
+  side: PositionSide;
+  position_qty: number;
+  funding_rate: number;
+  fee_usdt: number;
+  allocated_sleeves_json: string;
+  timestamp: number;
+}
+
+interface WalletSnapshotRow {
+  source: string;
+  total_equity_usdt: number;
+  available_balance_usdt: number;
+  total_margin_balance_usdt: number;
+  cumulative_funding_usdt: number;
+  updated_at: number;
+}
+
+interface TradeRow {
+  id: string;
+  sleeve_id: string;
+  symbol: TradingSymbol;
+  engine: EngineType;
+  side: PositionSide;
+  qty: number;
+  entry_price: number;
+  exit_price: number;
+  stop_loss: number;
+  take_profit: number | null;
+  r_multiple: number;
+  gross_pnl: number;
+  fees: number;
+  net_pnl: number;
+  exit_reason: ExitReason;
+  order_type: OrderMode;
+  opened_at: number;
+  closed_at: number;
+}
+
+function clampSignal(v: number): SignalDirection {
+  if (v > 0) return 1;
+  if (v < 0) return -1;
+  return 0;
+}
+
+export class ExecutionRepository {
+  constructor(private readonly db: Database.Database) {}
+
+  public getSleeves(): SleeveState[] {
+    const rows = this.db.prepare('SELECT * FROM sleeves ORDER BY symbol ASC, engine ASC').all() as SleeveRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      symbol: row.symbol,
+      engine: row.engine,
+      timeframe: row.timeframe,
+      enabled: row.enabled === 1,
+      allocatedEquity: row.allocated_equity,
+      realizedPnl: row.realized_pnl,
+      unrealizedPnl: 0,
+      currentSide: row.current_side,
+      rawSignal: clampSignal(row.raw_signal),
+      lockoutDirection: row.lockout_direction,
+      lockoutReason: row.lockout_reason,
+      ema20: row.ema20,
+      atr14: row.atr14,
+      keltnerUpper: row.keltner_upper,
+      keltnerLower: row.keltner_lower,
+      supertrendValue: row.supertrend_value,
+      supertrendDir: clampSignal(row.supertrend_dir),
+      ema200: row.ema200,
+      lastEvaluatedCloseTime: row.last_evaluated_close_time,
+    }));
+  }
+
+  public getSleeveById(id: string): SleeveState | null {
+    const row = this.db.prepare('SELECT * FROM sleeves WHERE id = ?').get(id) as SleeveRow | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      symbol: row.symbol,
+      engine: row.engine,
+      timeframe: row.timeframe,
+      enabled: row.enabled === 1,
+      allocatedEquity: row.allocated_equity,
+      realizedPnl: row.realized_pnl,
+      unrealizedPnl: 0,
+      currentSide: row.current_side,
+      rawSignal: clampSignal(row.raw_signal),
+      lockoutDirection: row.lockout_direction,
+      lockoutReason: row.lockout_reason,
+      ema20: row.ema20,
+      atr14: row.atr14,
+      keltnerUpper: row.keltner_upper,
+      keltnerLower: row.keltner_lower,
+      supertrendValue: row.supertrend_value,
+      supertrendDir: clampSignal(row.supertrend_dir),
+      ema200: row.ema200,
+      lastEvaluatedCloseTime: row.last_evaluated_close_time,
+    };
+  }
+
+  public replaceSleeves(sleeves: readonly SleeveState[]): void {
+    const del = this.db.prepare('DELETE FROM sleeves');
+    const ins = this.db.prepare(`
+      INSERT INTO sleeves (
+        id, symbol, engine, timeframe, enabled, allocated_equity, realized_pnl,
+        current_side, raw_signal, lockout_direction, lockout_reason,
+        ema20, atr14, keltner_upper, keltner_lower, supertrend_value, supertrend_dir,
+        ema200, last_evaluated_close_time
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const tx = this.db.transaction(() => {
+      del.run();
+      for (const s of sleeves) {
+        ins.run(
+          s.id,
+          s.symbol,
+          s.engine,
+          s.timeframe,
+          s.enabled ? 1 : 0,
+          s.allocatedEquity,
+          s.realizedPnl,
+          s.currentSide,
+          s.rawSignal,
+          s.lockoutDirection,
+          s.lockoutReason,
+          s.ema20,
+          s.atr14,
+          s.keltnerUpper,
+          s.keltnerLower,
+          s.supertrendValue,
+          s.supertrendDir,
+          s.ema200,
+          s.lastEvaluatedCloseTime
+        );
+      }
+    });
+    tx();
+  }
+
+  public updateSleeve(sleeve: SleeveState): void {
+    this.db
+      .prepare(`
+        UPDATE sleeves SET
+          timeframe = ?,
+          enabled = ?,
+          allocated_equity = ?,
+          realized_pnl = ?,
+          current_side = ?,
+          raw_signal = ?,
+          lockout_direction = ?,
+          lockout_reason = ?,
+          ema20 = ?,
+          atr14 = ?,
+          keltner_upper = ?,
+          keltner_lower = ?,
+          supertrend_value = ?,
+          supertrend_dir = ?,
+          ema200 = ?,
+          last_evaluated_close_time = ?
+        WHERE id = ?
+      `)
+      .run(
+        sleeve.timeframe,
+        sleeve.enabled ? 1 : 0,
+        sleeve.allocatedEquity,
+        sleeve.realizedPnl,
+        sleeve.currentSide,
+        sleeve.rawSignal,
+        sleeve.lockoutDirection,
+        sleeve.lockoutReason,
+        sleeve.ema20,
+        sleeve.atr14,
+        sleeve.keltnerUpper,
+        sleeve.keltnerLower,
+        sleeve.supertrendValue,
+        sleeve.supertrendDir,
+        sleeve.ema200,
+        sleeve.lastEvaluatedCloseTime,
+        sleeve.id
+      );
+  }
+
+  public setAllSleevesEnabled(enabled: boolean): number {
+    const info = this.db.prepare('UPDATE sleeves SET enabled = ?').run(enabled ? 1 : 0);
+    return info.changes;
+  }
+
+  public getPositions(priceLookup?: (symbol: TradingSymbol) => number): Position[] {
+    const rows = this.db.prepare('SELECT * FROM positions ORDER BY opened_at DESC').all() as PositionRow[];
+    return rows.map((row) => {
+      const mark = priceLookup ? priceLookup(row.symbol) : row.mark_price;
+      const diff = row.side === 'LONG' ? mark - row.entry_price : row.entry_price - mark;
+      const unrealizedPnl = Number((diff * row.qty).toFixed(2));
+      const unrealizedPnlPct =
+        row.margin_usdt > 0 ? Number(((unrealizedPnl / row.margin_usdt) * 100).toFixed(2)) : 0;
+
+      return {
+        id: row.id,
+        sleeveId: row.sleeve_id,
+        symbol: row.symbol,
+        engine: row.engine,
+        side: row.side,
+        qty: row.qty,
+        entryPrice: row.entry_price,
+        markPrice: mark,
+        stopLoss: row.stop_loss,
+        takeProfit: row.take_profit,
+        trailingStopPrice: row.trailing_stop_price,
+        leverage: row.leverage,
+        notionalUsdt: row.notional_usdt,
+        marginUsdt: row.margin_usdt,
+        unrealizedPnl,
+        unrealizedPnlPct,
+        slDistancePct: row.sl_distance_pct,
+        exchangeOrderId: row.exchange_order_id,
+        openedAt: row.opened_at,
+      };
+    });
+  }
+
+  public getPositionBySleeveId(sleeveId: string): Position | null {
+    const row = this.db
+      .prepare('SELECT * FROM positions WHERE sleeve_id = ?')
+      .get(sleeveId) as PositionRow | undefined;
+    if (!row) return null;
+    const diff = row.side === 'LONG' ? row.mark_price - row.entry_price : row.entry_price - row.mark_price;
+    const unrealizedPnl = Number((diff * row.qty).toFixed(2));
+    const unrealizedPnlPct =
+      row.margin_usdt > 0 ? Number(((unrealizedPnl / row.margin_usdt) * 100).toFixed(2)) : 0;
+    return {
+      id: row.id,
+      sleeveId: row.sleeve_id,
+      symbol: row.symbol,
+      engine: row.engine,
+      side: row.side,
+      qty: row.qty,
+      entryPrice: row.entry_price,
+      markPrice: row.mark_price,
+      stopLoss: row.stop_loss,
+      takeProfit: row.take_profit,
+      trailingStopPrice: row.trailing_stop_price,
+      leverage: row.leverage,
+      notionalUsdt: row.notional_usdt,
+      marginUsdt: row.margin_usdt,
+      unrealizedPnl,
+      unrealizedPnlPct,
+      slDistancePct: row.sl_distance_pct,
+      exchangeOrderId: row.exchange_order_id,
+      openedAt: row.opened_at,
+    };
+  }
+
+  public upsertPosition(pos: Position): void {
+    this.db
+      .prepare(`
+        INSERT INTO positions (
+          id, sleeve_id, symbol, engine, side, qty, entry_price, mark_price,
+          stop_loss, take_profit, trailing_stop_price, leverage, notional_usdt,
+          margin_usdt, sl_distance_pct, exchange_order_id, opened_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(sleeve_id) DO UPDATE SET
+          qty = excluded.qty,
+          entry_price = excluded.entry_price,
+          mark_price = excluded.mark_price,
+          stop_loss = excluded.stop_loss,
+          take_profit = excluded.take_profit,
+          trailing_stop_price = excluded.trailing_stop_price,
+          leverage = excluded.leverage,
+          notional_usdt = excluded.notional_usdt,
+          margin_usdt = excluded.margin_usdt,
+          exchange_order_id = excluded.exchange_order_id
+      `)
+      .run(
+        pos.id,
+        pos.sleeveId,
+        pos.symbol,
+        pos.engine,
+        pos.side,
+        pos.qty,
+        pos.entryPrice,
+        pos.markPrice,
+        pos.stopLoss,
+        pos.takeProfit,
+        pos.trailingStopPrice,
+        pos.leverage,
+        pos.notionalUsdt,
+        pos.marginUsdt,
+        pos.slDistancePct,
+        pos.exchangeOrderId,
+        pos.openedAt
+      );
+  }
+
+  public deletePositionBySleeveId(sleeveId: string): void {
+    this.db.prepare('DELETE FROM positions WHERE sleeve_id = ?').run(sleeveId);
+  }
+
+  public clearAllPositions(): void {
+    this.db.prepare('DELETE FROM positions').run();
+  }
+
+  public recordOrder(order: {
+    id: string;
+    sleeveId: string;
+    symbol: TradingSymbol;
+    side: PositionSide;
+    orderType: OrderMode;
+    qty: number;
+    filledQty?: number;
+    remainingQty?: number;
+    price: number | null;
+    avgFillPrice?: number | null;
+    stopLoss: number | null;
+    takeProfit: number | null;
+    tpslMode?: 'PARTIAL' | 'FULL';
+    stopOrderType?: string | null;
+    reduceOnly: boolean;
+    status: OrderStatus;
+    exchangeOrderId: string;
+    orderLinkId?: string;
+    expiresAt?: number | null;
+    benchmarkPrice?: number | null;
+    slippageBps?: number | null;
+    slippageUsdt?: number | null;
+    chaseAttempts?: number;
+    sliceIndex?: number | null;
+    sliceTotal?: number | null;
+    timestamp: number;
+  }): void {
+    const filledQty = order.filledQty ?? (order.status === 'FILLED' ? order.qty : 0);
+    const remainingQty = order.remainingQty ?? Math.max(0, Number((order.qty - filledQty).toFixed(8)));
+    const avgFillPrice = order.avgFillPrice ?? (order.status === 'FILLED' ? order.price : null);
+
+    this.db
+      .prepare(`
+        INSERT INTO orders (
+          id, sleeve_id, symbol, side, order_type, qty, filled_qty, remaining_qty,
+          price, avg_fill_price, stop_loss, take_profit, tpsl_mode, stop_order_type,
+          reduce_only, status, exchange_order_id, order_link_id, expires_at,
+          benchmark_price, slippage_bps, slippage_usdt, chase_attempts, slice_index, slice_total,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        order.id,
+        order.sleeveId,
+        order.symbol,
+        order.side,
+        order.orderType,
+        order.qty,
+        filledQty,
+        remainingQty,
+        order.price,
+        avgFillPrice,
+        order.stopLoss,
+        order.takeProfit,
+        order.tpslMode ?? 'PARTIAL',
+        order.stopOrderType ?? null,
+        order.reduceOnly ? 1 : 0,
+        order.status,
+        order.exchangeOrderId,
+        order.orderLinkId ?? order.id.slice(0, 32),
+        order.expiresAt ?? null,
+        order.benchmarkPrice ?? null,
+        order.slippageBps ?? null,
+        order.slippageUsdt ?? null,
+        order.chaseAttempts ?? 0,
+        order.sliceIndex ?? null,
+        order.sliceTotal ?? null,
+        order.timestamp,
+        order.timestamp
+      );
+  }
+
+  public updateOrderState(
+    id: string,
+    patch: {
+      status?: OrderStatus;
+      filledQty?: number;
+      remainingQty?: number;
+      price?: number | null;
+      avgFillPrice?: number | null;
+      exchangeOrderId?: string;
+      stopOrderType?: string | null;
+      benchmarkPrice?: number | null;
+      slippageBps?: number | null;
+      slippageUsdt?: number | null;
+      chaseAttempts?: number;
+    }
+  ): void {
+    const current = this.getOrderById(id);
+    if (!current) return;
+    this.db
+      .prepare(`
+        UPDATE orders SET
+          status = ?,
+          filled_qty = ?,
+          remaining_qty = ?,
+          price = ?,
+          avg_fill_price = ?,
+          exchange_order_id = ?,
+          stop_order_type = ?,
+          benchmark_price = ?,
+          slippage_bps = ?,
+          slippage_usdt = ?,
+          chase_attempts = ?,
+          updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        patch.status ?? current.status,
+        patch.filledQty ?? current.filledQty,
+        patch.remainingQty ?? current.remainingQty,
+        patch.price !== undefined ? patch.price : current.price,
+        patch.avgFillPrice !== undefined ? patch.avgFillPrice : current.avgFillPrice,
+        patch.exchangeOrderId ?? current.exchangeOrderId,
+        patch.stopOrderType !== undefined ? patch.stopOrderType : current.stopOrderType,
+        patch.benchmarkPrice !== undefined ? patch.benchmarkPrice : current.benchmarkPrice,
+        patch.slippageBps !== undefined ? patch.slippageBps : current.slippageBps,
+        patch.slippageUsdt !== undefined ? patch.slippageUsdt : current.slippageUsdt,
+        patch.chaseAttempts !== undefined ? patch.chaseAttempts : current.chaseAttempts,
+        Date.now(),
+        id
+      );
+  }
+
+  private mapOrderRow(row: OrderRow): OrderRecord {
+    return {
+      id: row.id,
+      sleeveId: row.sleeve_id,
+      symbol: row.symbol,
+      side: row.side,
+      orderType: row.order_type,
+      qty: row.qty,
+      filledQty: row.filled_qty,
+      remainingQty: row.remaining_qty,
+      price: row.price,
+      avgFillPrice: row.avg_fill_price,
+      stopLoss: row.stop_loss,
+      takeProfit: row.take_profit,
+      tpslMode: row.tpsl_mode === 'FULL' ? 'FULL' : 'PARTIAL',
+      stopOrderType: row.stop_order_type,
+      reduceOnly: row.reduce_only === 1,
+      status: row.status,
+      exchangeOrderId: row.exchange_order_id ?? '',
+      orderLinkId: row.order_link_id ?? '',
+      expiresAt: row.expires_at,
+      benchmarkPrice: row.benchmark_price ?? null,
+      slippageBps: row.slippage_bps ?? null,
+      slippageUsdt: row.slippage_usdt ?? null,
+      chaseAttempts: row.chase_attempts ?? 0,
+      sliceIndex: row.slice_index ?? null,
+      sliceTotal: row.slice_total ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public getOrderById(id: string): OrderRecord | null {
+    const row = this.db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as
+      | OrderRow
+      | undefined;
+    return row ? this.mapOrderRow(row) : null;
+  }
+
+  public getOrderByExchangeOrLinkId(
+    exchangeOrderId: string,
+    orderLinkId?: string
+  ): OrderRecord | null {
+    if (exchangeOrderId) {
+      const byEx = this.db
+        .prepare('SELECT * FROM orders WHERE exchange_order_id = ? LIMIT 1')
+        .get(exchangeOrderId) as OrderRow | undefined;
+      if (byEx) return this.mapOrderRow(byEx);
+    }
+    if (orderLinkId) {
+      const byLink = this.db
+        .prepare('SELECT * FROM orders WHERE order_link_id = ? LIMIT 1')
+        .get(orderLinkId) as OrderRow | undefined;
+      if (byLink) return this.mapOrderRow(byLink);
+    }
+    return null;
+  }
+
+  public getRecentOrders(limit: number = 80): OrderRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as OrderRow[];
+    return rows.map((r) => this.mapOrderRow(r));
+  }
+
+  public cancelOpenOrdersInDb(): number {
+    const info = this.db
+      .prepare(
+        "UPDATE orders SET status = 'CANCELLED', remaining_qty = 0, updated_at = ? WHERE status IN ('OPEN', 'PENDING', 'PARTIALLY_FILLED')"
+      )
+      .run(Date.now());
+    return info.changes;
+  }
+
+  public hasExecId(execId: string): boolean {
+    if (!execId) return false;
+    const fillRow = this.db
+      .prepare('SELECT 1 as found FROM fills WHERE exec_id = ? LIMIT 1')
+      .get(execId) as { found: number } | undefined;
+    if (fillRow) return true;
+    const fundingRow = this.db
+      .prepare('SELECT 1 as found FROM funding_events WHERE exec_id = ? LIMIT 1')
+      .get(execId) as { found: number } | undefined;
+    return Boolean(fundingRow);
+  }
+
+  public recordFill(fill: {
+    id: string;
+    execId?: string | null;
+    orderId: string;
+    sleeveId: string;
+    symbol: TradingSymbol;
+    side: PositionSide;
+    qty: number;
+    fillPrice: number;
+    benchmarkPrice?: number | null;
+    slippageBps?: number | null;
+    slippageUsdt?: number | null;
+    feeUsdt: number;
+    isMaker: boolean;
+    algoType?: OrderMode;
+    chaseAttempts?: number;
+    filledAt: number;
+  }): boolean {
+    if (fill.execId && this.hasExecId(fill.execId)) {
+      return false;
+    }
+    this.db
+      .prepare(`
+        INSERT INTO fills (
+          id, exec_id, order_id, sleeve_id, symbol, side, qty, fill_price,
+          benchmark_price, slippage_bps, slippage_usdt, fee_usdt, is_maker,
+          algo_type, chase_attempts, filled_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        fill.id,
+        fill.execId ?? null,
+        fill.orderId,
+        fill.sleeveId,
+        fill.symbol,
+        fill.side,
+        fill.qty,
+        fill.fillPrice,
+        fill.benchmarkPrice ?? null,
+        fill.slippageBps ?? null,
+        fill.slippageUsdt ?? null,
+        fill.feeUsdt,
+        fill.isMaker ? 1 : 0,
+        fill.algoType ?? (fill.isMaker ? 'POST_ONLY_LIMIT' : 'MARKET'),
+        fill.chaseAttempts ?? 0,
+        fill.filledAt
+      );
+    return true;
+  }
+
+  public getRecentFills(limit: number = 120): FillRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM fills ORDER BY filled_at DESC LIMIT ?')
+      .all(limit) as FillRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      orderId: row.order_id,
+      sleeveId: row.sleeve_id,
+      symbol: row.symbol,
+      side: row.side,
+      qty: row.qty,
+      fillPrice: row.fill_price,
+      benchmarkPrice: row.benchmark_price ?? null,
+      slippageBps: row.slippage_bps ?? null,
+      slippageUsdt: row.slippage_usdt ?? null,
+      feeUsdt: row.fee_usdt,
+      isMaker: row.is_maker === 1,
+      algoType: row.algo_type ?? (row.is_maker === 1 ? 'POST_ONLY_LIMIT' : 'MARKET'),
+      chaseAttempts: row.chase_attempts ?? 0,
+      filledAt: row.filled_at,
+    }));
+  }
+
+  public recordFundingEvent(event: FundingEvent): boolean {
+    if (this.hasExecId(event.execId)) {
+      return false;
+    }
+    this.db
+      .prepare(`
+        INSERT INTO funding_events (
+          id, exec_id, symbol, side, position_qty, funding_rate, fee_usdt, allocated_sleeves_json, timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        event.id,
+        event.execId,
+        event.symbol,
+        event.side,
+        event.positionQty,
+        event.fundingRate,
+        event.feeUsdt,
+        JSON.stringify(event.allocatedSleeves),
+        event.timestamp
+      );
+    return true;
+  }
+
+  public getFundingEvents(limit: number = 100): FundingEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM funding_events ORDER BY timestamp DESC LIMIT ?')
+      .all(limit) as FundingEventRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      execId: row.exec_id,
+      symbol: row.symbol,
+      side: row.side,
+      positionQty: row.position_qty,
+      fundingRate: row.funding_rate,
+      feeUsdt: row.fee_usdt,
+      allocatedSleeves: JSON.parse(row.allocated_sleeves_json) as Array<{
+        sleeveId: string;
+        feeUsdt: number;
+      }>,
+      timestamp: row.timestamp,
+    }));
+  }
+
+  public getCumulativeFundingUsdt(): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(SUM(fee_usdt), 0) as total FROM funding_events')
+      .get() as { total: number };
+    return Number((row.total ?? 0).toFixed(4));
+  }
+
+  public saveWalletSnapshot(snapshot: WalletSnapshot): void {
+    this.db
+      .prepare(`
+        INSERT INTO wallet_snapshots (
+          id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt, cumulative_funding_usdt, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          source = excluded.source,
+          total_equity_usdt = excluded.total_equity_usdt,
+          available_balance_usdt = excluded.available_balance_usdt,
+          total_margin_balance_usdt = excluded.total_margin_balance_usdt,
+          cumulative_funding_usdt = excluded.cumulative_funding_usdt,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        snapshot.source,
+        snapshot.totalEquityUsdt,
+        snapshot.availableBalanceUsdt,
+        snapshot.totalMarginBalanceUsdt,
+        snapshot.cumulativeFundingUsdt,
+        snapshot.updatedAt
+      );
+  }
+
+  public getWalletSnapshot(): WalletSnapshot | null {
+    const row = this.db
+      .prepare('SELECT * FROM wallet_snapshots WHERE id = 1')
+      .get() as WalletSnapshotRow | undefined;
+    if (!row) return null;
+    return {
+      source: row.source === 'BYBIT_UNIFIED' ? 'BYBIT_UNIFIED' : 'PAPER_LEDGER',
+      totalEquityUsdt: row.total_equity_usdt,
+      availableBalanceUsdt: row.available_balance_usdt,
+      totalMarginBalanceUsdt: row.total_margin_balance_usdt,
+      cumulativeFundingUsdt: row.cumulative_funding_usdt,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public insertTrade(trade: TradeRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO trades (
+          id, sleeve_id, symbol, engine, side, qty, entry_price, exit_price,
+          stop_loss, take_profit, r_multiple, gross_pnl, fees, net_pnl,
+          exit_reason, order_type, opened_at, closed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        trade.id,
+        trade.sleeveId,
+        trade.symbol,
+        trade.engine,
+        trade.side,
+        trade.qty,
+        trade.entryPrice,
+        trade.exitPrice,
+        trade.stopLoss,
+        trade.takeProfit,
+        trade.rMultiple,
+        trade.grossPnl,
+        trade.fees,
+        trade.netPnl,
+        trade.exitReason,
+        trade.orderType,
+        trade.openedAt,
+        trade.closedAt
+      );
+  }
+
+  public getTrades(filters?: {
+    symbol?: TradingSymbol;
+    side?: PositionSide;
+    limit?: number;
+  }): TradeRecord[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (filters?.symbol) {
+      clauses.push('symbol = ?');
+      params.push(filters.symbol);
+    }
+    if (filters?.side) {
+      clauses.push('side = ?');
+      params.push(filters.side);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filters?.limit ?? 200;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM trades ${where} ORDER BY closed_at DESC LIMIT ?`)
+      .all(...params) as TradeRow[];
+
+    return rows.map((row) => ({
+      id: row.id,
+      sleeveId: row.sleeve_id,
+      symbol: row.symbol,
+      engine: row.engine,
+      side: row.side,
+      qty: row.qty,
+      entryPrice: row.entry_price,
+      exitPrice: row.exit_price,
+      stopLoss: row.stop_loss,
+      takeProfit: row.take_profit,
+      rMultiple: row.r_multiple,
+      grossPnl: row.gross_pnl,
+      fees: row.fees,
+      netPnl: row.net_pnl,
+      exitReason: row.exit_reason,
+      orderType: row.order_type,
+      openedAt: row.opened_at,
+      closedAt: row.closed_at,
+    }));
+  }
+
+  public getTradeCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM trades').get() as { cnt: number };
+    return row.cnt;
+  }
+}
