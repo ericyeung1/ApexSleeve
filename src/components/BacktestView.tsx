@@ -130,6 +130,8 @@ export const BacktestView: React.FC = () => {
   const [subTab, setSubTab] = useState<SubTab>('runs');
   const [overview, setOverview] = useState<BacktestOverview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [scanNotice, setScanNotice] = useState<{ type: 'ok' | 'warn'; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -143,33 +145,59 @@ export const BacktestView: React.FC = () => {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
 
-  const fetchOverview = useCallback(async () => {
-    setLoading(true);
+  const fetchOverview = useCallback(async (isManualScan = false) => {
+    if (isManualScan) {
+      setScanning(true);
+      setScanNotice(null);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const res = await fetch('/api/backtests/overview');
+      const res = isManualScan
+        ? await fetch('/api/backtests/scan', { method: 'POST', cache: 'no-store' })
+        : await fetch('/api/backtests/overview', { cache: 'no-store' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as BacktestOverview;
+      const data = (await res.json()) as BacktestOverview & { sync_warning?: string };
       setOverview(data);
-      if (!selectedRunId && data.runs.length > 0) {
-        setSelectedRunId(data.runs[0].run_id);
-      }
-      if (!selectedReportFile && data.reports.length > 0) {
+      setSelectedRunId((prev) => prev ?? (data.runs[0]?.run_id ?? null));
+      setSelectedReportFile((prev) => {
+        if (prev) return prev;
         const preferred =
           data.reports.find((r) => r.filename === 'final_verified_audit.json') ??
           data.reports[0];
-        setSelectedReportFile(preferred.filename);
+        return preferred?.filename ?? null;
+      });
+      if (isManualScan) {
+        const ts = new Date(data.last_scanned_at).toLocaleTimeString();
+        if (data.sync_warning) {
+          setScanNotice({
+            type: 'warn',
+            text: `Scanned ${ts} (${data.runs.length} runs, ${data.reports.length} reports) — ${data.sync_warning}`,
+          });
+        } else {
+          setScanNotice({
+            type: 'ok',
+            text: `Scanned at ${ts} — ${data.runs.length} runs, ${data.reports.length} reports`,
+          });
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load backtest overview');
+      const msg = err instanceof Error ? err.message : 'Failed to load backtest overview';
+      if (isManualScan) {
+        setScanNotice({ type: 'warn', text: `Scan failed: ${msg}` });
+      } else {
+        setError(msg);
+      }
     } finally {
       setLoading(false);
+      setScanning(false);
     }
-  }, [selectedRunId, selectedReportFile]);
+  }, []);
 
   useEffect(() => {
-    void fetchOverview();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    void fetchOverview(false);
+  }, [fetchOverview]);
 
   useEffect(() => {
     if (!selectedRunId) {
@@ -269,7 +297,7 @@ export const BacktestView: React.FC = () => {
   }
 
   if (error && !overview) {
-    return <ErrorRetryBanner title="Backtest API error" message={error} onRetry={fetchOverview} />;
+    return <ErrorRetryBanner title="Backtest API error" message={error} onRetry={() => void fetchOverview(false)} />;
   }
 
   if (overview && (!overview.configured || !overview.exists)) {
@@ -333,14 +361,28 @@ export const BacktestView: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => void fetchOverview()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors"
+            disabled={scanning}
+            onClick={() => void fetchOverview(true)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors disabled:opacity-60"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Rescan
+            <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+            {scanning ? 'Scanning...' : 'Scan'}
           </button>
         </div>
       </div>
+
+      {scanNotice && (
+        <div
+          role="status"
+          className={`rounded-lg border px-3 py-2 text-xs font-mono ${
+            scanNotice.type === 'ok'
+              ? 'border-semantic-green/40 bg-semantic-green-muted text-semantic-green'
+              : 'border-semantic-amber/40 bg-semantic-amber-muted text-semantic-amber'
+          }`}
+        >
+          {scanNotice.text}
+        </div>
+      )}
 
       {/* Runs Tab */}
       {subTab === 'runs' && (

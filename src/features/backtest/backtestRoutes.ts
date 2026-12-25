@@ -1,11 +1,36 @@
 import { Router } from 'express';
+import { env } from '../../config/env';
 import type { BacktestService } from './backtestService';
 
 export function createBacktestRoutes(backtestService: BacktestService): Router {
   const router = Router();
 
   router.get('/backtests/overview', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json(backtestService.getOverview());
+  });
+
+  router.post('/backtests/scan', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let syncNote: string | undefined;
+    if (env.BACKTEST_SYNC_URL) {
+      try {
+        const resp = await fetch(env.BACKTEST_SYNC_URL, {
+          method: 'POST',
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!resp.ok) {
+          syncNote = `Host sync returned HTTP ${resp.status}`;
+        }
+      } catch (err) {
+        syncNote =
+          err instanceof Error
+            ? `Host sync unreachable: ${err.message}`
+            : 'Host sync unreachable';
+      }
+    }
+    const overview = backtestService.getOverview();
+    res.json(syncNote ? { ...overview, sync_warning: syncNote } : overview);
   });
 
   router.get('/backtests/runs/:runId', (req, res) => {

@@ -188,10 +188,24 @@ function prettifyTitle(filename: string): string {
 }
 
 export class BacktestService {
-  private readonly resultsDir: string;
+  private readonly rawResultsDir: string;
 
   constructor(resultsDir: string) {
-    this.resultsDir = resultsDir.trim();
+    this.rawResultsDir = resultsDir.trim();
+  }
+
+  private get resultsDir(): string {
+    if (!this.rawResultsDir) return '';
+    // Allow pointing either directly at `results/` or at the parent `Backtest/` folder.
+    const nestedResults = path.join(this.rawResultsDir, 'results');
+    try {
+      if (fs.existsSync(nestedResults) && fs.statSync(nestedResults).isDirectory()) {
+        return nestedResults;
+      }
+    } catch {
+      // Fall back to raw path
+    }
+    return this.rawResultsDir;
   }
 
   private resolveSafe(segments: string[]): string | null {
