@@ -5,6 +5,7 @@ import {
   CandlestickChart,
   ChevronLeft,
   ChevronRight,
+  FlaskConical,
   Layers,
   LayoutDashboard,
   Lock,
@@ -17,7 +18,7 @@ import type { AuthStatus, DashboardState, OrderMode } from '../../shared/schemas
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { formatPct, formatUsdt } from '../utils/format';
 
-export type NavTabId = 'overview' | 'sleeves' | 'charts' | 'trades' | 'ai-desk' | 'risk';
+export type NavTabId = 'overview' | 'sleeves' | 'charts' | 'trades' | 'backtests' | 'ai-desk' | 'risk';
 
 interface NavItem {
   id: NavTabId;
@@ -31,6 +32,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'sleeves', label: 'Sleeves & Strategy', mobileLabel: 'Sleeves', icon: Layers },
   { id: 'charts', label: 'Charts', mobileLabel: 'Charts', icon: CandlestickChart },
   { id: 'trades', label: 'Trades & Analytics', mobileLabel: 'Trades', icon: BarChart3 },
+  { id: 'backtests', label: 'Backtests', mobileLabel: 'Backtest', icon: FlaskConical },
   { id: 'ai-desk', label: 'AI Desk', mobileLabel: 'AI Desk', icon: Bot },
   { id: 'risk', label: 'Risk & System Logs', mobileLabel: 'Risk', icon: ShieldAlert },
 ];
@@ -283,7 +285,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
         aria-label="Mobile bottom navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-border-subtle bg-surface-elevated/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-6 h-14">
+        <div className="grid grid-cols-7 h-14">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import type { TradingMode, UpdateBotConfigInput } from '../shared/schemas/trading';
 import { AiDeskView } from './components/AiDeskView';
 import { AuthModal } from './components/AuthModal';
+import { BacktestView } from './components/BacktestView';
 import { ChartsView } from './components/ChartsView';
 import { KillSwitchModal } from './components/KillSwitchModal';
 import { LayoutShell, type NavTabId } from './components/LayoutShell';
@@ -134,6 +135,8 @@ export default function App() {
               onCancelOrder={handleCancelOrder}
             />
           )}
+
+          {activeTab === 'backtests' && <BacktestView />}
 
           {activeTab === 'ai-desk' && (
             <AiDeskView

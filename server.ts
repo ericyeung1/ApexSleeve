@@ -10,6 +10,8 @@ import { AlertService } from './src/features/alerts/alertService';
 import { MultiAgentDeskService } from './src/features/agents/agentDeskService';
 import { AgentRepository } from './src/features/agents/agentRepository';
 import { createAgentRoutes } from './src/features/agents/agentRoutes';
+import { createBacktestRoutes } from './src/features/backtest/backtestRoutes';
+import { BacktestService } from './src/features/backtest/backtestService';
 import { ExecutionRepository } from './src/features/execution/executionRepository';
 import { ExecutionService } from './src/features/execution/executionService';
 import { BybitV5Client } from './src/features/market-data/bybitClient';
@@ -181,6 +183,7 @@ async function startServer(): Promise<void> {
     execRepo,
     marketData
   );
+  const backtestService = new BacktestService(env.BACKTEST_RESULTS_DIR);
   agentDesk.setStateChangeListener(broadcastFullState);
   portfolio.attachAgentDeskSummary(() => ({
     agentRuns: agentDesk.getRecentRuns(12),
@@ -225,6 +228,7 @@ async function startServer(): Promise<void> {
       auth: authService,
     })
   );
+  app.use('/api', createBacktestRoutes(backtestService));
 
   const server = http.createServer(app);
   wsServer = new WebSocketServer({ noServer: true });

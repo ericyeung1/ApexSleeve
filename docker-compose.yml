@@ -13,8 +13,10 @@ services:
       NODE_ENV: production
       PORT: "3000"
       SQLITE_PATH: /app/data/trading_bot.db
+      BACKTEST_RESULTS_DIR: /app/backtest-results
     volumes:
       - bot_sqlite_data:/app/data
+      - backtest_results_data:/app/backtest-results
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/health"]
       interval: 30s
@@ -24,4 +26,6 @@ services:
 
 volumes:
   bot_sqlite_data:
+    driver: local
+  backtest_results_data:
     driver: local
