@@ -21,6 +21,7 @@ import { StrategyRepository } from '../strategy-engine/strategyRepository';
 import { LabDataService, timeframeToMs } from './labDataService';
 import { LabRepository, type LabFundingRate } from './labRepository';
 import { runIsolatedLabBacktest } from './labRunner';
+import { computeLabTradeSummary } from './labTradeSummary';
 
 function makeSyntheticTrendCandles(params: {
   symbol: TradingSymbol;
@@ -843,5 +844,174 @@ test('Strategy Lab parity: DYNAMIC_TOP_N listingTimeBySymbol avoids false mid-li
 
   db.close();
 });
+
+test('Strategy Lab: computeLabTradeSummary computes accurate trade, streak, side, and exit-reason metrics', () => {
+  const empty = computeLabTradeSummary([]);
+  assert.equal(empty.totalTrades, 0);
+  assert.equal(empty.medianR, null);
+  assert.deepEqual(empty.exitReasons, []);
+
+  const hourMs = 3600 * 1000;
+  const t0 = Date.UTC(2025, 0, 1);
+  const summary = computeLabTradeSummary([
+    {
+      side: 'LONG',
+      exitReason: 'TAKE_PROFIT',
+      entryTime: t0,
+      exitTime: t0 + 24 * hourMs,
+      grossPnl: 320,
+      feesUsdt: 15,
+      fundingUsdt: -5,
+      netPnl: 300,
+      pnlPctEquity: 3.0,
+      rMultiple: 2.0,
+    },
+    {
+      side: 'SHORT',
+      exitReason: 'TAKE_PROFIT',
+      entryTime: t0 + 24 * hourMs,
+      exitTime: t0 + 48 * hourMs,
+      grossPnl: 210,
+      feesUsdt: 10,
+      fundingUsdt: 0,
+      netPnl: 200,
+      pnlPctEquity: 2.0,
+      rMultiple: 1.5,
+    },
+    {
+      side: 'SHORT',
+      exitReason: 'STOP_LOSS',
+      entryTime: t0 + 48 * hourMs,
+      exitTime: t0 + 60 * hourMs,
+      grossPnl: -90,
+      feesUsdt: 10,
+      fundingUsdt: 0,
+      netPnl: -100,
+      pnlPctEquity: -1.0,
+      rMultiple: -1.0,
+    },
+    {
+      side: 'LONG',
+      exitReason: 'STOP_LOSS',
+      entryTime: t0 + 60 * hourMs,
+      exitTime: t0 + 96 * hourMs,
+      grossPnl: -195,
+      feesUsdt: 10,
+      fundingUsdt: 5,
+      netPnl: -200,
+      pnlPctEquity: -2.0,
+      rMultiple: -1.5,
+    },
+  ]);
+
+  assert.equal(summary.totalTrades, 4);
+  assert.equal(summary.winCount, 2);
+  assert.equal(summary.lossCount, 2);
+  assert.equal(summary.breakevenCount, 0);
+  assert.equal(summary.grossPnlUsdt, 245);
+  assert.equal(summary.feesUsdt, 45);
+  assert.equal(summary.fundingUsdt, 0);
+  assert.equal(summary.netPnlUsdt, 200);
+  assert.equal(summary.avgWinUsdt, 250);
+  assert.equal(summary.avgLossUsdt, -150);
+  assert.equal(summary.expectancyUsdt, 50);
+  assert.equal(summary.avgR, 0.25);
+  assert.equal(summary.medianR, 0.25);
+  assert.equal(summary.payoffRatio, 1.67);
+  assert.equal(summary.bestTradeUsdt, 300);
+  assert.equal(summary.worstTradeUsdt, -200);
+  assert.equal(summary.avgHoldHours, 24);
+  assert.equal(summary.maxWinStreak, 2);
+  assert.equal(summary.maxLossStreak, 2);
+  assert.equal(summary.longStats.count, 2);
+  assert.equal(summary.longStats.netPnlUsdt, 100);
+  assert.equal(summary.shortStats.count, 2);
+  assert.equal(summary.shortStats.netPnlUsdt, 100);
+  assert.equal(summary.exitReasons.length, 2);
+  assert.deepEqual(
+    summary.exitReasons.map((r) => r.reason),
+    ['STOP_LOSS', 'TAKE_PROFIT']
+  );
+});
+
+test('Strategy Lab: LabRepository.getRunDetail returns distinct paginated pages and tradeSummary', () => {
+  const db = openDatabase(':memory:');
+  const repo = new LabRepository(db);
+  const runId = 'lab-pagination-test';
+
+  repo.createRun({
+    id: runId,
+    name: 'Pagination Test Run',
+    strategyId: null,
+    sourceType: 'PRESET',
+    preset: 'D34_ST34_ISO1Pct',
+    timeframe: '1D',
+    config: makeBaseConfig({ timeframe: '1D', symbols: ['BTCUSDT'] }),
+  });
+
+  const baseTs = Date.UTC(2025, 0, 1);
+  const trades = Array.from({ length: 120 }, (_, i) => {
+    const isWin = i % 3 !== 0;
+    const netPnl = isWin ? 150 : -75;
+    const side: 'LONG' | 'SHORT' = i % 2 === 0 ? 'LONG' : 'SHORT';
+    const exitReason: 'TAKE_PROFIT' | 'STOP_LOSS' = isWin ? 'TAKE_PROFIT' : 'STOP_LOSS';
+    return {
+      id: `tr-${String(i + 1).padStart(4, '0')}`,
+      runId,
+      symbol: (i % 2 === 0 ? 'BTCUSDT' : 'ETHUSDT') as TradingSymbol,
+      engine: 'DONCHIAN_SUPERTREND' as const,
+      side,
+      qty: 1,
+      entryPrice: 100,
+      exitPrice: isWin ? 115 : 92.5,
+      entryTime: baseTs + Math.floor(i / 2) * 86_400_000,
+      exitTime: baseTs + (Math.floor(i / 2) + 1) * 86_400_000, // intentional duplicate timestamps to test tie-breaker
+      stopLoss: 92,
+      exitReason,
+      unitIndex: 1,
+      grossPnl: netPnl + 5,
+      feesUsdt: 5,
+      fundingUsdt: 0,
+      netPnl,
+      pnlPctEquity: netPnl / 250,
+      rMultiple: isWin ? 1.5 : -0.75,
+    };
+  });
+  repo.insertTrades(trades);
+
+  const page1 = repo.getRunDetail(runId, 1, 50);
+  const page2 = repo.getRunDetail(runId, 2, 50);
+  const page3 = repo.getRunDetail(runId, 3, 50);
+  const clampedPage = repo.getRunDetail(runId, 99, 50);
+
+  assert.ok(page1 && page2 && page3 && clampedPage);
+  assert.equal(page1.totalTradesCount, 120);
+  assert.equal(page1.tradesPage, 1);
+  assert.equal(page1.trades.length, 50);
+  assert.equal(page2.tradesPage, 2);
+  assert.equal(page2.trades.length, 50);
+  assert.equal(page3.tradesPage, 3);
+  assert.equal(page3.trades.length, 20);
+  assert.equal(clampedPage.tradesPage, 3);
+  assert.equal(clampedPage.trades.length, 20);
+
+  // Every trade across pages 1..3 must be unique and cover all 120 trades
+  const seenIds = new Set([
+    ...page1.trades.map((t) => t.id),
+    ...page2.trades.map((t) => t.id),
+    ...page3.trades.map((t) => t.id),
+  ]);
+  assert.equal(seenIds.size, 120);
+
+  // Verify tradeSummary is attached and accurate
+  assert.ok(page1.tradeSummary);
+  assert.equal(page1.tradeSummary.totalTrades, 120);
+  assert.equal(page1.tradeSummary.winCount, 80);
+  assert.equal(page1.tradeSummary.lossCount, 40);
+  assert.equal(page1.tradeSummary.netPnlUsdt, 80 * 150 - 40 * 75);
+
+  db.close();
+});
+
 
 

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import {
   parseAndValidateStrategySpec,
   type StrategySpec,
@@ -502,9 +502,12 @@ export function createStrategyLabRoutes(deps: {
 
   router.get('/lab/runs/:id', (req, res) => {
     const id = String(req.params.id ?? '').trim();
-    const page = Number(req.query.page ?? 1) || 1;
-    const pageSize = Number(req.query.pageSize ?? 50) || 50;
-    const detail = repo.getRunDetail(id, page, pageSize);
+    const rawPage = req.query.page ?? req.query.tradesPage ?? 1;
+    const rawPageSize = req.query.pageSize ?? req.query.tradesPageSize ?? 50;
+    const page = Number(rawPage) || 1;
+    const pageSize = Number(rawPageSize) || 50;
+    const includeTradeSummary = String(req.query.includeSummary ?? 'true') !== 'false';
+    const detail = repo.getRunDetail(id, page, pageSize, { includeTradeSummary });
     if (!detail) {
       res.status(404).json({ error: `Strategy Lab run "${id}" not found` });
       return;
@@ -529,7 +532,7 @@ export function createStrategyLabRoutes(deps: {
     });
   });
 
-  router.get('/lab/runs/:id/trades.csv', (req, res) => {
+  const handleExportTradesCsv = (req: Request, res: Response) => {
     const id = String(req.params.id ?? '').trim();
     const summary = repo.getRunSummary(id);
     if (!summary) {
@@ -587,7 +590,10 @@ export function createStrategyLabRoutes(deps: {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(csv);
-  });
+  };
+
+  router.get('/lab/runs/:id/trades.csv', handleExportTradesCsv);
+  router.get('/lab/runs/:id/export-trades.csv', handleExportTradesCsv);
 
   router.get('/lab/runs/:id/export-spec', (req, res) => {
     const id = String(req.params.id ?? '').trim();

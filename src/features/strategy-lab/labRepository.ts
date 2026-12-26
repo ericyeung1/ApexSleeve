@@ -24,6 +24,7 @@ import {
   LabRunMetricsSchema,
   SUPPORTED_TRADING_SYMBOLS,
 } from '../../../shared/schemas/trading';
+import { computeLabTradeSummary, type LabTradeSummaryInput } from './labTradeSummary';
 
 export interface LabCandle extends Candle {
   quoteVolume: number;
@@ -657,32 +658,86 @@ export class LabRepository {
     return row ? mapRunSummary(row) : null;
   }
 
-  public getRunDetail(id: string, page: number = 1, pageSize: number = 50): LabRunDetail | null {
+  public getRunDetail(
+    id: string,
+    page: number = 1,
+    pageSize: number = 50,
+    options?: { includeTradeSummary?: boolean }
+  ): LabRunDetail | null {
     const row = this.db
       .prepare('SELECT * FROM lab_runs WHERE id = ?')
       .get(id) as LabRunRow | undefined;
     if (!row) return null;
 
-    const safePage = Math.max(1, Math.floor(page));
-    const safePageSize = Math.max(1, Math.min(250, Math.floor(pageSize)));
-    const offset = (safePage - 1) * safePageSize;
+    const safePageSize = Math.max(1, Math.min(250, Math.floor(Number.isFinite(pageSize) ? pageSize : 50)));
 
     const countRow = this.db
       .prepare('SELECT COUNT(*) AS total FROM lab_trades WHERE run_id = ?')
       .get(id) as { total: number };
     const totalTradesCount = countRow?.total ?? 0;
 
+    const maxPages = Math.max(1, Math.ceil(totalTradesCount / safePageSize));
+    const requestedPage = Math.max(1, Math.floor(Number.isFinite(page) ? page : 1));
+    const safePage = Math.min(requestedPage, maxPages);
+    const offset = (safePage - 1) * safePageSize;
+
     const tradeRows = this.db
       .prepare(
         `SELECT * FROM lab_trades
          WHERE run_id = ?
-         ORDER BY exit_time DESC, entry_time DESC
+         ORDER BY exit_time DESC, entry_time DESC, id DESC
          LIMIT ? OFFSET ?`
       )
       .all(id, safePageSize, offset) as LabTradeRow[];
 
     const summary = mapRunSummary(row);
     const equityCurve = parseJsonSafe<BacktestEquityPoint[]>(row.equity_curve_json) ?? [];
+
+    let tradeSummary = undefined;
+    if (options?.includeTradeSummary !== false) {
+      const statsRows = this.db
+        .prepare(
+          `SELECT
+             side,
+             exit_reason,
+             entry_time,
+             exit_time,
+             gross_pnl,
+             fees_usdt,
+             funding_usdt,
+             net_pnl,
+             pnl_pct_equity,
+             r_multiple
+           FROM lab_trades
+           WHERE run_id = ?
+           ORDER BY exit_time ASC, entry_time ASC, id ASC`
+        )
+        .all(id) as Array<{
+          side: PositionSide;
+          exit_reason: LabExitReason;
+          entry_time: number;
+          exit_time: number;
+          gross_pnl: number;
+          fees_usdt: number;
+          funding_usdt: number;
+          net_pnl: number;
+          pnl_pct_equity: number;
+          r_multiple: number;
+        }>;
+      const summaryInputs: LabTradeSummaryInput[] = statsRows.map((r) => ({
+        side: r.side,
+        exitReason: r.exit_reason,
+        entryTime: r.entry_time,
+        exitTime: r.exit_time,
+        grossPnl: r.gross_pnl,
+        feesUsdt: r.fees_usdt,
+        fundingUsdt: r.funding_usdt,
+        netPnl: r.net_pnl,
+        pnlPctEquity: r.pnl_pct_equity,
+        rMultiple: r.r_multiple,
+      }));
+      tradeSummary = computeLabTradeSummary(summaryInputs);
+    }
 
     return {
       ...summary,
@@ -692,6 +747,7 @@ export class LabRepository {
       totalTradesCount,
       tradesPage: safePage,
       tradesPageSize: safePageSize,
+      ...(tradeSummary ? { tradeSummary } : {}),
     };
   }
 

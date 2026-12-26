@@ -1134,6 +1134,51 @@ export const LabRunSummarySchema = z.object({
 });
 export type LabRunSummary = z.infer<typeof LabRunSummarySchema>;
 
+export const LabExitReasonStatSchema = z.object({
+  reason: LabExitReasonSchema,
+  count: z.number().int().nonnegative(),
+  winCount: z.number().int().nonnegative(),
+  netPnlUsdt: z.number(),
+});
+export type LabExitReasonStat = z.infer<typeof LabExitReasonStatSchema>;
+
+export const LabSideStatSchema = z.object({
+  count: z.number().int().nonnegative(),
+  winCount: z.number().int().nonnegative(),
+  winRatePct: z.number(),
+  netPnlUsdt: z.number(),
+  avgR: z.number(),
+});
+export type LabSideStat = z.infer<typeof LabSideStatSchema>;
+
+export const LabTradeSummarySchema = z.object({
+  totalTrades: z.number().int().nonnegative(),
+  winCount: z.number().int().nonnegative(),
+  lossCount: z.number().int().nonnegative(),
+  breakevenCount: z.number().int().nonnegative(),
+  grossPnlUsdt: z.number(),
+  feesUsdt: z.number(),
+  fundingUsdt: z.number(),
+  netPnlUsdt: z.number(),
+  avgWinUsdt: z.number(),
+  avgLossUsdt: z.number(),
+  expectancyUsdt: z.number(),
+  avgR: z.number(),
+  medianR: z.number().nullable().optional(),
+  payoffRatio: z.number(),
+  bestTradeUsdt: z.number(),
+  worstTradeUsdt: z.number(),
+  bestTradePct: z.number(),
+  worstTradePct: z.number(),
+  avgHoldHours: z.number(),
+  maxWinStreak: z.number().int().nonnegative(),
+  maxLossStreak: z.number().int().nonnegative(),
+  longStats: LabSideStatSchema,
+  shortStats: LabSideStatSchema,
+  exitReasons: z.array(LabExitReasonStatSchema),
+});
+export type LabTradeSummary = z.infer<typeof LabTradeSummarySchema>;
+
 export const LabRunDetailSchema = LabRunSummarySchema.extend({
   strategySpecJson: z.string().nullable(),
   equityCurve: z.array(BacktestEquityPointSchema),
@@ -1141,6 +1186,7 @@ export const LabRunDetailSchema = LabRunSummarySchema.extend({
   totalTradesCount: z.number().int(),
   tradesPage: z.number().int(),
   tradesPageSize: z.number().int(),
+  tradeSummary: LabTradeSummarySchema.optional(),
 });
 export type LabRunDetail = z.infer<typeof LabRunDetailSchema>;
 

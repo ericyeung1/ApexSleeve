@@ -6,7 +6,6 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import {
-  AlertTriangle,
   BookmarkPlus,
   Database,
   Download,
@@ -40,7 +39,7 @@ import {
   type TradingSymbol,
 } from '../../shared/schemas/trading';
 import type { MutationResult } from '../hooks/useTradingSocket';
-import { formatPct, formatUsdt, getChartPalette } from '../utils/format';
+import { formatPct, getChartPalette } from '../utils/format';
 import {
   applySpecToSetupDraft,
   createDefaultSetupDraft,
@@ -48,6 +47,7 @@ import {
   summarizeCoverageForTimeframe,
   type StrategySetupDraft,
 } from '../utils/strategySetup';
+import { LabRunAnalyticsSection } from './LabRunAnalyticsSection';
 import { StrategyLabDeployModal } from './StrategyLabDeployModal';
 import { StrategySetupForm } from './StrategySetupForm';
 
@@ -90,11 +90,6 @@ function formatDateShort(ts: number | null): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
-function formatDateTimeShort(ts: number): string {
-  const iso = new Date(ts).toISOString();
-  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
-}
-
 function toDateInputValue(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
@@ -109,11 +104,6 @@ function dateInputToUtcEnd(val: string): number | null {
   if (!val.trim()) return null;
   const ms = Date.parse(`${val.trim()}T23:59:59.999Z`);
   return Number.isFinite(ms) ? ms : null;
-}
-
-function formatPf(pf: number): string {
-  if (!Number.isFinite(pf) || pf >= 99) return '99+';
-  return pf.toFixed(2);
 }
 
 export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
@@ -178,6 +168,8 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
   const [selectedDetail, setSelectedDetail] = useState<LabRunDetail | null>(null);
   const [detailNotices, setDetailNotices] = useState<string[]>([]);
   const [tradesPage, setTradesPage] = useState<number>(1);
+  const [tradesPageSize, setTradesPageSize] = useState<number>(50);
+  const [loadingTradesPage, setLoadingTradesPage] = useState<boolean>(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [compareDetails, setCompareDetails] = useState<LabRunDetail[]>([]);
 
@@ -191,6 +183,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const prevSyncingRef = useRef(false);
+  const detailFetchSeqRef = useRef(0);
 
   const syncedSymbolsForDraftTf = useMemo(
     () => summarizeCoverageForTimeframe(coverage, draft.timeframe).symbolsForTimeframe,
@@ -247,17 +240,45 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     }
   }, []);
 
-  const fetchRunDetail = useCallback(async (runId: string, page: number) => {
+  const fetchRunDetail = useCallback(async (runId: string, page: number, pageSize: number) => {
+    const seq = ++detailFetchSeqRef.current;
+    setLoadingTradesPage(true);
     try {
       const res = await fetch(
-        `/api/lab/runs/${encodeURIComponent(runId)}?tradesPage=${page}&tradesPageSize=50`
+        `/api/lab/runs/${encodeURIComponent(runId)}?page=${page}&pageSize=${pageSize}`
       );
       if (!res.ok) return;
       const data = (await res.json()) as { run?: LabRunDetail; notices?: string[] };
-      if (data.run) setSelectedDetail(data.run);
+      if (seq !== detailFetchSeqRef.current) return;
+      if (data.run) {
+        const nextRun = data.run;
+        setSelectedDetail((prev) => {
+          // Preserve equityCurve array identity when paginating the same completed run so chart does not flicker
+          if (
+            prev &&
+            prev.id === nextRun.id &&
+            prev.status === 'COMPLETED' &&
+            nextRun.status === 'COMPLETED' &&
+            prev.equityCurve.length === nextRun.equityCurve.length
+          ) {
+            return {
+              ...nextRun,
+              equityCurve: prev.equityCurve,
+            };
+          }
+          return nextRun;
+        });
+        if (nextRun.tradesPage !== page) {
+          setTradesPage(nextRun.tradesPage);
+        }
+      }
       setDetailNotices(data.notices ?? []);
     } catch {
       // Ignore
+    } finally {
+      if (seq === detailFetchSeqRef.current) {
+        setLoadingTradesPage(false);
+      }
     }
   }, []);
 
@@ -272,11 +293,11 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     const timer = setInterval(() => {
       void fetchRuns();
       if (selectedRunId) {
-        void fetchRunDetail(selectedRunId, tradesPage);
+        void fetchRunDetail(selectedRunId, tradesPage, tradesPageSize);
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [activeRun, fetchRuns, fetchRunDetail, selectedRunId, tradesPage]);
+  }, [activeRun, fetchRuns, fetchRunDetail, selectedRunId, tradesPage, tradesPageSize]);
 
   // Poll active exchange-wide dataset sync every 1.5s
   useEffect(() => {
@@ -292,8 +313,8 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       setSelectedDetail(null);
       return;
     }
-    void fetchRunDetail(selectedRunId, tradesPage);
-  }, [selectedRunId, tradesPage, fetchRunDetail]);
+    void fetchRunDetail(selectedRunId, tradesPage, tradesPageSize);
+  }, [selectedRunId, tradesPage, tradesPageSize, fetchRunDetail]);
 
   useEffect(() => {
     if (compareIds.length < 2) {
@@ -303,7 +324,9 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     let cancelled = false;
     void Promise.all(
       compareIds.map(async (id) => {
-        const res = await fetch(`/api/lab/runs/${encodeURIComponent(id)}?tradesPage=1&tradesPageSize=1`);
+        const res = await fetch(
+          `/api/lab/runs/${encodeURIComponent(id)}?page=1&pageSize=1&includeSummary=false`
+        );
         if (!res.ok) return null;
         const data = (await res.json()) as { run?: LabRunDetail };
         return data.run ?? null;
@@ -702,7 +725,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       text: `Saved "${res.data?.strategy?.name ?? selectedDetail.name}" to Strategy Library (${res.data?.strategy?.id ?? ''}).`,
     });
     await fetchRuns();
-    await fetchRunDetail(selectedDetail.id, tradesPage);
+    await fetchRunDetail(selectedDetail.id, tradesPage, tradesPageSize);
   };
 
   const handleConfirmDeploy = async (accountId: string) => {
@@ -726,7 +749,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       text: `Deployed "${selectedDetail.name}" 1:1 to ${accName} (mode preserved: ${res.data?.mode ?? 'PAPER'}).`,
     });
     await fetchRuns();
-    await fetchRunDetail(selectedDetail.id, tradesPage);
+    await fetchRunDetail(selectedDetail.id, tradesPage, tradesPageSize);
     onDeployedToAccount?.(accountId);
   };
 
@@ -752,17 +775,18 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     });
   };
 
-  // Equity Curve Chart Rendering
+  // Equity Curve Chart Rendering (keyed on equityCurve reference so paginating trades never rebuilds chart)
+  const equityCurveRef = selectedDetail?.equityCurve;
   const chartSeries = useMemo(() => {
-    if (!selectedDetail?.equityCurve.length) return [];
+    if (!equityCurveRef?.length) return [];
     const dedup = new Map<number, number>();
-    for (const pt of selectedDetail.equityCurve) {
+    for (const pt of equityCurveRef) {
       dedup.set(Math.floor(pt.timestamp / 1000), pt.equity);
     }
     return Array.from(dedup.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
-  }, [selectedDetail]);
+  }, [equityCurveRef]);
 
   useEffect(() => {
     const el = chartContainerRef.current;
@@ -830,7 +854,10 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
   const metrics = selectedDetail?.metrics ?? null;
   const totalPages = selectedDetail
-    ? Math.max(1, Math.ceil(selectedDetail.totalTradesCount / selectedDetail.tradesPageSize))
+    ? Math.max(
+        1,
+        Math.ceil(selectedDetail.totalTradesCount / (selectedDetail.tradesPageSize || tradesPageSize))
+      )
     : 1;
 
   return (
@@ -1545,244 +1572,20 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
               )}
 
               {metrics && (
-                <>
-                  {/* KPI Grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
-                      <span className="block text-[11px] text-text-muted">Total Return / CAGR</span>
-                      <span
-                        className={`block font-mono text-sm font-semibold tabular-nums mt-0.5 ${
-                          metrics.retPct >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                        }`}
-                      >
-                        {formatPct(metrics.retPct)} ({formatPct(metrics.cagrPct)}/yr)
-                      </span>
-                      <span className="block font-mono text-[10px] text-text-muted">
-                        Final {formatUsdt(metrics.finalEquity)}
-                      </span>
-                    </div>
-
-                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
-                      <span className="block text-[11px] text-text-muted">Sharpe / Sortino / Calmar</span>
-                      <span className="block font-mono text-sm font-semibold tabular-nums text-text-primary mt-0.5">
-                        {metrics.sharpe.toFixed(2)} / {metrics.sortino.toFixed(2)}
-                      </span>
-                      <span className="block font-mono text-[10px] text-text-muted">
-                        Calmar {metrics.calmar.toFixed(2)} · PF {formatPf(metrics.profitFactor)}
-                      </span>
-                    </div>
-
-                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
-                      <span className="block text-[11px] text-text-muted">Max DD / Worst Trade</span>
-                      <span className="block font-mono text-sm font-semibold tabular-nums text-semantic-red mt-0.5">
-                        -{metrics.maxDdPct.toFixed(2)}%
-                      </span>
-                      <span className="block font-mono text-[10px] text-text-muted">
-                        Worst {metrics.worstTradePct.toFixed(2)}% · IsoLiq {metrics.isoLiqCount}
-                      </span>
-                    </div>
-
-                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
-                      <span className="block text-[11px] text-text-muted">Trades / Fees / Funding</span>
-                      <span className="block font-mono text-sm font-semibold tabular-nums text-text-primary mt-0.5">
-                        {metrics.trades} ({metrics.winRate.toFixed(1)}% win)
-                      </span>
-                      <span className="block font-mono text-[10px] text-text-muted">
-                        Fees {metrics.feesPaidPct.toFixed(2)}% · Fund {metrics.fundingPaidPct.toFixed(2)}%
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* UTA Spot Collateral Overlay Telemetry */}
-                  {metrics.spotBtcQtyFinal !== undefined && (
-                    <div className="rounded-md border border-accent-primary/30 bg-surface p-3 grid grid-cols-2 sm:grid-cols-5 gap-2.5 font-mono text-xs tabular-nums">
-                      <div>
-                        <span className="block font-sans text-[10px] text-text-muted">Final Spot BTC</span>
-                        <span className="font-semibold text-text-primary">
-                          {metrics.spotBtcQtyFinal.toFixed(4)} BTC
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block font-sans text-[10px] text-text-muted">Rebalances</span>
-                        <span className="text-text-primary">{metrics.spotCollateralRebalances ?? 0}</span>
-                      </div>
-                      <div>
-                        <span className="block font-sans text-[10px] text-text-muted">USDT Borrow Interest</span>
-                        <span className="text-semantic-amber">
-                          {formatUsdt(metrics.usdtBorrowInterestUsdt ?? 0)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block font-sans text-[10px] text-text-muted">BTC Haircut</span>
-                        <span className="text-text-primary">
-                          {(metrics.effectiveBtcHaircutPct ?? 5).toFixed(1)}%
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block font-sans text-[10px] text-text-muted">Min Eff. Collateral Ratio</span>
-                        <span className="text-text-primary">
-                          {metrics.minEffectiveCollateralRatio !== null &&
-                          metrics.minEffectiveCollateralRatio !== undefined
-                            ? `${(metrics.minEffectiveCollateralRatio * 100).toFixed(1)}%`
-                            : '—'}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Parity & Mechanics Notes */}
-                  {metrics.parityNotes && metrics.parityNotes.length > 0 && (
-                    <div className="rounded-md border border-border-subtle bg-surface px-3 py-2 space-y-1">
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-text-secondary">
-                        <AlertTriangle className="h-3.5 w-3.5 text-semantic-amber shrink-0" aria-hidden="true" />
-                        <span>Execution Parity Notes</span>
-                      </div>
-                      <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-text-muted">
-                        {metrics.parityNotes.map((note, idx) => (
-                          <li key={idx}>{note}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {/* Equity Curve */}
-                  <div
-                    ref={chartContainerRef}
-                    data-testid="lab-equity-chart"
-                    className="w-full h-[220px] rounded-md border border-border-subtle overflow-hidden"
-                  />
-
-                  {/* Run Comparison Table */}
-                  {compareDetails.length >= 2 && (
-                    <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-2">
-                      <div className="text-xs font-semibold text-text-primary">
-                        Side-by-Side Run Comparison
-                      </div>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
-                          <thead>
-                            <tr className="border-b border-border-subtle text-[11px] font-sans text-text-muted">
-                              <th className="py-1.5 pr-2">Run</th>
-                              <th className="py-1.5 px-2 text-right">Return</th>
-                              <th className="py-1.5 px-2 text-right">CAGR</th>
-                              <th className="py-1.5 px-2 text-right">Sharpe</th>
-                              <th className="py-1.5 px-2 text-right">Max DD</th>
-                              <th className="py-1.5 pl-2 text-right">Trades</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-border-subtle/50">
-                            {compareDetails.map((c) => (
-                              <tr key={c.id}>
-                                <td className="py-1.5 pr-2 font-sans text-text-primary">{c.name}</td>
-                                <td className="py-1.5 px-2 text-right">
-                                  {c.metrics ? formatPct(c.metrics.retPct) : '—'}
-                                </td>
-                                <td className="py-1.5 px-2 text-right">
-                                  {c.metrics ? formatPct(c.metrics.cagrPct) : '—'}
-                                </td>
-                                <td className="py-1.5 px-2 text-right">
-                                  {c.metrics ? c.metrics.sharpe.toFixed(2) : '—'}
-                                </td>
-                                <td className="py-1.5 px-2 text-right text-semantic-red">
-                                  {c.metrics ? `-${c.metrics.maxDdPct.toFixed(2)}%` : '—'}
-                                </td>
-                                <td className="py-1.5 pl-2 text-right">{c.metrics?.trades ?? 0}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Paginated Trades Ledger */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-text-primary">
-                        Simulated Trades ({selectedDetail.totalTradesCount})
-                      </span>
-                      <div className="flex items-center gap-2 font-mono text-[11px]">
-                        <button
-                          type="button"
-                          disabled={tradesPage <= 1}
-                          onClick={() => setTradesPage((p) => Math.max(1, p - 1))}
-                          className="rounded border border-border-strong px-2 py-0.5 disabled:opacity-40"
-                        >
-                          Prev
-                        </button>
-                        <span className="text-text-muted">
-                          Page {tradesPage} / {totalPages}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={tradesPage >= totalPages}
-                          onClick={() => setTradesPage((p) => Math.min(totalPages, p + 1))}
-                          className="rounded border border-border-strong px-2 py-0.5 disabled:opacity-40"
-                        >
-                          Next
-                        </button>
-                      </div>
-                    </div>
-
-                    {selectedDetail.trades.length === 0 ? (
-                      <p className="text-xs text-text-muted py-4 text-center">
-                        No closed trades in this simulation window.
-                      </p>
-                    ) : (
-                      <div className="overflow-x-auto rounded-md border border-border-subtle">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead className="bg-surface">
-                            <tr className="border-b border-border-subtle text-[11px] text-text-muted">
-                              <th className="py-1.5 px-2">Symbol</th>
-                              <th className="py-1.5 px-2">Side</th>
-                              <th className="py-1.5 px-2">Entry → Exit (UTC)</th>
-                              <th className="py-1.5 px-2">Reason</th>
-                              <th className="py-1.5 px-2 text-right">R</th>
-                              <th className="py-1.5 px-2 text-right">Net PnL</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-border-subtle/50 font-mono tabular-nums">
-                            {selectedDetail.trades.map((t) => (
-                              <tr key={t.id} className="hover:bg-surface-hover/40">
-                                <td className="py-1.5 px-2 font-semibold text-text-primary">
-                                  {t.symbol}
-                                </td>
-                                <td
-                                  className={`py-1.5 px-2 font-semibold ${
-                                    t.side === 'LONG' ? 'text-semantic-green' : 'text-semantic-red'
-                                  }`}
-                                >
-                                  {t.side}
-                                </td>
-                                <td className="py-1.5 px-2 text-[11px] text-text-muted">
-                                  {formatDateTimeShort(t.entryTime)} → {formatDateTimeShort(t.exitTime)}
-                                </td>
-                                <td className="py-1.5 px-2 text-[11px] text-text-secondary">
-                                  {t.exitReason}
-                                </td>
-                                <td
-                                  className={`py-1.5 px-2 text-right ${
-                                    t.rMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                                  }`}
-                                >
-                                  {t.rMultiple >= 0 ? '+' : ''}
-                                  {t.rMultiple.toFixed(2)}R
-                                </td>
-                                <td
-                                  className={`py-1.5 px-2 text-right font-semibold ${
-                                    t.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                                  }`}
-                                >
-                                  {formatUsdt(t.netPnl, true)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                </>
+                <LabRunAnalyticsSection
+                  detail={selectedDetail}
+                  compareDetails={compareDetails}
+                  chartContainerRef={chartContainerRef}
+                  tradesPage={tradesPage}
+                  tradesPageSize={tradesPageSize}
+                  totalPages={totalPages}
+                  loadingTradesPage={loadingTradesPage}
+                  onChangeTradesPage={(nextPage) => setTradesPage(nextPage)}
+                  onChangeTradesPageSize={(nextSize) => {
+                    setTradesPageSize(nextSize);
+                    setTradesPage(1);
+                  }}
+                />
               )}
             </>
           )}
