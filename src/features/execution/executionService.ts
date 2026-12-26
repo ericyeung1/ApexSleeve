@@ -166,7 +166,12 @@ export class ExecutionService {
   public getNetSymbolExposures(): NetSymbolExposure[] {
     const config = this.getConfig();
     const virtualPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
-    return TRACKED_SYMBOLS.map((symbol) => {
+    const symbolSet = new Set<TradingSymbol>(
+      config.tradingSymbols?.length ? config.tradingSymbols : TRACKED_SYMBOLS
+    );
+    for (const p of virtualPositions) symbolSet.add(p.symbol);
+    for (const sym of this.liveExchangePositions.keys()) symbolSet.add(sym);
+    return Array.from(symbolSet).map((symbol) => {
       const inst = this.marketData.getInstrument(symbol);
       return computeNetSymbolExposure({
         symbol,
@@ -211,15 +216,43 @@ export class ExecutionService {
     atr14: number;
     timestamp: number;
     isReplay?: boolean;
+    slDistanceOverride?: number | null;
+    tpRMultipleOverride?: number | null;
+    isolatedMarginCapPct?: number | null;
+    combinedPlannedSlCapPct?: number | null;
+    marginMode?: 'CROSS' | 'ISOLATED';
   }): Promise<Position | null> {
     const config = this.getConfig();
-    const { sleeve, side, entryPrice, atr14, timestamp, isReplay = false } = params;
+    const {
+      sleeve,
+      side,
+      entryPrice,
+      atr14,
+      timestamp,
+      isReplay = false,
+      slDistanceOverride,
+      tpRMultipleOverride,
+      isolatedMarginCapPct,
+      combinedPlannedSlCapPct,
+      marginMode,
+    } = params;
 
     if (!isReplay && (config.botPaused || config.dailyDrawdownTripped || !sleeve.enabled)) {
       return null;
     }
 
+    if (!isReplay && marginMode === 'ISOLATED' && config.mode !== 'PAPER') {
+      this.log(
+        'WARN',
+        'Execution',
+        `${sleeve.symbol}: ISOLATED margin hard-cap (${isolatedMarginCapPct ?? 'unbounded'}%) enforced in sizing; Bybit v5 switchIsolated API call runs in fallback mode (Phase-2).`
+      );
+    }
+
     const instrument = this.marketData.getInstrument(sleeve.symbol);
+    const effectiveTpR =
+      tpRMultipleOverride !== undefined ? tpRMultipleOverride : config.tpRMultiple;
+
     const stops = calculateStopsAndTargets({
       side,
       entryPrice,
@@ -227,7 +260,8 @@ export class ExecutionService {
       slAtrMultiplier: config.slAtrMultiplier,
       slMinDistancePct: config.slMinDistancePct,
       slMaxDistancePct: config.slMaxDistancePct,
-      tpRMultiple: config.tpRMultiple,
+      slDistanceOverride,
+      tpRMultiple: effectiveTpR,
       useTrailingAtrStop: config.useTrailingAtrStop,
       trailingAtrMultiplier: config.trailingAtrMultiplier,
       tickSize: instrument.tickSize,
@@ -240,6 +274,9 @@ export class ExecutionService {
       riskPerTradePct: config.riskPerTradePct,
       maxLeverage: config.maxLeverage,
       instrument,
+      isolatedMarginCapPct,
+      combinedPlannedSlCapPct,
+      totalAccountEquity: this.getTotalEquity(),
     });
 
     if (sizing.rejectedReason || sizing.qty <= 0) {
@@ -2019,6 +2056,413 @@ export class ExecutionService {
     );
 
     return report;
+  }
+
+  /**
+   * Manually adjusts an open sleeve position's Stop-Loss and/or Take-Profit price,
+   * validating side invariants against live mark price and syncing Bybit V5 trading stops in live modes.
+   */
+  public async updatePositionStops(params: {
+    sleeveId: string;
+    stopLoss: number;
+    takeProfit?: number | null;
+  }): Promise<Position> {
+    const pos = this.execRepo.getPositionBySleeveId(params.sleeveId);
+    if (!pos) {
+      throw new Error('No active position found for this sleeve');
+    }
+
+    const inst = this.marketData.getInstrument(pos.symbol);
+    const liveMark = this.marketData.getPrice(pos.symbol) || pos.markPrice;
+    const nextSl = roundToTickSize(params.stopLoss, inst.tickSize);
+    const nextTp =
+      params.takeProfit === undefined
+        ? pos.takeProfit
+        : params.takeProfit === null
+          ? null
+          : roundToTickSize(params.takeProfit, inst.tickSize);
+
+    if (pos.side === 'LONG') {
+      if (nextSl >= liveMark) {
+        throw new Error(`LONG stop-loss (${nextSl}) must be strictly below current mark price (${liveMark})`);
+      }
+      if (nextTp !== null && nextTp <= liveMark) {
+        throw new Error(`LONG take-profit (${nextTp}) must be strictly above current mark price (${liveMark})`);
+      }
+    } else {
+      if (nextSl <= liveMark) {
+        throw new Error(`SHORT stop-loss (${nextSl}) must be strictly above current mark price (${liveMark})`);
+      }
+      if (nextTp !== null && nextTp >= liveMark) {
+        throw new Error(`SHORT take-profit (${nextTp}) must be strictly below current mark price (${liveMark})`);
+      }
+    }
+
+    const slDistancePct = Number(
+      ((Math.abs(pos.entryPrice - nextSl) / Math.max(1e-8, pos.entryPrice)) * 100).toFixed(2)
+    );
+
+    const updated: Position = {
+      ...pos,
+      markPrice: liveMark,
+      stopLoss: nextSl,
+      takeProfit: nextTp,
+      trailingStopPrice: pos.trailingStopPrice !== null ? nextSl : null,
+      slDistancePct,
+    };
+
+    if (this.getConfig().mode !== 'PAPER') {
+      await this.bybit.setTradingStop(pos.symbol, nextSl, nextTp, {
+        tpslMode: 'Partial',
+        size: pos.qty,
+      });
+    }
+
+    this.execRepo.upsertPosition(updated);
+    this.log(
+      'TRADE',
+      'PositionRisk',
+      `Updated ${pos.symbol} (${pos.sleeveId}) stops -> SL ${nextSl}${nextTp !== null ? ` / TP ${nextTp}` : ' / TP cleared'}`,
+      { sleeveId: pos.sleeveId, stopLoss: nextSl, takeProfit: nextTp }
+    );
+    this.onStateChanged?.();
+    return updated;
+  }
+
+  /**
+   * Partially closes a percentage (e.g. 25%, 50%, 75%) of an open sleeve position.
+   * Falls back to a full close when remaining quantity would dip below exchange minOrderQty.
+   */
+  public async partialCloseSleevePosition(params: {
+    sleeveId: string;
+    closePct: number;
+    timestamp?: number;
+  }): Promise<{ trade: TradeRecord; remainingPosition: Position | null }> {
+    const pos = this.execRepo.getPositionBySleeveId(params.sleeveId);
+    if (!pos) {
+      throw new Error('No active position found for this sleeve');
+    }
+
+    const timestamp = params.timestamp ?? Date.now();
+    const inst = this.marketData.getInstrument(pos.symbol);
+    const livePrice = this.marketData.getPrice(pos.symbol) || pos.markPrice;
+    const roundedExit = roundToTickSize(livePrice, inst.tickSize);
+
+    const stepDecimals = Math.max(0, Math.round(-Math.log10(inst.qtyStep)));
+    const roundQty = (q: number): number =>
+      Number((Math.floor(q / inst.qtyStep + 1e-12) * inst.qtyStep).toFixed(stepDecimals));
+
+    const closeQty = roundQty(pos.qty * (params.closePct / 100));
+    const remainingQty = Number((pos.qty - closeQty).toFixed(stepDecimals));
+
+    if (params.closePct >= 99.5 || closeQty >= pos.qty || remainingQty < inst.minOrderQty) {
+      const trade = await this.closeSleevePosition({
+        position: pos,
+        exitPrice: livePrice,
+        reason: 'MANUAL_CLOSE',
+        timestamp,
+      });
+      return { trade, remainingPosition: null };
+    }
+
+    if (closeQty < inst.minOrderQty) {
+      throw new Error(
+        `Partial close size (${closeQty}) is below ${pos.symbol} minimum order size (${inst.minOrderQty})`
+      );
+    }
+
+    const config = this.getConfig();
+    const orderId = crypto.randomUUID();
+    const orderLinkId = `pcl-${orderId.replace(/-/g, '').slice(0, 26)}`;
+    let exchangeOrderId = `paper-${orderId.slice(0, 8)}`;
+
+    if (config.mode !== 'PAPER') {
+      const res = await this.bybit.placeOrder({
+        symbol: pos.symbol,
+        side: pos.side === 'LONG' ? 'Sell' : 'Buy',
+        orderType: 'Market',
+        qty: closeQty,
+        reduceOnly: true,
+        orderLinkId,
+      });
+      exchangeOrderId = res.orderId;
+      await this.bybit.setTradingStop(pos.symbol, pos.stopLoss, pos.takeProfit, {
+        tpslMode: 'Partial',
+        size: remainingQty,
+      });
+    }
+
+    this.execRepo.recordOrder({
+      id: orderId,
+      sleeveId: pos.sleeveId,
+      symbol: pos.symbol,
+      side: pos.side === 'LONG' ? 'SHORT' : 'LONG',
+      orderType: 'MARKET',
+      qty: closeQty,
+      filledQty: closeQty,
+      remainingQty: 0,
+      price: roundedExit,
+      avgFillPrice: roundedExit,
+      stopLoss: null,
+      takeProfit: null,
+      tpslMode: 'PARTIAL',
+      stopOrderType: null,
+      reduceOnly: true,
+      status: 'FILLED',
+      exchangeOrderId,
+      orderLinkId,
+      timestamp,
+    });
+
+    const priceDiff =
+      pos.side === 'LONG' ? roundedExit - pos.entryPrice : pos.entryPrice - roundedExit;
+    const grossPnl = Number((priceDiff * closeQty).toFixed(2));
+    const entryFeeRate =
+      config.orderMode === 'POST_ONLY_LIMIT' || config.orderMode === 'POST_ONLY_CHASE'
+        ? BYBIT_MAKER_FEE_RATE
+        : BYBIT_TAKER_FEE_RATE;
+    const closedEntryNotional = pos.entryPrice * closeQty;
+    const closedExitNotional = roundedExit * closeQty;
+    const fees = Number(
+      (closedEntryNotional * entryFeeRate + closedExitNotional * BYBIT_TAKER_FEE_RATE).toFixed(2)
+    );
+    const netPnl = Number((grossPnl - fees).toFixed(2));
+    const slRisk = Math.max(1e-6, Math.abs(pos.entryPrice - pos.stopLoss) * closeQty);
+    const rMultiple = Number((netPnl / slRisk).toFixed(2));
+
+    this.execRepo.recordFill({
+      id: crypto.randomUUID(),
+      orderId,
+      sleeveId: pos.sleeveId,
+      symbol: pos.symbol,
+      side: pos.side === 'LONG' ? 'SHORT' : 'LONG',
+      qty: closeQty,
+      fillPrice: roundedExit,
+      benchmarkPrice: roundedExit,
+      slippageBps: 0,
+      slippageUsdt: 0,
+      feeUsdt: Number((closedExitNotional * BYBIT_TAKER_FEE_RATE).toFixed(4)),
+      isMaker: false,
+      algoType: 'MARKET',
+      chaseAttempts: 0,
+      filledAt: timestamp,
+    });
+
+    const trade: TradeRecord = {
+      id: crypto.randomUUID(),
+      sleeveId: pos.sleeveId,
+      symbol: pos.symbol,
+      engine: pos.engine,
+      side: pos.side,
+      qty: closeQty,
+      entryPrice: pos.entryPrice,
+      exitPrice: roundedExit,
+      stopLoss: pos.stopLoss,
+      takeProfit: pos.takeProfit,
+      rMultiple,
+      grossPnl,
+      fees,
+      netPnl,
+      exitReason: 'MANUAL_CLOSE',
+      orderType: 'MARKET',
+      openedAt: pos.openedAt,
+      closedAt: timestamp,
+    };
+    this.execRepo.insertTrade(trade);
+
+    const sleeve = this.execRepo.getSleeveById(pos.sleeveId);
+    if (sleeve) {
+      this.execRepo.updateSleeve({
+        ...sleeve,
+        allocatedEquity: Number(Math.max(50, sleeve.allocatedEquity + netPnl).toFixed(2)),
+        realizedPnl: Number((sleeve.realizedPnl + netPnl).toFixed(2)),
+      });
+    }
+
+    const nextNotional = Number((remainingQty * pos.entryPrice).toFixed(2));
+    const nextMargin = Number((nextNotional / Math.max(1, pos.leverage)).toFixed(2));
+    const nextUnrealized = Number((priceDiff * remainingQty).toFixed(2));
+    const nextUnrealizedPct =
+      nextMargin > 0 ? Number(((nextUnrealized / nextMargin) * 100).toFixed(2)) : 0;
+
+    const remainingPosition: Position = {
+      ...pos,
+      qty: remainingQty,
+      markPrice: roundedExit,
+      notionalUsdt: nextNotional,
+      marginUsdt: nextMargin,
+      unrealizedPnl: nextUnrealized,
+      unrealizedPnlPct: nextUnrealizedPct,
+    };
+    this.execRepo.upsertPosition(remainingPosition);
+
+    this.log(
+      'TRADE',
+      'PartialClose',
+      `Trimmed ${Math.round(params.closePct)}% of ${pos.symbol} (${pos.sleeveId}): closed ${closeQty} @ ${roundedExit} (${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)}), ${remainingQty} remaining`,
+      { sleeveId: pos.sleeveId, closeQty, remainingQty, netPnl }
+    );
+    this.onStateChanged?.();
+    return { trade, remainingPosition };
+  }
+
+  /**
+   * Places a manual market order on a flat sleeve with risk-based sizing, gross leverage cap check,
+   * and optional custom stop-loss / take-profit overrides.
+   */
+  public async placeManualSleeveOrder(params: {
+    sleeveId: string;
+    side: PositionSide;
+    riskPctOverride?: number;
+    stopLoss?: number;
+    takeProfit?: number | null;
+    timestamp?: number;
+  }): Promise<Position> {
+    const config = this.getConfig();
+    if (config.botPaused) {
+      throw new Error('Bot is paused — resume trading before opening manual positions');
+    }
+    if (config.dailyDrawdownTripped) {
+      throw new Error('Daily drawdown breaker is tripped — reset breaker before opening new positions');
+    }
+
+    const sleeve = this.execRepo.getSleeveById(params.sleeveId);
+    if (!sleeve) {
+      throw new Error(`Sleeve "${params.sleeveId}" not found on this account`);
+    }
+    const existing = this.execRepo.getPositionBySleeveId(sleeve.id);
+    if (existing) {
+      throw new Error(
+        `Sleeve ${sleeve.id} already has an open ${existing.side} position — close it first`
+      );
+    }
+
+    const timestamp = params.timestamp ?? Date.now();
+    const inst = this.marketData.getInstrument(sleeve.symbol);
+    const livePrice = this.marketData.getPrice(sleeve.symbol);
+    const entryPrice = roundToTickSize(livePrice, inst.tickSize);
+    const atr14 = sleeve.atr14 && sleeve.atr14 > 0 ? sleeve.atr14 : entryPrice * 0.02;
+
+    const autoStops = calculateStopsAndTargets({
+      side: params.side,
+      entryPrice,
+      atr14,
+      slAtrMultiplier: config.slAtrMultiplier,
+      slMinDistancePct: config.slMinDistancePct,
+      slMaxDistancePct: config.slMaxDistancePct,
+      tpRMultiple: config.tpRMultiple,
+      useTrailingAtrStop: config.useTrailingAtrStop,
+      trailingAtrMultiplier: config.trailingAtrMultiplier,
+      tickSize: inst.tickSize,
+    });
+
+    const finalSl =
+      params.stopLoss !== undefined
+        ? roundToTickSize(params.stopLoss, inst.tickSize)
+        : autoStops.stopLoss;
+    const finalTp =
+      params.takeProfit === undefined
+        ? autoStops.takeProfit
+        : params.takeProfit === null
+          ? null
+          : roundToTickSize(params.takeProfit, inst.tickSize);
+
+    if (params.side === 'LONG') {
+      if (finalSl >= entryPrice) {
+        throw new Error(`LONG stop-loss (${finalSl}) must be below current price (${entryPrice})`);
+      }
+      if (finalTp !== null && finalTp <= entryPrice) {
+        throw new Error(`LONG take-profit (${finalTp}) must be above current price (${entryPrice})`);
+      }
+    } else {
+      if (finalSl <= entryPrice) {
+        throw new Error(`SHORT stop-loss (${finalSl}) must be above current price (${entryPrice})`);
+      }
+      if (finalTp !== null && finalTp >= entryPrice) {
+        throw new Error(`SHORT take-profit (${finalTp}) must be below current price (${entryPrice})`);
+      }
+    }
+
+    const slDistance = Math.abs(entryPrice - finalSl) / Math.max(1e-8, entryPrice);
+    const sizing = calculatePositionSize({
+      sleeveEquity: sleeve.allocatedEquity,
+      entryPrice,
+      slDistance,
+      riskPerTradePct: params.riskPctOverride ?? config.riskPerTradePct,
+      maxLeverage: config.maxLeverage,
+      instrument: inst,
+    });
+
+    if (sizing.rejectedReason || sizing.qty <= 0) {
+      throw new Error(sizing.rejectedReason ?? 'Calculated position size is 0');
+    }
+
+    const openPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    const currentGrossNotional = openPositions.reduce((acc, p) => acc + p.notionalUsdt, 0);
+    const capCheck = checkGrossLeverageCap(
+      this.getTotalEquity(),
+      currentGrossNotional,
+      sizing.notionalUsdt,
+      config.maxGrossLeverageCap
+    );
+    if (!capCheck.allowed) {
+      throw new Error(
+        `Gross leverage cap exceeded (${capCheck.projectedGrossLeverage}x > ${config.maxGrossLeverageCap}x)`
+      );
+    }
+
+    const orderId = crypto.randomUUID();
+    const orderLinkId = `man-${orderId.replace(/-/g, '').slice(0, 26)}`;
+    let exchangeOrderId = `paper-${orderId.slice(0, 8)}`;
+
+    if (config.mode !== 'PAPER') {
+      await this.bybit.ensureIsolatedMarginAndLeverage(
+        sleeve.symbol,
+        Math.max(1, Math.ceil(sizing.effectiveLeverage))
+      );
+      const placed = await this.bybit.placeOrder({
+        symbol: sleeve.symbol,
+        side: params.side === 'LONG' ? 'Buy' : 'Sell',
+        orderType: 'Market',
+        qty: sizing.qty,
+        stopLoss: finalSl,
+        takeProfit: finalTp ?? undefined,
+        tpslMode: 'Partial',
+        reduceOnly: false,
+        orderLinkId,
+      });
+      exchangeOrderId = placed.orderId;
+    }
+
+    const position = this.finalizeFilledPosition({
+      orderId,
+      exchangeOrderId,
+      orderLinkId,
+      sleeve,
+      side: params.side,
+      qty: sizing.qty,
+      fillPrice: entryPrice,
+      benchmarkPrice: entryPrice,
+      stopLoss: finalSl,
+      takeProfit: finalTp,
+      trailingStopPrice: config.useTrailingAtrStop ? finalSl : null,
+      slDistance,
+      effectiveLeverage: sizing.effectiveLeverage,
+      orderType: 'MARKET',
+      isMaker: false,
+      reduceOnly: false,
+      timestamp,
+      isReplay: false,
+    });
+
+    this.log(
+      'TRADE',
+      'ManualOrder',
+      `Manual ${params.side} opened on ${sleeve.id}: ${sizing.qty} ${sleeve.symbol} @ ${entryPrice} (SL ${finalSl}${finalTp !== null ? ` / TP ${finalTp}` : ''})`,
+      { sleeveId: sleeve.id, side: params.side, qty: sizing.qty, entryPrice, stopLoss: finalSl, takeProfit: finalTp }
+    );
+    this.onStateChanged?.();
+    return position;
   }
 
   public shutdown(): void {

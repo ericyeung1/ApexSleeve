@@ -6,8 +6,14 @@ import {
   type IChartApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { RefreshCw } from 'lucide-react';
-import type { DashboardState, NetExposureStatus, Position } from '../../shared/schemas/trading';
+import { Plus, RefreshCw } from 'lucide-react';
+import type {
+  DashboardState,
+  ManualOrderInput,
+  NetExposureStatus,
+  Position,
+  UpdatePositionStopsInput,
+} from '../../shared/schemas/trading';
 import {
   formatCountdown,
   formatPct,
@@ -15,13 +21,32 @@ import {
   formatUsdt,
   getChartPalette,
 } from '../utils/format';
+import { EditStopsModal } from './EditStopsModal';
+import { ManualOrderModal } from './ManualOrderModal';
+import { PartialCloseModal } from './PartialCloseModal';
 import { EmptyPanelState } from './StateViews';
+import type { NavTabId } from './LayoutShell';
 
 interface OverviewViewProps {
   state: DashboardState;
-  onClosePosition: (sleeveId: string) => Promise<void>;
-  onSync: () => Promise<{ ok: boolean; error?: string }>;
-  onNavigateTab: (tab: 'sleeves' | 'charts' | 'risk') => void;
+  onClosePosition: (sleeveId: string, accountId?: string) => Promise<void>;
+  onPartialClosePosition: (
+    sleeveId: string,
+    closePct: number,
+    accountId?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onPlaceManualOrder: (
+    input: ManualOrderInput,
+    accountId?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onUpdatePositionStops: (
+    sleeveId: string,
+    input: UpdatePositionStopsInput,
+    accountId?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onSync: (accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onSelectAccount: (accountId: string) => void;
+  onNavigateTab: (tab: NavTabId) => void;
 }
 
 function formatExposureStatusLabel(status: NetExposureStatus): { label: string; className: string } {
@@ -56,14 +81,32 @@ function computeSlTpProgress(pos: Position): { pct: number; targetLabel: string 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   state,
   onClosePosition,
+  onPartialClosePosition,
+  onPlaceManualOrder,
+  onUpdatePositionStops,
   onSync,
+  onSelectAccount,
   onNavigateTab,
 }) => {
-  const { kpis, wallet, positions, sleeves, netExposures, equityHistory, config } = state;
+  const {
+    kpis,
+    wallet,
+    positions,
+    sleeves,
+    netExposures,
+    equityHistory,
+    config,
+    accounts,
+    isConsolidated,
+    selectedAccountName,
+  } = state;
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [closingId, setClosingId] = useState<string | null>(null);
+  const [editingPosition, setEditingPosition] = useState<Position | null>(null);
+  const [partialPosition, setPartialPosition] = useState<Position | null>(null);
+  const [manualOrderOpen, setManualOrderOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
@@ -140,10 +183,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     };
   }, [equityData]);
 
-  const handleClose = async (sleeveId: string) => {
-    setClosingId(sleeveId);
+  const handleClose = async (sleeveId: string, accountId?: string) => {
+    const key = `${accountId ?? ''}:${sleeveId}`;
+    setClosingId(key);
     try {
-      await onClosePosition(sleeveId);
+      await onClosePosition(sleeveId, accountId);
     } finally {
       setClosingId(null);
     }
@@ -254,10 +298,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
-            <h2 className="text-sm font-semibold text-text-primary">Equity Curve (USDT)</h2>
+            <h2 className="text-sm font-semibold text-text-primary">
+              {isConsolidated ? 'Consolidated Equity Curve (USDT)' : `${selectedAccountName} — Equity Curve (USDT)`}
+            </h2>
             <p className="text-xs text-text-muted">
-              Preset: {config.preset} · Risk: {config.riskPerTradePct}% / {config.maxLeverage}x max · Max DD:{' '}
-              <span className="font-mono tabular-nums text-text-secondary">-{kpis.maxDrawdownPct.toFixed(2)}%</span>
+              {isConsolidated ? (
+                <>
+                  Consolidated across {accounts.length} accounts · Max DD:{' '}
+                  <span className="font-mono tabular-nums text-text-secondary">-{kpis.maxDrawdownPct.toFixed(2)}%</span>
+                </>
+              ) : (
+                <>
+                  Preset: {config.preset} · Risk: {config.riskPerTradePct}% / {config.maxLeverage}x max · Max DD:{' '}
+                  <span className="font-mono tabular-nums text-text-secondary">-{kpis.maxDrawdownPct.toFixed(2)}%</span>
+                </>
+              )}
             </p>
           </div>
           <button
@@ -276,18 +331,175 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         />
       </section>
 
+      {/* Portfolio Breakdown by Account (shown in All Accounts consolidated view) */}
+      {isConsolidated && accounts.length > 0 && (
+        <section
+          aria-label="Portfolio breakdown by account"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-text-primary">Portfolio by Account</h2>
+              <p className="text-xs text-text-muted">
+                Independent Bybit accounts running dedicated strategies — select any account to isolate its full portfolio
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('accounts')}
+              className="text-xs font-medium text-accent-primary hover:underline whitespace-nowrap"
+            >
+              Manage Accounts
+            </button>
+          </div>
+
+          {/* Desktop Table */}
+          <div className="hidden md:block">
+            <table className="w-full table-fixed text-left border-collapse">
+              <thead>
+                <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
+                  <th className="py-2 pr-2 w-[21%]">Account</th>
+                  <th className="py-2 px-2 w-[20%]">Running Strategy</th>
+                  <th className="py-2 px-2 w-[15%] text-right">Equity (Share)</th>
+                  <th className="py-2 px-2 w-[13%] text-right">Daily PnL</th>
+                  <th className="py-2 px-2 w-[13%] text-right">Unreal. PnL</th>
+                  <th className="py-2 px-2 w-[8%] text-right">Open</th>
+                  <th className="py-2 pl-2 w-[10%] text-right">Portfolio</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle/70 text-xs">
+                {accounts.map((acct) => (
+                  <tr key={acct.id} className="hover:bg-surface-hover/50 transition-colors">
+                    <td className="py-2.5 pr-2 truncate">
+                      <div className="font-semibold text-text-primary truncate">{acct.name}</div>
+                      <div className="text-[11px] font-mono text-text-muted truncate">
+                        <span
+                          className={
+                            acct.mode === 'MAINNET'
+                              ? 'text-semantic-red'
+                              : acct.mode === 'TESTNET'
+                                ? 'text-semantic-amber'
+                                : 'text-accent-primary'
+                          }
+                        >
+                          {acct.mode}
+                        </span>
+                        {' · '}
+                        {acct.botPaused ? (
+                          <span className="text-semantic-amber">Paused</span>
+                        ) : (
+                          <span>Active</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-2 truncate">
+                      <div className="font-mono text-text-primary truncate">{acct.preset}</div>
+                      <div className="text-[11px] text-text-muted truncate">
+                        {acct.riskProfile} · {acct.orderMode.replace(/_/g, ' ')}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums truncate">
+                      <div className="font-semibold text-text-primary">{formatUsdt(acct.totalEquity)}</div>
+                      <div className="text-[11px] text-text-muted">{acct.equitySharePct.toFixed(1)}%</div>
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums truncate">
+                      <div
+                        className={
+                          acct.dailyPnl >= 0 ? 'text-semantic-green font-medium' : 'text-semantic-red font-medium'
+                        }
+                      >
+                        {formatUsdt(acct.dailyPnl, true)}
+                      </div>
+                      <div className="text-[11px] text-text-muted">{formatPct(acct.dailyPnlPct)}</div>
+                    </td>
+                    <td
+                      className={`py-2.5 px-2 text-right font-mono tabular-nums truncate ${
+                        acct.unrealizedPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                      }`}
+                    >
+                      {formatUsdt(acct.unrealizedPnl, true)}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
+                      {acct.openPositionCount}
+                    </td>
+                    <td className="py-2.5 pl-2 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onSelectAccount(acct.id)}
+                        className="rounded border border-border-strong px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:border-accent-primary hover:text-text-primary transition-colors whitespace-nowrap"
+                      >
+                        Inspect
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile Stacked Cards */}
+          <div className="md:hidden space-y-2.5">
+            {accounts.map((acct) => (
+              <div
+                key={acct.id}
+                className="rounded-lg border border-border-subtle bg-surface p-3 space-y-2 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-text-primary truncate">{acct.name}</div>
+                    <div className="text-[11px] font-mono text-text-muted">
+                      {acct.mode} · {acct.preset} · {acct.botPaused ? 'Paused' : 'Active'}
+                    </div>
+                  </div>
+                  <div className="text-right font-mono tabular-nums shrink-0">
+                    <div className="font-semibold text-text-primary">{formatUsdt(acct.totalEquity)}</div>
+                    <div className="text-[11px] text-text-muted">{acct.equitySharePct.toFixed(1)}%</div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between pt-1.5 border-t border-border-subtle/70">
+                  <div className="font-mono tabular-nums text-[11px]">
+                    <span className="text-text-muted">Daily </span>
+                    <span className={acct.dailyPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'}>
+                      {formatUsdt(acct.dailyPnl, true)}
+                    </span>
+                    <span className="text-text-muted"> · {acct.openPositionCount} open</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onSelectAccount(acct.id)}
+                    className="rounded border border-border-strong px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent-primary min-h-[40px]"
+                  >
+                    View Portfolio
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Live Positions — Desktop Compact Table + Mobile Stacked Cards */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
-        <div className="flex items-center justify-between gap-2 mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
             <h2 className="text-sm font-semibold text-text-primary">Live Positions</h2>
             <p className="text-xs text-text-muted">
               Isolated margin virtual sleeves with exchange-native SL/TP protection
             </p>
           </div>
-          <span className="text-xs font-mono tabular-nums text-text-muted whitespace-nowrap shrink-0">
-            {positions.length} active
-          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs font-mono tabular-nums text-text-muted whitespace-nowrap">
+              {positions.length} active
+            </span>
+            <button
+              type="button"
+              onClick={() => setManualOrderOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:border-accent-primary hover:bg-surface-hover transition-colors min-h-[34px]"
+            >
+              <Plus className="h-3.5 w-3.5 text-accent-primary" />
+              Quick Trade
+            </button>
+          </div>
         </div>
 
         {positions.length === 0 ? (
@@ -308,24 +520,27 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <table className="w-full table-fixed text-left border-collapse">
                 <thead>
                   <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
-                    <th className="py-2 pr-2 w-[15%]">Sleeve</th>
-                    <th className="py-2 px-2 w-[9%]">Side</th>
-                    <th className="py-2 px-2 w-[9%] text-right">Size</th>
-                    <th className="py-2 px-2 w-[12%] text-right">Entry</th>
-                    <th className="py-2 px-2 w-[12%] text-right">Mark</th>
-                    <th className="py-2 px-2 w-[19%] text-right">SL / TP</th>
-                    <th className="py-2 px-2 w-[7%] text-right">Lev</th>
+                    <th className="py-2 pr-2 w-[14%]">Sleeve</th>
+                    <th className="py-2 px-2 w-[7%]">Side</th>
+                    <th className="py-2 px-2 w-[8%] text-right">Size</th>
+                    <th className="py-2 px-2 w-[10%] text-right">Entry</th>
+                    <th className="py-2 px-2 w-[10%] text-right">Mark</th>
+                    <th className="py-2 px-2 w-[17%] text-right">SL / TP</th>
+                    <th className="py-2 px-2 w-[6%] text-right">Lev</th>
                     <th className="py-2 px-2 w-[11%] text-right">Unreal. PnL</th>
-                    <th className="py-2 pl-2 w-[6%] text-right">Action</th>
+                    <th className="py-2 pl-2 w-[17%] text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border-subtle/70 text-xs">
-                  {positions.map((pos) => (
-                    <tr key={pos.id} className="hover:bg-surface-hover/50 transition-colors">
+                  {positions.map((pos) => {
+                    const closeKey = `${pos.accountId ?? ''}:${pos.sleeveId}`;
+                    return (
+                    <tr key={`${pos.accountId ?? 'def'}:${pos.id}`} className="hover:bg-surface-hover/50 transition-colors">
                       <td className="py-2.5 pr-2 truncate">
                         <div className="font-semibold text-text-primary truncate">{pos.symbol}</div>
                         <div className="text-[11px] text-text-muted truncate">
                           {pos.engine === 'KELTNER_BREAKOUT' ? 'Keltner L/S' : 'Supertrend'}
+                          {isConsolidated && pos.accountName ? ` · ${pos.accountName}` : ''}
                         </div>
                       </td>
                       <td className="py-2.5 px-2 whitespace-nowrap">
@@ -372,19 +587,38 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                           {formatPct(pos.unrealizedPnlPct)}
                         </div>
                       </td>
-                      <td className="py-2.5 pl-2 text-right">
-                        <button
-                          type="button"
-                          disabled={closingId === pos.sleeveId}
-                          onClick={() => handleClose(pos.sleeveId)}
-                          aria-label={`Close ${pos.symbol} ${pos.engine} position`}
-                          className="rounded border border-border-strong px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red transition-colors disabled:opacity-40"
-                        >
-                          {closingId === pos.sleeveId ? '...' : 'Close'}
-                        </button>
+                      <td className="py-2.5 pl-2 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingPosition(pos)}
+                            aria-label={`Edit stops for ${pos.symbol} ${pos.engine}`}
+                            className="rounded border border-border-strong px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-accent-primary hover:text-text-primary transition-colors"
+                          >
+                            SL/TP
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPartialPosition(pos)}
+                            aria-label={`Partial close ${pos.symbol} ${pos.engine}`}
+                            className="rounded border border-border-strong px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-semantic-amber hover:text-semantic-amber transition-colors"
+                          >
+                            Trim
+                          </button>
+                          <button
+                            type="button"
+                            disabled={closingId === closeKey}
+                            onClick={() => handleClose(pos.sleeveId, pos.accountId)}
+                            aria-label={`Close ${pos.symbol} ${pos.engine} position`}
+                            className="rounded border border-border-strong px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red transition-colors disabled:opacity-40"
+                          >
+                            {closingId === closeKey ? '...' : 'Close'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -393,9 +627,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <div className="md:hidden space-y-3">
               {positions.map((pos) => {
                 const { pct, targetLabel } = computeSlTpProgress(pos);
+                const closeKey = `${pos.accountId ?? ''}:${pos.sleeveId}`;
                 return (
                   <div
-                    key={pos.id}
+                    key={`${pos.accountId ?? 'def'}:${pos.id}`}
                     className="rounded-lg border border-border-subtle bg-surface p-3.5 space-y-3"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -464,18 +699,37 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between pt-1 border-t border-border-subtle/70">
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle/70">
                       <span className="text-[11px] text-text-muted truncate">
-                        {pos.engine === 'KELTNER_BREAKOUT' ? 'Engine A · Keltner' : 'Engine B · Supertrend'} · Qty {pos.qty}
+                        {isConsolidated && pos.accountName ? `${pos.accountName} · ` : ''}
+                        {pos.engine === 'KELTNER_BREAKOUT' ? 'Keltner' : 'Supertrend'} · Qty {pos.qty}
                       </span>
-                      <button
-                        type="button"
-                        disabled={closingId === pos.sleeveId}
-                        onClick={() => handleClose(pos.sleeveId)}
-                        className="rounded-md border border-border-strong px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red min-h-[44px]"
-                      >
-                        {closingId === pos.sleeveId ? 'Closing...' : 'Close'}
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setEditingPosition(pos)}
+                          aria-label={`Edit stops for ${pos.symbol} ${pos.engine}`}
+                          className="rounded-md border border-border-strong px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:border-accent-primary hover:text-text-primary min-h-[40px]"
+                        >
+                          SL/TP
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPartialPosition(pos)}
+                          aria-label={`Partial close ${pos.symbol} ${pos.engine}`}
+                          className="rounded-md border border-border-strong px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:border-semantic-amber hover:text-semantic-amber min-h-[40px]"
+                        >
+                          Trim
+                        </button>
+                        <button
+                          type="button"
+                          disabled={closingId === closeKey}
+                          onClick={() => handleClose(pos.sleeveId, pos.accountId)}
+                          className="rounded-md border border-border-strong px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red min-h-[40px]"
+                        >
+                          {closingId === closeKey ? 'Closing...' : 'Close'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -610,7 +864,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           {sleeves.map((s) => (
             <div
-              key={s.id}
+              key={`${s.accountId ?? 'def'}:${s.id}`}
               className="rounded-md border border-border-subtle bg-surface px-3 py-2.5 flex items-center justify-between gap-2"
             >
               <div className="min-w-0">
@@ -620,6 +874,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
                 <p className="text-[11px] text-text-muted truncate mt-0.5">
                   {s.engine === 'KELTNER_BREAKOUT' ? 'Keltner L/S' : 'Supertrend + EMA200'}
+                  {isConsolidated && s.accountName ? ` · ${s.accountName}` : ''}
                 </p>
               </div>
               <div className="text-right shrink-0">
@@ -648,6 +903,27 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           ))}
         </div>
       </section>
+      <EditStopsModal
+        position={editingPosition}
+        onClose={() => setEditingPosition(null)}
+        onSave={onUpdatePositionStops}
+      />
+      {partialPosition && (
+        <PartialCloseModal
+          position={partialPosition}
+          onClose={() => setPartialPosition(null)}
+          onConfirm={(closePct) =>
+            onPartialClosePosition(partialPosition.sleeveId, closePct, partialPosition.accountId)
+          }
+        />
+      )}
+      {manualOrderOpen && (
+        <ManualOrderModal
+          state={state}
+          onClose={() => setManualOrderOpen(false)}
+          onSubmit={onPlaceManualOrder}
+        />
+      )}
     </div>
   );
 };

@@ -1,16 +1,17 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { SymbolSchema, TimeframeSchema } from '../../../shared/schemas/trading';
-import type { PortfolioService } from '../portfolio/portfolioService';
+import type { AccountManager } from '../accounts/accountManager';
 import type { MarketDataService } from './marketDataService';
 
 const ChartQuerySchema = z.object({
   timeframe: TimeframeSchema.optional(),
+  accountId: z.string().trim().max(64).optional(),
 });
 
 export function createMarketDataRoutes(
   marketData: MarketDataService,
-  portfolio: PortfolioService
+  accountManager: AccountManager
 ): Router {
   const router = Router();
 
@@ -27,11 +28,15 @@ export function createMarketDataRoutes(
 
     const queryParsed = ChartQuerySchema.safeParse(req.query);
     if (!queryParsed.success) {
-      res.status(400).json({ error: 'Invalid timeframe query parameter' });
+      res.status(400).json({ error: 'Invalid chart query parameters' });
       return;
     }
 
-    const payload = portfolio.getChartPayload(symbolParsed.data, queryParsed.data.timeframe);
+    const payload = accountManager.getChartPayload(
+      symbolParsed.data,
+      queryParsed.data.timeframe,
+      queryParsed.data.accountId
+    );
     res.json(payload);
   });
 

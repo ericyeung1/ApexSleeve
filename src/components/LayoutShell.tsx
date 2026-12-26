@@ -5,20 +5,27 @@ import {
   CandlestickChart,
   ChevronLeft,
   ChevronRight,
-  FlaskConical,
   Layers,
   LayoutDashboard,
   Lock,
   OctagonAlert,
   ShieldAlert,
   Unlock,
+  Wallet,
   WifiOff,
 } from 'lucide-react';
 import type { AuthStatus, DashboardState, OrderMode } from '../../shared/schemas/trading';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { formatPct, formatUsdt } from '../utils/format';
 
-export type NavTabId = 'overview' | 'sleeves' | 'charts' | 'trades' | 'backtests' | 'ai-desk' | 'risk';
+export type NavTabId =
+  | 'overview'
+  | 'accounts'
+  | 'sleeves'
+  | 'charts'
+  | 'trades'
+  | 'ai-desk'
+  | 'risk';
 
 interface NavItem {
   id: NavTabId;
@@ -29,11 +36,11 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Overview', mobileLabel: 'Overview', icon: LayoutDashboard },
+  { id: 'accounts', label: 'Accounts', mobileLabel: 'Accounts', icon: Wallet },
   { id: 'sleeves', label: 'Sleeves & Strategy', mobileLabel: 'Sleeves', icon: Layers },
   { id: 'charts', label: 'Charts', mobileLabel: 'Charts', icon: CandlestickChart },
   { id: 'trades', label: 'Trades & Analytics', mobileLabel: 'Trades', icon: BarChart3 },
-  { id: 'backtests', label: 'Backtests', mobileLabel: 'Backtest', icon: FlaskConical },
-  { id: 'ai-desk', label: 'AI Desk', mobileLabel: 'AI Desk', icon: Bot },
+  { id: 'ai-desk', label: 'AI Desk', mobileLabel: 'Desk', icon: Bot },
   { id: 'risk', label: 'Risk & System Logs', mobileLabel: 'Risk', icon: ShieldAlert },
 ];
 
@@ -54,6 +61,8 @@ function formatOrderModeShort(mode?: OrderMode): string {
 interface LayoutShellProps {
   activeTab: NavTabId;
   onSelectTab: (tab: NavTabId) => void;
+  selectedAccountId: string;
+  onSelectAccount: (accountId: string) => void;
   state: DashboardState | null;
   wsConnected: boolean;
   authStatus: AuthStatus;
@@ -65,6 +74,8 @@ interface LayoutShellProps {
 export const LayoutShell: React.FC<LayoutShellProps> = ({
   activeTab,
   onSelectTab,
+  selectedAccountId,
+  onSelectAccount,
   state,
   wsConnected,
   authStatus,
@@ -75,19 +86,23 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const isOnline = useOnlineStatus();
 
-  const mode = state?.config.mode ?? 'PAPER';
+  const accounts = state?.accounts ?? [];
+  const isConsolidated = state?.isConsolidated ?? selectedAccountId === 'ALL';
+  const mode = state?.activeAccount?.mode ?? state?.config.mode ?? 'PAPER';
   const totalEquity = state?.kpis.totalEquity ?? 0;
   const dailyPnl = state?.kpis.dailyPnl ?? 0;
   const dailyPnlPct = state?.kpis.dailyPnlPct ?? 0;
   const bybitWsUp = Boolean(state?.wsHealth.publicWsConnected && wsConnected);
 
-  const modeBadgeClass =
-    mode === 'MAINNET'
+  const modeBadgeClass = isConsolidated
+    ? 'bg-surface border-border-strong text-text-secondary'
+    : mode === 'MAINNET'
       ? 'bg-semantic-red-muted text-semantic-red border-semantic-red/40'
       : mode === 'TESTNET'
         ? 'bg-semantic-amber-muted text-semantic-amber border-semantic-amber/40'
         : 'bg-accent-primary/15 text-accent-primary border-accent-primary/40';
 
+  const modeBadgeLabel = isConsolidated ? `${accounts.length} ACCTS` : mode;
   const activeNavTitle = NAV_ITEMS.find((i) => i.id === activeTab)?.label ?? 'Overview';
 
   return (
@@ -125,6 +140,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
             const active = activeTab === item.id;
             const pendingCount =
               item.id === 'ai-desk' ? (state?.pendingProposalCount ?? 0) : 0;
+            const acctCount = item.id === 'accounts' ? accounts.length : 0;
             return (
               <button
                 key={item.id}
@@ -149,6 +165,11 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                     {pendingCount}
                   </span>
                 )}
+                {!sidebarCollapsed && acctCount > 0 && (
+                  <span className="font-mono text-[10px] tabular-nums text-text-muted shrink-0">
+                    {acctCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -156,14 +177,24 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
 
         {!sidebarCollapsed && (
           <div className="p-3 border-t border-border-subtle text-[11px] text-text-muted space-y-1">
-            <div className="flex items-center justify-between">
-              <span>Bybit V5 Linear</span>
-              <span className="font-mono">{state?.config.preset ?? '8Sleeve_Dual'}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span>Scope</span>
+              <span className="font-mono text-text-secondary truncate">
+                {isConsolidated ? `All (${accounts.length})` : state?.selectedAccountName ?? 'Primary'}
+              </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span>Order Algo</span>
-              <span className="font-mono">{formatOrderModeShort(state?.config.orderMode)}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span>Preset</span>
+              <span className="font-mono truncate">
+                {isConsolidated ? 'Multi-Strategy' : state?.config.preset ?? '8Sleeve_Dual'}
+              </span>
             </div>
+            {!isConsolidated && (
+              <div className="flex items-center justify-between gap-2">
+                <span>Order Algo</span>
+                <span className="font-mono">{formatOrderModeShort(state?.config.orderMode)}</span>
+              </div>
+            )}
           </div>
         )}
       </aside>
@@ -171,16 +202,37 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Desktop Sticky Top Bar */}
-        <header className="hidden lg:flex sticky top-0 z-30 h-14 items-center justify-between gap-4 border-b border-border-subtle bg-surface-elevated/95 backdrop-blur-sm px-5">
+        <header className="hidden lg:flex sticky top-0 z-30 h-14 items-center justify-between gap-3 border-b border-border-subtle bg-surface-elevated/95 backdrop-blur-sm px-5">
           <div className="flex items-center gap-3 min-w-0">
             <h1 className="text-sm font-semibold text-text-primary whitespace-nowrap truncate">
               {activeNavTitle}
             </h1>
+
+            {/* Account Portfolio Switcher */}
+            {accounts.length > 0 && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <select
+                  aria-label="Active portfolio account"
+                  value={selectedAccountId}
+                  onChange={(e) => onSelectAccount(e.target.value)}
+                  className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary focus:border-accent-primary focus:outline-none min-h-[34px] max-w-[220px]"
+                >
+                  <option value="ALL">All Accounts ({accounts.length})</option>
+                  {accounts.map((acct) => (
+                    <option key={acct.id} value={acct.id}>
+                      {acct.name} ({acct.mode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <span
               className={`rounded border px-2 py-0.5 text-[11px] font-mono font-semibold whitespace-nowrap shrink-0 ${modeBadgeClass}`}
             >
-              {mode}
+              {modeBadgeLabel}
             </span>
+
             <div className="flex items-center gap-1.5 text-xs text-text-muted whitespace-nowrap shrink-0">
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -188,15 +240,15 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 }`}
                 aria-hidden="true"
               />
-              <span>
-                Bybit WS: {bybitWsUp ? 'Live' : 'Reconnecting'}
-              </span>
+              <span>Bybit WS: {bybitWsUp ? 'Live' : 'Reconnecting'}</span>
             </div>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             <div className="text-right pr-2 border-r border-border-subtle">
-              <span className="block text-[10px] text-text-muted leading-none">Net Equity</span>
+              <span className="block text-[10px] text-text-muted leading-none">
+                {isConsolidated ? 'Consolidated Equity' : 'Account Equity'}
+              </span>
               <span className="font-mono text-sm font-semibold tabular-nums text-text-primary">
                 {formatUsdt(totalEquity)}
               </span>
@@ -232,22 +284,38 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           </div>
         </header>
 
-        {/* Mobile Compact Sticky Top Header (48px height — keeps total sticky chrome <= 15%) */}
-        <header className="lg:hidden sticky top-0 z-30 h-12 border-b border-border-subtle bg-surface-elevated/95 backdrop-blur-sm px-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold whitespace-nowrap shrink-0 ${modeBadgeClass}`}
-            >
-              {mode}
-            </span>
-            <span className="font-mono text-sm font-semibold tabular-nums text-text-primary truncate">
+        {/* Mobile Compact Sticky Top Header */}
+        <header className="lg:hidden sticky top-0 z-30 h-12 border-b border-border-subtle bg-surface-elevated/95 backdrop-blur-sm px-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {accounts.length > 0 ? (
+              <select
+                aria-label="Active portfolio account"
+                value={selectedAccountId}
+                onChange={(e) => onSelectAccount(e.target.value)}
+                className="rounded border border-border-strong bg-surface px-2 py-1 text-[11px] font-medium text-text-primary focus:border-accent-primary focus:outline-none min-h-[32px] max-w-[148px] truncate"
+              >
+                <option value="ALL">All ({accounts.length})</option>
+                {accounts.map((acct) => (
+                  <option key={acct.id} value={acct.id}>
+                    {acct.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span
+                className={`rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold whitespace-nowrap shrink-0 ${modeBadgeClass}`}
+              >
+                {modeBadgeLabel}
+              </span>
+            )}
+            <span className="font-mono text-xs font-semibold tabular-nums text-text-primary truncate">
               {formatUsdt(totalEquity)}
             </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <span
-              className={`font-mono text-xs font-medium tabular-nums whitespace-nowrap ${
+              className={`font-mono text-[11px] font-medium tabular-nums whitespace-nowrap ${
                 dailyPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
               }`}
             >
@@ -280,7 +348,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Navigation Bar (56px height + safe-area inset, >= 44x44px touch targets) */}
+      {/* Mobile Fixed Bottom Navigation Bar */}
       <nav
         aria-label="Mobile bottom navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-border-subtle bg-surface-elevated/95 backdrop-blur-md pb-safe"
@@ -301,12 +369,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                   active ? 'text-accent-primary' : 'text-text-muted'
                 }`}
               >
-                <Icon className="h-[18px] w-[18px]" />
-                <span className="text-[10px] font-medium leading-none truncate">
+                <Icon className="h-[17px] w-[17px]" />
+                <span className="text-[9px] font-medium leading-none truncate">
                   {item.mobileLabel}
                 </span>
                 {pendingCount > 0 && (
-                  <span className="absolute top-1.5 right-2.5 font-mono text-[9px] font-semibold tabular-nums text-semantic-amber">
+                  <span className="absolute top-1 right-1.5 font-mono text-[9px] font-semibold tabular-nums text-semantic-amber">
                     {pendingCount}
                   </span>
                 )}

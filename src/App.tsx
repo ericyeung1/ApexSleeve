@@ -1,8 +1,18 @@
 import { useCallback, useState } from 'react';
-import type { TradingMode, UpdateBotConfigInput } from '../shared/schemas/trading';
+import { BellRing, X } from 'lucide-react';
+import type {
+  CreateAlertRuleInput,
+  CreateBybitAccountInput,
+  ManualOrderInput,
+  TradingMode,
+  UpdateAlertRuleInput,
+  UpdateBotConfigInput,
+  UpdateBybitAccountInput,
+  UpdatePositionStopsInput,
+} from '../shared/schemas/trading';
+import { AccountsView } from './components/AccountsView';
 import { AiDeskView } from './components/AiDeskView';
 import { AuthModal } from './components/AuthModal';
-import { BacktestView } from './components/BacktestView';
 import { ChartsView } from './components/ChartsView';
 import { KillSwitchModal } from './components/KillSwitchModal';
 import { LayoutShell, type NavTabId } from './components/LayoutShell';
@@ -32,36 +42,79 @@ export default function App() {
   );
 
   const handleUpdateConfig = useCallback(
-    (patch: UpdateBotConfigInput) => guardWrite(() => socket.updateConfig(patch)),
+    (patch: UpdateBotConfigInput, accountId?: string) =>
+      guardWrite(() => socket.updateConfig(patch, accountId)),
     [guardWrite, socket]
   );
 
   const handleToggleSleeve = useCallback(
-    (sleeveId: string, enabled: boolean) =>
-      guardWrite(() => socket.toggleSleeve(sleeveId, enabled)),
+    (sleeveId: string, enabled: boolean, accountId?: string) =>
+      guardWrite(() => socket.toggleSleeve(sleeveId, enabled, accountId)),
     [guardWrite, socket]
   );
 
   const handleSwitchMode = useCallback(
-    (mode: TradingMode, confirmationText?: string) =>
-      guardWrite(() => socket.switchMode(mode, confirmationText)),
+    (mode: TradingMode, confirmationText?: string, accountId?: string) =>
+      guardWrite(() => socket.switchMode(mode, confirmationText, accountId)),
     [guardWrite, socket]
   );
 
   const handleClosePosition = useCallback(
-    async (sleeveId: string) => {
-      await guardWrite(() => socket.closePosition(sleeveId));
+    async (sleeveId: string, accountId?: string) => {
+      await guardWrite(() => socket.closePosition(sleeveId, accountId));
     },
     [guardWrite, socket]
   );
 
+  const handlePartialClosePosition = useCallback(
+    (sleeveId: string, closePct: number, accountId?: string) =>
+      guardWrite(() => socket.partialClosePosition(sleeveId, closePct, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handlePlaceManualOrder = useCallback(
+    (input: ManualOrderInput, accountId?: string) =>
+      guardWrite(() => socket.placeManualOrder(input, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleUpdatePositionStops = useCallback(
+    (sleeveId: string, input: UpdatePositionStopsInput, accountId?: string) =>
+      guardWrite(() => socket.updatePositionStops(sleeveId, input, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleTestAlert = useCallback(
+    (discordWebhookUrl?: string, accountId?: string) =>
+      guardWrite(() => socket.testAlert(discordWebhookUrl, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleCreateAlertRule = useCallback(
+    (input: CreateAlertRuleInput, accountId?: string) =>
+      guardWrite(() => socket.createAlertRule(input, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleUpdateAlertRule = useCallback(
+    (ruleId: string, patch: UpdateAlertRuleInput) =>
+      guardWrite(() => socket.updateAlertRule(ruleId, patch)),
+    [guardWrite, socket]
+  );
+
+  const handleDeleteAlertRule = useCallback(
+    (ruleId: string) => guardWrite(() => socket.deleteAlertRule(ruleId)),
+    [guardWrite, socket]
+  );
+
   const handleCancelOrder = useCallback(
-    (orderId: string) => guardWrite(() => socket.cancelOrder(orderId)),
+    (orderId: string, accountId?: string) =>
+      guardWrite(() => socket.cancelOrder(orderId, accountId)),
     [guardWrite, socket]
   );
 
   const handleSync = useCallback(
-    () => guardWrite(() => socket.triggerSync()),
+    (accountId?: string) => guardWrite(() => socket.triggerSync(accountId)),
     [guardWrite, socket]
   );
 
@@ -70,17 +123,90 @@ export default function App() {
   }, [guardWrite, socket]);
 
   const handleRunAgentReview = useCallback(
-    (focusPrompt?: string) => guardWrite(() => socket.runAgentReview(focusPrompt)),
+    (focusPrompt?: string, accountId?: string) =>
+      guardWrite(() => socket.runAgentReview(focusPrompt, accountId)),
     [guardWrite, socket]
   );
 
   const handleApproveProposal = useCallback(
-    (proposalId: string) => guardWrite(() => socket.approveAgentProposal(proposalId)),
+    (proposalId: string, accountId?: string) =>
+      guardWrite(() => socket.approveAgentProposal(proposalId, accountId)),
     [guardWrite, socket]
   );
 
   const handleRejectProposal = useCallback(
-    (proposalId: string) => guardWrite(() => socket.rejectAgentProposal(proposalId)),
+    (proposalId: string, accountId?: string) =>
+      guardWrite(() => socket.rejectAgentProposal(proposalId, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleCreateAccount = useCallback(
+    (input: CreateBybitAccountInput) => guardWrite(() => socket.createAccount(input)),
+    [guardWrite, socket]
+  );
+
+  const handleUpdateAccount = useCallback(
+    (accountId: string, input: UpdateBybitAccountInput) =>
+      guardWrite(() => socket.updateAccount(accountId, input)),
+    [guardWrite, socket]
+  );
+
+  const handleDeleteAccount = useCallback(
+    (accountId: string) => guardWrite(() => socket.deleteAccount(accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleTestAccountConnection = useCallback(
+    (accountId: string) => guardWrite(() => socket.testAccountConnection(accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleToggleAccountPause = useCallback(
+    (accountId: string, paused: boolean) =>
+      guardWrite(() => socket.toggleAccountPause(accountId, paused)),
+    [guardWrite, socket]
+  );
+
+  const handleCopyStrategyFrom = useCallback(
+    (targetAccountId: string, sourceAccountId: string) =>
+      guardWrite(() => socket.copyStrategyFrom(targetAccountId, sourceAccountId)),
+    [guardWrite, socket]
+  );
+
+  const handleResetPaperAccount = useCallback(
+    (accountId: string) => guardWrite(() => socket.resetPaperAccount(accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleValidateStrategySpec = useCallback(
+    (specJson: string) => guardWrite(() => socket.validateStrategySpec(specJson)),
+    [guardWrite, socket]
+  );
+
+  const handleUploadStrategySpec = useCallback(
+    (specJson: string) => guardWrite(() => socket.uploadStrategySpec(specJson)),
+    [guardWrite, socket]
+  );
+
+  const handleUpdateStrategySpec = useCallback(
+    (id: string, specJson: string) => guardWrite(() => socket.updateStrategySpec(id, specJson)),
+    [guardWrite, socket]
+  );
+
+  const handleActivateStrategySpec = useCallback(
+    (id: string, accountId?: string) =>
+      guardWrite(() => socket.activateStrategySpec(id, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleDeactivateStrategySpec = useCallback(
+    (id: string, accountId?: string) =>
+      guardWrite(() => socket.deactivateStrategySpec(id, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleDeleteStrategySpec = useCallback(
+    (id: string) => guardWrite(() => socket.deleteStrategySpec(id)),
     [guardWrite, socket]
   );
 
@@ -88,12 +214,34 @@ export default function App() {
     <LayoutShell
       activeTab={activeTab}
       onSelectTab={setActiveTab}
+      selectedAccountId={socket.selectedAccountId}
+      onSelectAccount={socket.selectAccount}
       state={socket.state}
       wsConnected={socket.wsConnected}
       authStatus={socket.authStatus}
       onOpenAuth={() => setAuthModalOpen(true)}
       onOpenKillSwitch={() => setKillModalOpen(true)}
     >
+      {socket.alertBanner && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-semantic-amber/50 bg-semantic-amber-muted/40 px-4 py-2.5 text-xs text-semantic-amber"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <BellRing className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="font-mono break-words">{socket.alertBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss alert notification"
+            onClick={socket.dismissAlertBanner}
+            className="rounded p-1 hover:bg-surface-hover shrink-0"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {socket.loading && !socket.state ? (
         <DashboardSkeleton />
       ) : socket.error && !socket.state ? (
@@ -114,16 +262,42 @@ export default function App() {
             <OverviewView
               state={socket.state}
               onClosePosition={handleClosePosition}
+              onPartialClosePosition={handlePartialClosePosition}
+              onPlaceManualOrder={handlePlaceManualOrder}
+              onUpdatePositionStops={handleUpdatePositionStops}
               onSync={handleSync}
+              onSelectAccount={socket.selectAccount}
               onNavigateTab={setActiveTab}
+            />
+          )}
+
+          {activeTab === 'accounts' && (
+            <AccountsView
+              state={socket.state}
+              onSelectAccount={socket.selectAccount}
+              onNavigateTab={setActiveTab}
+              onCreateAccount={handleCreateAccount}
+              onUpdateAccount={handleUpdateAccount}
+              onDeleteAccount={handleDeleteAccount}
+              onTestConnection={handleTestAccountConnection}
+              onTogglePause={handleToggleAccountPause}
+              onResetPaper={handleResetPaperAccount}
             />
           )}
 
           {activeTab === 'sleeves' && (
             <SleevesStrategyView
               state={socket.state}
+              onSelectAccount={socket.selectAccount}
               onUpdateConfig={handleUpdateConfig}
               onToggleSleeve={handleToggleSleeve}
+              onCopyStrategyFrom={handleCopyStrategyFrom}
+              onValidateStrategySpec={handleValidateStrategySpec as never}
+              onUploadStrategySpec={handleUploadStrategySpec}
+              onUpdateStrategySpec={handleUpdateStrategySpec}
+              onActivateStrategySpec={handleActivateStrategySpec}
+              onDeactivateStrategySpec={handleDeactivateStrategySpec}
+              onDeleteStrategySpec={handleDeleteStrategySpec}
             />
           )}
 
@@ -136,11 +310,10 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'backtests' && <BacktestView />}
-
           {activeTab === 'ai-desk' && (
             <AiDeskView
               state={socket.state}
+              onSelectAccount={socket.selectAccount}
               onRunReview={handleRunAgentReview}
               onApproveProposal={handleApproveProposal}
               onRejectProposal={handleRejectProposal}
@@ -151,9 +324,14 @@ export default function App() {
             <RiskLogsView
               state={socket.state}
               authStatus={socket.authStatus}
+              onSelectAccount={socket.selectAccount}
               onOpenAuth={() => setAuthModalOpen(true)}
               onLockSession={socket.lockSession}
               onUpdateConfig={handleUpdateConfig}
+              onTestAlert={handleTestAlert}
+              onCreateAlertRule={handleCreateAlertRule}
+              onUpdateAlertRule={handleUpdateAlertRule}
+              onDeleteAlertRule={handleDeleteAlertRule}
               onSwitchMode={handleSwitchMode}
               onRebalance={() => guardWrite(() => socket.triggerRebalance())}
               onSync={handleSync}
@@ -175,6 +353,7 @@ export default function App() {
       <KillSwitchModal
         open={killModalOpen}
         mode={socket.state?.config.mode ?? 'PAPER'}
+        scopeLabel={socket.state?.selectedAccountName ?? 'All Accounts'}
         openPositionCount={socket.state?.positions.length ?? 0}
         onClose={() => setKillModalOpen(false)}
         onConfirm={handleKillSwitch}

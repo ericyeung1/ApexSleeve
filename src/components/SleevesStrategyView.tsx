@@ -1,28 +1,74 @@
-import React, { useEffect, useState } from 'react';
-import { Save } from 'lucide-react';
-import type {
-  BotConfig,
-  DashboardState,
-  OrderMode,
-  PostOnlyFallback,
-  PresetName,
-  Timeframe,
-  UpdateBotConfigInput,
+import React, { useEffect, useMemo, useState } from 'react';
+import { Copy, Lock, Save } from 'lucide-react';
+import {
+  DEFAULT_TRADING_SYMBOLS,
+  SUPPORTED_TRADING_SYMBOLS,
+  type BotConfig,
+  type DashboardState,
+  type OrderMode,
+  type PostOnlyFallback,
+  type PresetName,
+  type Timeframe,
+  type TradingSymbol,
+  type UpdateBotConfigInput,
 } from '../../shared/schemas/trading';
 import { formatPrice, formatUsdt } from '../utils/format';
+import { BacktestPanel, type AppliedOptimizationParams } from './BacktestPanel';
+import {
+  StrategyUploadPanel,
+  type StrategyValidationResponse,
+} from './StrategyUploadPanel';
+
+function formatEngineLabel(engine: string, short = false): string {
+  switch (engine) {
+    case 'KELTNER_BREAKOUT':
+      return short ? 'Engine A · Keltner' : 'Engine A · Keltner L/S';
+    case 'SUPERTREND_EMA200':
+      return short ? 'Engine B · Supertrend' : 'Engine B · Supertrend + EMA200';
+    case 'DONCHIAN_SUPERTREND':
+      return short ? 'Engine C · D34/ST3.4' : 'Engine C · D34/ST3.4 ISO 1%';
+    case 'CUSTOM_SPEC':
+      return 'Custom Spec Engine';
+    default:
+      return engine;
+  }
+}
 
 interface SleevesStrategyViewProps {
   state: DashboardState;
-  onUpdateConfig: (patch: UpdateBotConfigInput) => Promise<{ ok: boolean; error?: string }>;
-  onToggleSleeve: (sleeveId: string, enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
+  onSelectAccount: (accountId: string) => void;
+  onUpdateConfig: (patch: UpdateBotConfigInput, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onToggleSleeve: (sleeveId: string, enabled: boolean, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onCopyStrategyFrom: (targetAccountId: string, sourceAccountId: string) => Promise<{ ok: boolean; error?: string }>;
+  onValidateStrategySpec: (specJson: string) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: StrategyValidationResponse;
+  }>;
+  onUploadStrategySpec: (specJson: string) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateStrategySpec: (id: string, specJson: string) => Promise<{ ok: boolean; error?: string }>;
+  onActivateStrategySpec: (
+    id: string,
+    accountId?: string
+  ) => Promise<{ ok: boolean; error?: string; data?: { notices?: string[] } }>;
+  onDeactivateStrategySpec: (id: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteStrategySpec: (id: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   state,
+  onSelectAccount,
   onUpdateConfig,
   onToggleSleeve,
+  onCopyStrategyFrom,
+  onValidateStrategySpec,
+  onUploadStrategySpec,
+  onUpdateStrategySpec,
+  onActivateStrategySpec,
+  onDeactivateStrategySpec,
+  onDeleteStrategySpec,
 }) => {
-  const { config, sleeves } = state;
+  const { config, sleeves, accounts, isConsolidated, selectedAccountId, selectedAccountName, kpis } = state;
 
   const [preset, setPreset] = useState<PresetName>(config.preset);
   const [riskProfile, setRiskProfile] = useState<BotConfig['riskProfile']>(config.riskProfile);
@@ -47,8 +93,15 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   const [btcTimeframeOverride, setBtcTimeframeOverride] = useState<Timeframe>(
     config.btcTimeframeOverride
   );
+  const [tradingSymbols, setTradingSymbols] = useState<TradingSymbol[]>(
+    config.tradingSymbols && config.tradingSymbols.length > 0
+      ? config.tradingSymbols
+      : [...DEFAULT_TRADING_SYMBOLS]
+  );
 
   const [saving, setSaving] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const [copySourceId, setCopySourceId] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
@@ -72,7 +125,66 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
     setTwapSlices(config.twapSlices);
     setTwapIntervalSec(config.twapIntervalSec);
     setBtcTimeframeOverride(config.btcTimeframeOverride);
+    setTradingSymbols(
+      config.tradingSymbols && config.tradingSymbols.length > 0
+        ? config.tradingSymbols
+        : [...DEFAULT_TRADING_SYMBOLS]
+    );
   }, [config]);
+
+  const targetAccountId = isConsolidated ? (accounts[0]?.id ?? 'default') : selectedAccountId;
+
+  const openPositionSymbols = useMemo(() => {
+    const set = new Set<TradingSymbol>();
+    for (const pos of state.positions) {
+      if (!isConsolidated || pos.accountId === targetAccountId) {
+        set.add(pos.symbol);
+      }
+    }
+    return set;
+  }, [state.positions, isConsolidated, targetAccountId]);
+
+  const toggleTradingSymbol = (sym: TradingSymbol) => {
+    if (tradingSymbols.includes(sym)) {
+      if (openPositionSymbols.has(sym)) {
+        setFeedback({
+          type: 'err',
+          text: `Close open ${sym} position before removing ${sym} from this account.`,
+        });
+        return;
+      }
+      if (tradingSymbols.length <= 1) {
+        setFeedback({ type: 'err', text: 'At least 1 trading pair must remain selected.' });
+        return;
+      }
+      setFeedback(null);
+      setTradingSymbols(tradingSymbols.filter((s) => s !== sym));
+    } else {
+      if (tradingSymbols.length >= 8) {
+        setFeedback({ type: 'err', text: 'Maximum 8 active trading pairs per account.' });
+        return;
+      }
+      setFeedback(null);
+      setTradingSymbols(
+        SUPPORTED_TRADING_SYMBOLS.filter((s) => s === sym || tradingSymbols.includes(s))
+      );
+    }
+  };
+
+  const handleApplyOptimized = (params: AppliedOptimizationParams) => {
+    setSlAtrMultiplier(params.slAtrMultiplier);
+    setTpRMultiple(params.tpRMultiple);
+    setUseTrailingAtrStop(params.useTrailingAtrStop);
+    setTrailingAtrMultiplier(params.trailingAtrMultiplier);
+    setFeedback({
+      type: 'ok',
+      text: `Applied optimized parameters (SL ${params.slAtrMultiplier}x ATR, ${
+        params.useTrailingAtrStop
+          ? `Trailing ${params.trailingAtrMultiplier}x ATR`
+          : `Fixed ${params.tpRMultiple}R TP`
+      }) to draft — click Save Strategy Config to activate.`,
+    });
+  };
 
   const applyRiskProfile = (profile: 'BALANCED' | 'AGGRESSIVE') => {
     setRiskProfile(profile);
@@ -109,6 +221,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
       twapSlices,
       twapIntervalSec,
       btcTimeframeOverride,
+      tradingSymbols,
     });
     setSaving(false);
     if (res.ok) {
@@ -118,14 +231,62 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
     }
   };
 
-  const handleSleeveSwitch = async (id: string, nextEnabled: boolean) => {
-    setTogglingId(id);
-    await onToggleSleeve(id, nextEnabled);
+  const handleSleeveSwitch = async (id: string, nextEnabled: boolean, accountId?: string) => {
+    const key = `${accountId ?? ''}:${id}`;
+    setTogglingId(key);
+    await onToggleSleeve(id, nextEnabled, accountId);
     setTogglingId(null);
   };
 
+  const copyCandidates = accounts.filter((a) => a.id !== targetAccountId);
+
+  const handleCopyStrategy = async () => {
+    const srcId = copySourceId || copyCandidates[0]?.id;
+    if (!srcId) return;
+    setCopying(true);
+    setFeedback(null);
+    const res = await onCopyStrategyFrom(targetAccountId, srcId);
+    setCopying(false);
+    if (res.ok) {
+      const srcName = accounts.find((a) => a.id === srcId)?.name ?? srcId;
+      setFeedback({ type: 'ok', text: `Copied strategy parameters from ${srcName}.` });
+    } else if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    }
+  };
+
+  const targetAccountLabel = isConsolidated
+    ? `${accounts[0]?.name ?? 'Primary Desk'} (Primary)`
+    : `${selectedAccountName} (${config.mode})`;
+
   return (
     <div className="space-y-5">
+      {isConsolidated && accounts.length > 1 && (
+        <section className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="text-xs text-text-secondary">
+            Viewing <span className="font-semibold text-text-primary">All Accounts ({accounts.length})</span>. Strategy edits below apply to{' '}
+            <span className="font-semibold text-text-primary">{accounts[0]?.name ?? 'Primary Desk'}</span> — switch account to configure another strategy independently.
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="strategy-account-picker" className="text-xs text-text-muted whitespace-nowrap">
+              Configure Account
+            </label>
+            <select
+              id="strategy-account-picker"
+              value={accounts[0]?.id ?? ''}
+              onChange={(e) => onSelectAccount(e.target.value)}
+              className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary min-h-[38px]"
+            >
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({a.preset} · {a.mode})
+                </option>
+              ))}
+            </select>
+          </div>
+        </section>
+      )}
+
       {/* Preset & Parameter Editor */}
       <form
         onSubmit={handleSave}
@@ -133,26 +294,63 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-text-primary">Strategy Preset & Execution Rules</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-text-primary">Strategy Preset & Execution Rules</h2>
+              <span className="font-mono text-[11px] text-accent-primary">{targetAccountLabel}</span>
+            </div>
             <p className="text-xs text-text-muted mt-0.5">
               Evaluates strictly on confirmed closed candles. Orders execute at next candle open with exchange-native SL/TP.
             </p>
           </div>
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[42px]"
-          >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            {saving ? 'Saving...' : 'Save Strategy Config'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {copyCandidates.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="Source account to copy strategy from"
+                  value={copySourceId || copyCandidates[0]?.id || ''}
+                  onChange={(e) => setCopySourceId(e.target.value)}
+                  className="rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs text-text-primary min-h-[42px]"
+                >
+                  {copyCandidates.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      From {a.name} ({a.preset})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={copying}
+                  onClick={() => void handleCopyStrategy()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[42px]"
+                >
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{copying ? 'Copying...' : 'Copy'}</span>
+                </button>
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center justify-center gap-2 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[42px]"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              {saving ? 'Saving...' : 'Save Strategy Config'}
+            </button>
+          </div>
         </div>
 
         {/* Preset & Risk Quick Selectors */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-2">
-            <span className="block text-xs font-medium text-text-secondary">Sleeve Preset</span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="block text-xs font-medium text-text-secondary">Sleeve Preset</span>
+              {config.preset === 'CUSTOM_STRATEGY' && config.activeCustomStrategyId && (
+                <span className="rounded bg-accent-primary/20 px-1.5 py-0.5 font-mono text-[10px] text-accent-primary">
+                  Active Custom: {config.activeCustomStrategyId}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setPreset('8Sleeve_Dual')}
@@ -163,7 +361,9 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 }`}
               >
                 <div className="text-xs font-semibold">8Sleeve_Dual</div>
-                <div className="text-[11px] text-text-muted">Engine A + B · 4 coins</div>
+                <div className="text-[11px] text-text-muted">
+                  Engine A + B · {tradingSymbols.length} pairs
+                </div>
               </button>
               <button
                 type="button"
@@ -175,7 +375,23 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 }`}
               >
                 <div className="text-xs font-semibold">4Coin_Keltner</div>
-                <div className="text-[11px] text-text-muted">Engine A only · 4H</div>
+                <div className="text-[11px] text-text-muted">
+                  Engine A only · {tradingSymbols.length} pairs
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreset('D34_ST34_ISO1Pct')}
+                className={`rounded-md border px-3 py-2 text-left transition-colors min-h-[44px] ${
+                  preset === 'D34_ST34_ISO1Pct'
+                    ? 'border-accent-primary bg-accent-primary/15 text-text-primary'
+                    : 'border-border-subtle bg-surface-elevated text-text-secondary hover:bg-surface-hover'
+                }`}
+              >
+                <div className="text-xs font-semibold">D34_ST34_ISO1Pct</div>
+                <div className="text-[11px] text-text-muted">
+                  Engine C · ISO 1% cap
+                </div>
               </button>
             </div>
           </div>
@@ -212,6 +428,72 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 </div>
               </button>
             </div>
+          </div>
+        </div>
+
+        {/* Trading Pairs Universe (1–8 pairs from 12 Bybit USDT Perpetuals) */}
+        <div
+          className="rounded-md border border-border-subtle bg-surface p-3 space-y-2.5"
+          data-testid="trading-pairs-picker"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="block text-xs font-medium text-text-secondary">
+                Trading Pairs Universe (Bybit USDT Perpetual)
+              </span>
+              <span className="block text-[11px] text-text-muted">
+                Choose 1 to 8 pairs for this account&apos;s sleeves, charts, backtester, and optimizer. Pairs with open positions stay locked until closed.
+              </span>
+            </div>
+            <span className="font-mono text-xs text-accent-primary tabular-nums whitespace-nowrap">
+              {tradingSymbols.length} / 8 active
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
+            {SUPPORTED_TRADING_SYMBOLS.map((sym) => {
+              const selected = tradingSymbols.includes(sym);
+              const locked = openPositionSymbols.has(sym);
+              const ticker = state.tickers[sym];
+              const maxReached = !selected && tradingSymbols.length >= 8;
+
+              return (
+                <button
+                  key={sym}
+                  type="button"
+                  disabled={maxReached}
+                  aria-pressed={selected}
+                  onClick={() => toggleTradingSymbol(sym)}
+                  title={
+                    locked
+                      ? `${sym} has an open position and cannot be removed until closed`
+                      : selected
+                        ? `Remove ${sym}`
+                        : `Add ${sym}`
+                  }
+                  className={`rounded-md border px-2.5 py-2 text-left transition-colors disabled:opacity-35 min-h-[44px] ${
+                    selected
+                      ? 'border-accent-primary bg-accent-primary/15 text-text-primary'
+                      : 'border-border-subtle bg-surface-elevated text-text-secondary hover:bg-surface-hover'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono text-xs font-semibold">
+                      {sym.replace('USDT', '')}
+                    </span>
+                    {locked && (
+                      <Lock
+                        className="h-3 w-3 text-semantic-amber shrink-0"
+                        aria-label="Open position locked"
+                      />
+                    )}
+                  </div>
+                  <div className="font-mono text-[10px] tabular-nums text-text-muted truncate mt-0.5">
+                    {ticker ? formatPrice(sym, ticker.price) : '—'}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -500,6 +782,41 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         )}
       </form>
 
+      {/* Pluggable Zero-Rebuild Uploadable Strategy Engine */}
+      <StrategyUploadPanel
+        strategies={state.customStrategies ?? []}
+        targetAccountId={targetAccountId}
+        targetAccountLabel={targetAccountLabel}
+        onValidateSpec={onValidateStrategySpec}
+        onUploadSpec={onUploadStrategySpec}
+        onUpdateSpec={onUpdateStrategySpec}
+        onActivateSpec={onActivateStrategySpec}
+        onDeactivateSpec={onDeactivateStrategySpec}
+        onDeleteSpec={onDeleteStrategySpec}
+      />
+
+      {/* Historical Strategy Backtester & Parameter Optimizer */}
+      <BacktestPanel
+        draftParams={{
+          preset,
+          riskPerTradePct,
+          maxLeverage,
+          slAtrMultiplier,
+          slMinDistancePct,
+          slMaxDistancePct,
+          tpRMultiple,
+          useTrailingAtrStop,
+          trailingAtrMultiplier,
+          orderMode,
+          btcTimeframeOverride,
+          maxGrossLeverageCap: config.maxGrossLeverageCap,
+          symbols: tradingSymbols,
+        }}
+        defaultEquity={kpis.totalEquity > 0 ? kpis.totalEquity : 25000}
+        accountLabel={targetAccountLabel}
+        onApplyOptimized={handleApplyOptimized}
+      />
+
       {/* Per-Sleeve Live Indicator Readouts & Toggles */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
         <div className="flex items-center justify-between gap-2 mb-3">
@@ -531,15 +848,18 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle/70 text-xs">
-              {sleeves.map((s) => (
-                <tr key={s.id} className="hover:bg-surface-hover/50 transition-colors">
+              {sleeves.map((s) => {
+                const toggleKey = `${s.accountId ?? ''}:${s.id}`;
+                return (
+                <tr key={`${s.accountId ?? 'def'}:${s.id}`} className="hover:bg-surface-hover/50 transition-colors">
                   <td className="py-2.5 pr-2 truncate">
                     <div className="font-semibold text-text-primary truncate">
                       {s.symbol}{' '}
                       <span className="font-mono font-normal text-text-muted">{s.timeframe}</span>
                     </div>
                     <div className="text-[11px] text-text-muted truncate">
-                      {s.engine === 'KELTNER_BREAKOUT' ? 'Engine A · Keltner' : 'Engine B · Supertrend'}
+                      {formatEngineLabel(s.engine, true)}
+                      {isConsolidated && s.accountName ? ` · ${s.accountName}` : ''}
                     </div>
                   </td>
                   <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary truncate">
@@ -593,9 +913,9 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                       type="button"
                       role="switch"
                       aria-checked={s.enabled}
-                      aria-label={`Toggle ${s.symbol} ${s.engine} sleeve`}
-                      disabled={togglingId === s.id}
-                      onClick={() => handleSleeveSwitch(s.id, !s.enabled)}
+                      aria-label={`Toggle ${s.symbol} ${s.engine} sleeve${s.accountName ? ` for ${s.accountName}` : ''}`}
+                      disabled={togglingId === toggleKey}
+                      onClick={() => handleSleeveSwitch(s.id, !s.enabled, s.accountId)}
                       className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
                         s.enabled ? 'bg-accent-primary' : 'bg-border-strong'
                       }`}
@@ -608,16 +928,19 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
 
         {/* Mobile Stacked Cards */}
         <div className="md:hidden space-y-3">
-          {sleeves.map((s) => (
+          {sleeves.map((s) => {
+            const toggleKey = `${s.accountId ?? ''}:${s.id}`;
+            return (
             <div
-              key={s.id}
+              key={`${s.accountId ?? 'def'}:${s.id}`}
               className="rounded-lg border border-border-subtle bg-surface p-3.5 space-y-2.5"
             >
               <div className="flex items-center justify-between gap-2">
@@ -638,7 +961,8 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-text-muted mt-0.5">
-                    {s.engine === 'KELTNER_BREAKOUT' ? 'Engine A · Keltner L/S' : 'Engine B · Supertrend + EMA200'}
+                    {formatEngineLabel(s.engine, false)}
+                    {isConsolidated && s.accountName ? ` · ${s.accountName}` : ''}
                   </p>
                 </div>
 
@@ -646,9 +970,9 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                   type="button"
                   role="switch"
                   aria-checked={s.enabled}
-                  aria-label={`Toggle ${s.symbol} ${s.engine} sleeve`}
-                  disabled={togglingId === s.id}
-                  onClick={() => handleSleeveSwitch(s.id, !s.enabled)}
+                  aria-label={`Toggle ${s.symbol} ${s.engine} sleeve${s.accountName ? ` for ${s.accountName}` : ''}`}
+                  disabled={togglingId === toggleKey}
+                  onClick={() => handleSleeveSwitch(s.id, !s.enabled, s.accountId)}
                   className="flex items-center justify-center min-h-[44px] min-w-[48px]"
                 >
                   <span
@@ -706,7 +1030,8 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 </span>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       </section>
     </div>

@@ -5,6 +5,7 @@ import type { TradingMode } from '../../shared/schemas/trading';
 interface KillSwitchModalProps {
   open: boolean;
   mode: TradingMode;
+  scopeLabel?: string;
   openPositionCount: number;
   onClose: () => void;
   onConfirm: () => Promise<void>;
@@ -13,6 +14,7 @@ interface KillSwitchModalProps {
 export const KillSwitchModal: React.FC<KillSwitchModalProps> = ({
   open,
   mode,
+  scopeLabel,
   openPositionCount,
   onClose,
   onConfirm,
@@ -49,7 +51,7 @@ export const KillSwitchModal: React.FC<KillSwitchModalProps> = ({
                 Activate Emergency Kill Switch
               </h2>
               <p className="text-xs text-text-muted mt-0.5">
-                Environment: {mode} · Open positions: {openPositionCount}
+                Scope: {scopeLabel ?? mode} · Open positions: {openPositionCount}
               </p>
             </div>
           </div>

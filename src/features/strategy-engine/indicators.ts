@@ -40,13 +40,23 @@ export function calculateEMA(values: readonly number[], period: number): Array<n
   return result;
 }
 
+function isFinitePositive(value: number): boolean {
+  return Number.isFinite(value) && value > 0;
+}
+
+function isValidCandle(c: Candle): boolean {
+  return (
+    isFinitePositive(c.open) &&
+    isFinitePositive(c.high) &&
+    isFinitePositive(c.low) &&
+    isFinitePositive(c.close) &&
+    c.high >= c.low
+  );
+}
+
 /**
  * Computes Wilder's Average True Range (ATR) strictly on closed OHLC candles.
- * True Range:
- *  - bar 0: high - low
- *  - bar i > 0: max(high - low, |high - prevClose|, |low - prevClose|)
- * First ATR at index `period - 1` is SMA of first `period` True Ranges,
- * followed by Wilder smoothing: ATR_i = (ATR_{i-1} * (period - 1) + TR_i) / period.
+ * NaN/gap-safe: corrupt/non-finite candles emit null without poisoning subsequent bars.
  */
 export function calculateWilderATR(
   candles: readonly Candle[],
@@ -57,32 +67,83 @@ export function calculateWilderATR(
     return result;
   }
 
-  const trueRanges: number[] = new Array(candles.length);
+  let prevValidClose: number | null = null;
+  let warmupSum = 0;
+  let warmupCount = 0;
+  let prevAtr: number | null = null;
+
   for (let i = 0; i < candles.length; i += 1) {
     const c = candles[i];
-    if (i === 0) {
-      trueRanges[i] = c.high - c.low;
+    if (!isValidCandle(c)) {
+      result[i] = null;
+      continue;
+    }
+
+    const hl = c.high - c.low;
+    const tr =
+      prevValidClose === null
+        ? hl
+        : Math.max(hl, Math.abs(c.high - prevValidClose), Math.abs(c.low - prevValidClose));
+    prevValidClose = c.close;
+
+    if (!Number.isFinite(tr) || tr < 0) {
+      result[i] = null;
+      continue;
+    }
+
+    if (prevAtr === null) {
+      warmupSum += tr;
+      warmupCount += 1;
+      if (warmupCount === period) {
+        prevAtr = warmupSum / period;
+        result[i] = prevAtr;
+      }
     } else {
-      const prevClose = candles[i - 1].close;
-      const hl = c.high - c.low;
-      const hc = Math.abs(c.high - prevClose);
-      const lc = Math.abs(c.low - prevClose);
-      trueRanges[i] = Math.max(hl, hc, lc);
+      prevAtr = (prevAtr * (period - 1) + tr) / period;
+      result[i] = prevAtr;
     }
   }
 
-  let initialSum = 0;
-  for (let i = 0; i < period; i += 1) {
-    initialSum += trueRanges[i];
-  }
-  let prevAtr = initialSum / period;
-  result[period - 1] = prevAtr;
+  return result;
+}
 
-  for (let i = period; i < candles.length; i += 1) {
-    prevAtr = (prevAtr * (period - 1) + trueRanges[i]) / period;
-    result[i] = prevAtr;
-  }
+export interface DonchianPoint {
+  high: number | null;
+  low: number | null;
+}
 
+/**
+ * Computes strictly causal Donchian High/Low over the PRIOR `period` bars [i - period .. i - 1],
+ * explicitly excluding bar `i` to guarantee zero look-ahead bias.
+ */
+export function calculateDonchianCausal(
+  candles: readonly Candle[],
+  period: number = 34
+): DonchianPoint[] {
+  const result: DonchianPoint[] = new Array(candles.length);
+  for (let i = 0; i < candles.length; i += 1) {
+    if (period <= 0 || i < period) {
+      result[i] = { high: null, low: null };
+      continue;
+    }
+
+    let maxHigh = -Infinity;
+    let minLow = Infinity;
+    let validCount = 0;
+    for (let j = i - period; j < i; j += 1) {
+      const c = candles[j];
+      if (!isValidCandle(c)) continue;
+      if (c.high > maxHigh) maxHigh = c.high;
+      if (c.low < minLow) minLow = c.low;
+      validCount += 1;
+    }
+
+    if (validCount === 0 || !Number.isFinite(maxHigh) || !Number.isFinite(minLow)) {
+      result[i] = { high: null, low: null };
+    } else {
+      result[i] = { high: maxHigh, low: minLow };
+    }
+  }
   return result;
 }
 
@@ -130,7 +191,8 @@ export interface SupertrendPoint {
 
 /**
  * Computes Supertrend(period=14, multiplier=4.0) using Wilder ATR.
- * Direction: +1 (bullish, trailing support = finalLower), -1 (bearish, trailing resistance = finalUpper), 0 (warmup).
+ * NaN/gap-safe: corrupt/non-finite candles emit neutral null without poisoning
+ * subsequent bars' trailing band state.
  */
 export function calculateSupertrend(
   candles: readonly Candle[],
@@ -143,12 +205,13 @@ export function calculateSupertrend(
   let prevFinalUpper: number | null = null;
   let prevFinalLower: number | null = null;
   let prevDirection: SignalDirection = 0;
+  let prevValidClose: number | null = null;
 
   for (let i = 0; i < candles.length; i += 1) {
     const c = candles[i];
     const atr = atrSeries[i];
 
-    if (atr === null) {
+    if (atr === null || !Number.isFinite(atr) || !isValidCandle(c)) {
       result.push({
         value: null,
         direction: 0,
@@ -162,11 +225,17 @@ export function calculateSupertrend(
     const basicUpper = hl2 + multiplier * atr;
     const basicLower = hl2 - multiplier * atr;
 
-    if (prevFinalUpper === null || prevFinalLower === null || prevDirection === 0) {
+    if (
+      prevFinalUpper === null ||
+      prevFinalLower === null ||
+      prevDirection === 0 ||
+      prevValidClose === null
+    ) {
       const initialDir: SignalDirection = c.close >= hl2 ? 1 : -1;
       prevFinalUpper = basicUpper;
       prevFinalLower = basicLower;
       prevDirection = initialDir;
+      prevValidClose = c.close;
       result.push({
         value: initialDir === 1 ? basicLower : basicUpper,
         direction: initialDir,
@@ -176,11 +245,10 @@ export function calculateSupertrend(
       continue;
     }
 
-    const prevClose = candles[i - 1].close;
     const finalUpper: number =
-      basicUpper < prevFinalUpper || prevClose > prevFinalUpper ? basicUpper : prevFinalUpper;
+      basicUpper < prevFinalUpper || prevValidClose > prevFinalUpper ? basicUpper : prevFinalUpper;
     const finalLower: number =
-      basicLower > prevFinalLower || prevClose < prevFinalLower ? basicLower : prevFinalLower;
+      basicLower > prevFinalLower || prevValidClose < prevFinalLower ? basicLower : prevFinalLower;
 
     let direction: SignalDirection = prevDirection;
     if (prevDirection === -1 && c.close > finalUpper) {
@@ -194,6 +262,7 @@ export function calculateSupertrend(
     prevFinalUpper = finalUpper;
     prevFinalLower = finalLower;
     prevDirection = direction;
+    prevValidClose = c.close;
 
     result.push({
       value,
@@ -229,11 +298,15 @@ export function computeSeriesIndicators(candles: readonly Candle[]): IndicatorSn
   const closes = closed.map((c) => c.close);
   const keltner = calculateKeltner(closed, 20, 14, 2.0);
   const supertrend = calculateSupertrend(closed, 14, 4.0);
+  const supertrend34 = calculateSupertrend(closed, 14, 3.4);
+  const donchian34 = calculateDonchianCausal(closed, 34);
   const ema200 = calculateEMA(closes, 200);
 
   return closed.map((c, i) => {
     const k = keltner[i];
     const st = supertrend[i];
+    const st34 = supertrend34[i];
+    const d34 = donchian34[i];
     const e200 = ema200[i];
 
     let rawSignalA: SignalDirection = 0;
@@ -254,6 +327,15 @@ export function computeSeriesIndicators(candles: readonly Candle[]): IndicatorSn
       }
     }
 
+    let rawSignalC: SignalDirection = 0;
+    if (d34.high !== null && d34.low !== null && st34.direction !== 0 && e200 !== null) {
+      if (c.close > d34.high && st34.direction === 1 && c.close > e200) {
+        rawSignalC = 1;
+      } else if (c.close < d34.low && st34.direction === -1 && c.close < e200) {
+        rawSignalC = -1;
+      }
+    }
+
     return {
       timestamp: c.openTime,
       close: c.close,
@@ -266,6 +348,11 @@ export function computeSeriesIndicators(candles: readonly Candle[]): IndicatorSn
       supertrendDir: st.direction,
       rawSignalA,
       rawSignalB,
+      donchianHigh34: d34.high,
+      donchianLow34: d34.low,
+      supertrend34Value: st34.value,
+      supertrend34Dir: st34.direction,
+      rawSignalC,
     };
   });
 }
@@ -493,13 +580,205 @@ export function evaluateEngineB(
   };
 }
 
+export interface EngineCOptions {
+  benchmarkClose?: number | null;
+  benchmarkEma200?: number | null;
+  maxAtrPct?: number | null;
+  fundingRate8h?: number | null;
+  fundingCap8h?: number | null;
+  barsSinceStop?: number | null;
+  cooldownBarsAfterStop?: number;
+}
+
+/**
+ * Evaluates Engine C (D34/ST3.4 ISO 1% Hard-Cap: Causal Donchian 34 + Supertrend(14, 3.4)
+ * gated by BTC EMA(200) regime alignment).
+ * - Long entry: BTC regime bullish AND close > causal DonchianHigh(34) AND Supertrend(14,3.4) === +1
+ * - Short entry: BTC regime bearish AND close < causal DonchianLow(34) AND Supertrend(14,3.4) === -1
+ * - Long exit: Supertrend(14,3.4) < +1 OR close < causal DonchianLow(34)
+ * - Short exit: Supertrend(14,3.4) > -1 OR close > causal DonchianHigh(34)
+ */
+export function evaluateEngineC(
+  snapshot: IndicatorSnapshot,
+  currentSide: PositionSide | null,
+  lockoutDirection: PositionSide | null,
+  options: EngineCOptions = {}
+): StrategyAction {
+  const { close, atr14 } = snapshot;
+  const donchianHigh34 = snapshot.donchianHigh34 ?? null;
+  const donchianLow34 = snapshot.donchianLow34 ?? null;
+  const st34Dir: SignalDirection = snapshot.supertrend34Dir ?? 0;
+
+  const regimeClose =
+    options.benchmarkClose !== undefined && options.benchmarkClose !== null
+      ? options.benchmarkClose
+      : close;
+  const regimeEma200 =
+    options.benchmarkEma200 !== undefined ? options.benchmarkEma200 : snapshot.ema200;
+
+  const regimeLongOk = regimeEma200 !== null && regimeClose > regimeEma200;
+  const regimeShortOk = regimeEma200 !== null && regimeClose < regimeEma200;
+
+  let rawSignal: SignalDirection = 0;
+  if (donchianHigh34 !== null && donchianLow34 !== null && st34Dir !== 0 && regimeEma200 !== null) {
+    if (regimeLongOk && close > donchianHigh34 && st34Dir === 1) {
+      rawSignal = 1;
+    } else if (regimeShortOk && close < donchianLow34 && st34Dir === -1) {
+      rawSignal = -1;
+    }
+  }
+
+  const nextLockout = updateLockoutState(lockoutDirection, rawSignal);
+
+  if (donchianHigh34 === null || donchianLow34 === null || st34Dir === 0 || regimeEma200 === null) {
+    return {
+      action: 'HOLD',
+      reason: 'Warming up Donchian(34) / Supertrend(14,3.4) / Regime EMA(200)',
+      rawSignal: 0,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  if (currentSide === 'LONG') {
+    if (st34Dir < 1 || close < donchianLow34) {
+      return {
+        action: 'EXIT_TO_FLAT',
+        reason:
+          st34Dir < 1
+            ? 'D34/ST3.4 Long exit: Supertrend(14,3.4) flipped bearish'
+            : `D34/ST3.4 Long exit: close ${close.toFixed(4)} < DonchianLow34 ${donchianLow34.toFixed(4)}`,
+        rawSignal,
+        nextLockoutDirection: nextLockout,
+      };
+    }
+    return {
+      action: 'HOLD',
+      reason: 'Holding Long above DonchianLow(34) with bullish Supertrend(14,3.4)',
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  if (currentSide === 'SHORT') {
+    if (st34Dir > -1 || close > donchianHigh34) {
+      return {
+        action: 'EXIT_TO_FLAT',
+        reason:
+          st34Dir > -1
+            ? 'D34/ST3.4 Short exit: Supertrend(14,3.4) flipped bullish'
+            : `D34/ST3.4 Short exit: close ${close.toFixed(4)} > DonchianHigh34 ${donchianHigh34.toFixed(4)}`,
+        rawSignal,
+        nextLockoutDirection: nextLockout,
+      };
+    }
+    return {
+      action: 'HOLD',
+      reason: 'Holding Short below DonchianHigh(34) with bearish Supertrend(14,3.4)',
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  // Filter checks when flat
+  const atrPct = atr14 !== null && close > 0 ? (atr14 / close) * 100 : null;
+  if (
+    options.maxAtrPct !== undefined &&
+    options.maxAtrPct !== null &&
+    atrPct !== null &&
+    atrPct > options.maxAtrPct
+  ) {
+    return {
+      action: 'HOLD',
+      reason: `Blocked by maxAtrPct filter (${atrPct.toFixed(2)}% > ${options.maxAtrPct.toFixed(2)}%)`,
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  if (
+    options.fundingCap8h !== undefined &&
+    options.fundingCap8h !== null &&
+    options.fundingRate8h !== undefined &&
+    options.fundingRate8h !== null &&
+    Math.abs(options.fundingRate8h) > options.fundingCap8h
+  ) {
+    return {
+      action: 'HOLD',
+      reason: `Blocked by fundingCap8h filter (|${options.fundingRate8h.toFixed(4)}%| > ${options.fundingCap8h.toFixed(4)}%)`,
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  if (
+    options.cooldownBarsAfterStop &&
+    options.cooldownBarsAfterStop > 0 &&
+    options.barsSinceStop !== undefined &&
+    options.barsSinceStop !== null &&
+    options.barsSinceStop < options.cooldownBarsAfterStop
+  ) {
+    return {
+      action: 'HOLD',
+      reason: `Blocked by post-stop cooldown (${options.barsSinceStop}/${options.cooldownBarsAfterStop} bars)`,
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  if (rawSignal === 1) {
+    if (nextLockout === 'LONG') {
+      return {
+        action: 'HOLD',
+        reason: 'Long entry blocked by post-SL/TP re-entry lockout until signal resets',
+        rawSignal,
+        nextLockoutDirection: nextLockout,
+      };
+    }
+    return {
+      action: 'OPEN_LONG',
+      reason: `D34/ST3.4 Long breakout: close ${close.toFixed(4)} > DonchianHigh34 ${donchianHigh34.toFixed(4)} & ST3.4 bullish`,
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  if (rawSignal === -1) {
+    if (nextLockout === 'SHORT') {
+      return {
+        action: 'HOLD',
+        reason: 'Short entry blocked by post-SL/TP re-entry lockout until signal resets',
+        rawSignal,
+        nextLockoutDirection: nextLockout,
+      };
+    }
+    return {
+      action: 'OPEN_SHORT',
+      reason: `D34/ST3.4 Short breakout: close ${close.toFixed(4)} < DonchianLow34 ${donchianLow34.toFixed(4)} & ST3.4 bearish`,
+      rawSignal,
+      nextLockoutDirection: nextLockout,
+    };
+  }
+
+  return {
+    action: 'HOLD',
+    reason: 'D34/ST3.4 conditions not aligned',
+    rawSignal: 0,
+    nextLockoutDirection: nextLockout,
+  };
+}
+
 export function evaluateSleeveSignal(
   engine: EngineType,
   snapshot: IndicatorSnapshot,
   currentSide: PositionSide | null,
-  lockoutDirection: PositionSide | null
+  lockoutDirection: PositionSide | null,
+  engineCOptions?: EngineCOptions
 ): StrategyAction {
-  return engine === 'KELTNER_BREAKOUT'
-    ? evaluateEngineA(snapshot, currentSide, lockoutDirection)
-    : evaluateEngineB(snapshot, currentSide, lockoutDirection);
+  if (engine === 'KELTNER_BREAKOUT') {
+    return evaluateEngineA(snapshot, currentSide, lockoutDirection);
+  }
+  if (engine === 'DONCHIAN_SUPERTREND') {
+    return evaluateEngineC(snapshot, currentSide, lockoutDirection, engineCOptions);
+  }
+  return evaluateEngineB(snapshot, currentSide, lockoutDirection);
 }

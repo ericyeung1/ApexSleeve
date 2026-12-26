@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CandlestickSeries,
   ColorType,
@@ -10,23 +10,45 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import type {
-  ChartPayload,
-  DashboardState,
-  Timeframe,
-  TradingSymbol,
+import {
+  DEFAULT_TRADING_SYMBOLS,
+  SUPPORTED_TRADING_SYMBOLS,
+  type ChartPayload,
+  type DashboardState,
+  type Timeframe,
+  type TradingSymbol,
 } from '../../shared/schemas/trading';
 import { formatPrice, getChartPalette } from '../utils/format';
 import { ErrorRetryBanner } from './StateViews';
 
-const SYMBOLS: TradingSymbol[] = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'];
+function getSymbolChartPrecision(symbol: TradingSymbol): { precision: number; minMove: number } {
+  if (symbol === 'DOGEUSDT') return { precision: 5, minMove: 0.00001 };
+  if (
+    symbol === 'XRPUSDT' ||
+    symbol === 'ADAUSDT' ||
+    symbol === 'SUIUSDT' ||
+    symbol === 'ARBUSDT' ||
+    symbol === 'OPUSDT'
+  ) {
+    return { precision: 4, minMove: 0.0001 };
+  }
+  if (symbol === 'BTCUSDT') return { precision: 1, minMove: 0.1 };
+  return { precision: 2, minMove: 0.01 };
+}
 
 interface ChartsViewProps {
   state: DashboardState;
 }
 
 export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
-  const [symbol, setSymbol] = useState<TradingSymbol>('BTCUSDT');
+  const availableSymbols = useMemo<TradingSymbol[]>(() => {
+    const set = new Set<TradingSymbol>(state.config.tradingSymbols ?? DEFAULT_TRADING_SYMBOLS);
+    for (const s of state.sleeves) set.add(s.symbol);
+    for (const p of state.positions) set.add(p.symbol);
+    return SUPPORTED_TRADING_SYMBOLS.filter((sym) => set.has(sym));
+  }, [state.config.tradingSymbols, state.sleeves, state.positions]);
+
+  const [symbol, setSymbol] = useState<TradingSymbol>(availableSymbols[0] ?? 'BTCUSDT');
   const [timeframe, setTimeframe] = useState<Timeframe>(state.config.btcTimeframeOverride);
   const [payload, setPayload] = useState<ChartPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -39,13 +61,20 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    if (!availableSymbols.includes(symbol) && availableSymbols.length > 0) {
+      setSymbol(availableSymbols[0]);
+    }
+  }, [availableSymbols, symbol]);
+
   const effectiveTf: Timeframe = symbol === 'BTCUSDT' ? timeframe : '4H';
 
   const loadChart = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/candles/${symbol}?timeframe=${effectiveTf}`);
+      const accountQuery = `&accountId=${encodeURIComponent(state.selectedAccountId)}`;
+      const res = await fetch(`/api/candles/${symbol}?timeframe=${effectiveTf}${accountQuery}`);
       if (!res.ok) {
         throw new Error(`Failed to fetch chart data (${res.status})`);
       }
@@ -56,7 +85,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
     } finally {
       setLoading(false);
     }
-  }, [symbol, effectiveTf]);
+  }, [symbol, effectiveTf, state.selectedAccountId]);
 
   useEffect(() => {
     void loadChart();
@@ -76,8 +105,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
       semanticAmber,
     } = getChartPalette();
 
-    const precision = symbol === 'DOGEUSDT' ? 5 : symbol === 'BTCUSDT' ? 1 : 2;
-    const minMove = symbol === 'DOGEUSDT' ? 0.00001 : symbol === 'BTCUSDT' ? 0.1 : 0.01;
+    const { precision, minMove } = getSymbolChartPrecision(symbol);
 
     const chart = createChart(el, {
       layout: {
@@ -279,7 +307,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           {/* Symbol Tabs */}
           <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Chart symbol">
-            {SYMBOLS.map((sym) => (
+            {availableSymbols.map((sym) => (
               <button
                 key={sym}
                 type="button"
@@ -354,6 +382,9 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
               />
               <span>SL / TP</span>
             </label>
+            <span className="font-mono text-[11px] text-accent-primary whitespace-nowrap">
+              {state.selectedAccountName}
+            </span>
           </div>
         </div>
 

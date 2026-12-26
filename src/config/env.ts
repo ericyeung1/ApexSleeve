@@ -16,8 +16,7 @@ const RawEnvSchema = z
     TELEGRAM_BOT_TOKEN: z.string().default(''),
     TELEGRAM_CHAT_ID: z.string().default(''),
     INITIAL_PAPER_EQUITY: z.coerce.number().positive().default(25000),
-    BACKTEST_RESULTS_DIR: z.string().default(''),
-    BACKTEST_SYNC_URL: z.string().default(''),
+    ACCOUNT_ENCRYPTION_KEY: z.string().default(''),
     APP_URL: z.string().default('http://localhost:3000'),
   })
   .superRefine((data, ctx) => {

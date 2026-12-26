@@ -1,11 +1,12 @@
 import crypto from 'crypto';
 import WebSocket from 'ws';
-import type {
-  Candle,
-  InstrumentInfo,
-  Timeframe,
-  TradingMode,
-  TradingSymbol,
+import {
+  SUPPORTED_TRADING_SYMBOLS,
+  type Candle,
+  type InstrumentInfo,
+  type Timeframe,
+  type TradingMode,
+  type TradingSymbol,
 } from '../../../shared/schemas/trading';
 import { buildPartialTpslPayload } from '../execution/liveExecutionMath';
 
@@ -130,7 +131,7 @@ interface BybitApiResponse<T> {
   time: number;
 }
 
-const VALID_SYMBOLS = new Set<string>(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+const VALID_SYMBOLS = new Set<string>(SUPPORTED_TRADING_SYMBOLS);
 
 function asTradingSymbol(sym: unknown): TradingSymbol | null {
   const s = String(sym ?? '');
@@ -151,18 +152,49 @@ export class BybitV5Client {
   private stopped = false;
   private privateListeners: BybitPrivateListeners = {};
 
+  private apiKey: string;
+  private apiSecret: string;
+  private recvWindow: number;
+
   constructor(
     initialMode: TradingMode,
-    private readonly apiKey: string,
-    private readonly apiSecret: string,
-    private readonly recvWindow: number,
+    apiKey: string,
+    apiSecret: string,
+    recvWindow: number,
     private readonly callbacks: BybitClientCallbacks
   ) {
     this.mode = initialMode;
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+    this.recvWindow = recvWindow;
   }
 
   public setMode(mode: TradingMode): void {
     this.mode = mode;
+  }
+
+  public hasCredentials(): boolean {
+    return Boolean(this.apiKey && this.apiSecret);
+  }
+
+  public updateCredentials(
+    mode: TradingMode,
+    apiKey: string,
+    apiSecret: string,
+    recvWindow: number
+  ): void {
+    this.mode = mode;
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+    this.recvWindow = recvWindow;
+  }
+
+  public disconnectPrivateWs(): void {
+    this.closePrivateWs();
+    this.callbacks.onWsHealthChange({
+      privateWsConnected: false,
+      privateWsAuthenticated: false,
+    });
   }
 
   public setPrivateListeners(listeners: BybitPrivateListeners): void {
@@ -186,13 +218,35 @@ export class BybitV5Client {
   }
 
   public timeframeToBybitInterval(tf: Timeframe): string {
-    return tf === '12H' ? '720' : '240';
+    switch (tf) {
+      case '1H':
+        return '60';
+      case '2H':
+        return '120';
+      case '4H':
+        return '240';
+      case '12H':
+        return '720';
+      case '1D':
+        return 'D';
+    }
   }
 
   public bybitIntervalToTimeframe(interval: string): Timeframe | null {
-    if (interval === '240') return '4H';
-    if (interval === '720') return '12H';
-    return null;
+    switch (interval) {
+      case '60':
+        return '1H';
+      case '120':
+        return '2H';
+      case '240':
+        return '4H';
+      case '720':
+        return '12H';
+      case 'D':
+        return '1D';
+      default:
+        return null;
+    }
   }
 
   private sign(timestamp: string, payload: string): string {
@@ -331,7 +385,9 @@ export class BybitV5Client {
     limit: number = 250
   ): Promise<Candle[]> {
     const interval = this.timeframeToBybitInterval(timeframe);
-    const intervalMs = timeframe === '12H' ? 12 * 3600 * 1000 : 4 * 3600 * 1000;
+    const intervalHours =
+      timeframe === '1H' ? 1 : timeframe === '2H' ? 2 : timeframe === '4H' ? 4 : timeframe === '12H' ? 12 : 24;
+    const intervalMs = intervalHours * 3600 * 1000;
     const result = await this.publicGet<{ list: string[][] }>('/v5/market/kline', {
       category: 'linear',
       symbol,

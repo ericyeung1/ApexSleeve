@@ -12,7 +12,8 @@ export interface StopAndTargetParams {
   slAtrMultiplier: number;
   slMinDistancePct: number;
   slMaxDistancePct: number;
-  tpRMultiple: number;
+  slDistanceOverride?: number | null;
+  tpRMultiple: number | null;
   useTrailingAtrStop: boolean;
   trailingAtrMultiplier: number;
   tickSize: number;
@@ -32,6 +33,9 @@ export interface PositionSizingParams {
   riskPerTradePct: number;
   maxLeverage: number;
   instrument: InstrumentInfo;
+  isolatedMarginCapPct?: number | null;
+  combinedPlannedSlCapPct?: number | null;
+  totalAccountEquity?: number;
 }
 
 export interface PositionSizingResult {
@@ -115,13 +119,22 @@ export function calculateStopLossDistance(
  * Computes mandatory exchange-native stop-loss and take-profit (or trailing ATR stop) prices.
  */
 export function calculateStopsAndTargets(params: StopAndTargetParams): StopAndTargetResult {
-  const slDistance = calculateStopLossDistance(
-    params.entryPrice,
-    params.atr14,
-    params.slAtrMultiplier,
-    params.slMinDistancePct,
-    params.slMaxDistancePct
-  );
+  const slDistance =
+    params.slDistanceOverride !== undefined &&
+    params.slDistanceOverride !== null &&
+    Number.isFinite(params.slDistanceOverride) &&
+    params.slDistanceOverride > 0
+      ? Math.min(
+          params.slMaxDistancePct / 100,
+          Math.max(params.slMinDistancePct / 100, params.slDistanceOverride)
+        )
+      : calculateStopLossDistance(
+          params.entryPrice,
+          params.atr14,
+          params.slAtrMultiplier,
+          params.slMinDistancePct,
+          params.slMaxDistancePct
+        );
 
   const rawSl =
     params.side === 'LONG'
@@ -138,6 +151,15 @@ export function calculateStopsAndTargets(params: StopAndTargetParams): StopAndTa
       stopLoss,
       takeProfit: null,
       trailingStopPrice: roundToTickSize(rawTrail, params.tickSize),
+    };
+  }
+
+  if (params.tpRMultiple === null || params.tpRMultiple <= 0) {
+    return {
+      slDistance,
+      stopLoss,
+      takeProfit: null,
+      trailingStopPrice: null,
     };
   }
 
@@ -194,11 +216,37 @@ export function calculatePositionSize(params: PositionSizingParams): PositionSiz
     };
   }
 
-  const riskFraction = params.riskPerTradePct / 100;
-  const cappedMaxLev = Math.min(params.maxLeverage, params.instrument.maxLeverage);
-  const effectiveLeverage = Math.min(cappedMaxLev, riskFraction / params.slDistance);
+  const effectiveRiskPct =
+    params.combinedPlannedSlCapPct !== undefined &&
+    params.combinedPlannedSlCapPct !== null &&
+    params.combinedPlannedSlCapPct > 0
+      ? Math.min(params.riskPerTradePct, params.combinedPlannedSlCapPct)
+      : params.riskPerTradePct;
 
-  const targetNotional = params.sleeveEquity * effectiveLeverage;
+  const riskFraction = effectiveRiskPct / 100;
+  const cappedMaxLev = Math.min(params.maxLeverage, params.instrument.maxLeverage);
+  let effectiveLeverage = Math.min(cappedMaxLev, riskFraction / params.slDistance);
+
+  let targetNotional = params.sleeveEquity * effectiveLeverage;
+
+  // Enforce isolated margin hard-cap when configured by a custom strategy spec
+  if (
+    params.isolatedMarginCapPct !== undefined &&
+    params.isolatedMarginCapPct !== null &&
+    params.isolatedMarginCapPct > 0
+  ) {
+    const equityBasis =
+      params.totalAccountEquity && params.totalAccountEquity > 0
+        ? params.totalAccountEquity
+        : params.sleeveEquity;
+    const maxIsolatedMarginUsdt = equityBasis * (params.isolatedMarginCapPct / 100);
+    const maxNotionalByIsolatedCap = maxIsolatedMarginUsdt * cappedMaxLev;
+    if (targetNotional > maxNotionalByIsolatedCap) {
+      targetNotional = maxNotionalByIsolatedCap;
+      effectiveLeverage = targetNotional / params.sleeveEquity;
+    }
+  }
+
   const rawQty = targetNotional / params.entryPrice;
   const qty = floorToQtyStep(rawQty, params.instrument.qtyStep);
 

@@ -650,7 +650,11 @@ export function aggregateExecutionStats(
     avgChaseAttempts: number;
   }>;
 } {
-  const symbols: TradingSymbol[] = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'];
+  const symbolSet = new Set<TradingSymbol>(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+  for (const f of fills) {
+    symbolSet.add(f.symbol);
+  }
+  const symbols = Array.from(symbolSet);
   const totalFills = fills.length;
   let makerFills = 0;
   let slippageBpsSum = 0;

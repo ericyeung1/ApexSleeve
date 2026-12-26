@@ -54,25 +54,29 @@ function mapProposalRow(row: AgentProposalRow): AgentProposal {
 }
 
 export class AgentRepository {
-  constructor(private readonly db: Database.Database) {}
+  constructor(
+    private readonly db: Database.Database,
+    private readonly accountId: string = 'default'
+  ) {}
 
   public saveRunWithProposals(run: AgentRun): void {
     const insertRun = this.db.prepare(`
       INSERT INTO agent_runs (
-        id, trigger, focus_prompt, posture, executive_summary, model, reports_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        id, account_id, trigger, focus_prompt, posture, executive_summary, model, reports_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertProposal = this.db.prepare(`
       INSERT INTO agent_proposals (
-        id, run_id, agent_role, action_type, title, rationale, expected_impact,
+        id, account_id, run_id, agent_role, action_type, title, rationale, expected_impact,
         payload_json, diff_preview_json, status, decided_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const tx = this.db.transaction(() => {
       insertRun.run(
         run.id,
+        this.accountId,
         run.trigger,
         run.focusPrompt,
         run.posture,
@@ -85,6 +89,7 @@ export class AgentRepository {
       for (const proposal of run.proposals) {
         insertProposal.run(
           proposal.id,
+          this.accountId,
           run.id,
           proposal.agentRole,
           proposal.actionType,
@@ -110,11 +115,12 @@ export class AgentRepository {
         `
         SELECT id, trigger, focus_prompt, posture, executive_summary, model, reports_json, created_at
         FROM agent_runs
+        WHERE account_id = ?
         ORDER BY created_at DESC
         LIMIT ?
       `
       )
-      .all(safeLimit) as AgentRunRow[];
+      .all(this.accountId, safeLimit) as AgentRunRow[];
 
     if (runRows.length === 0) {
       return [];
@@ -124,12 +130,12 @@ export class AgentRepository {
       SELECT id, run_id, agent_role, action_type, title, rationale, expected_impact,
              payload_json, diff_preview_json, status, decided_at, created_at
       FROM agent_proposals
-      WHERE run_id = ?
+      WHERE account_id = ? AND run_id = ?
       ORDER BY created_at ASC
     `);
 
     return runRows.map((row) => {
-      const proposalRows = proposalStmt.all(row.id) as AgentProposalRow[];
+      const proposalRows = proposalStmt.all(this.accountId, row.id) as AgentProposalRow[];
       return {
         id: row.id,
         trigger: row.trigger,
@@ -151,10 +157,10 @@ export class AgentRepository {
         SELECT id, run_id, agent_role, action_type, title, rationale, expected_impact,
                payload_json, diff_preview_json, status, decided_at, created_at
         FROM agent_proposals
-        WHERE id = ?
+        WHERE account_id = ? AND id = ?
       `
       )
-      .get(id) as AgentProposalRow | undefined;
+      .get(this.accountId, id) as AgentProposalRow | undefined;
 
     return row ? mapProposalRow(row) : null;
   }
@@ -169,18 +175,20 @@ export class AgentRepository {
         `
         UPDATE agent_proposals
         SET status = ?, decided_at = ?
-        WHERE id = ?
+        WHERE account_id = ? AND id = ?
       `
       )
-      .run(status, decidedAt, id);
+      .run(status, decidedAt, this.accountId, id);
 
     return this.getProposalById(id);
   }
 
   public getPendingProposalCount(): number {
     const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM agent_proposals WHERE status = 'PENDING'`)
-      .get() as { cnt: number };
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM agent_proposals WHERE account_id = ? AND status = 'PENDING'`
+      )
+      .get(this.accountId) as { cnt: number };
     return row.cnt;
   }
 }

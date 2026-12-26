@@ -265,6 +265,224 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_agent_proposals_status ON agent_proposals(status, created_at DESC);
     `,
   },
+  {
+    id: 4,
+    name: 'v4_multi_account_support',
+    sql: `
+      CREATE TABLE IF NOT EXISTS bybit_accounts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        bybit_uid TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'PAPER',
+        credential_source TEXT NOT NULL DEFAULT 'NONE',
+        env_prefix TEXT NOT NULL DEFAULT '',
+        credentials_enc TEXT,
+        api_key_masked TEXT NOT NULL DEFAULT '',
+        recv_window INTEGER NOT NULL DEFAULT 5000,
+        initial_paper_equity REAL NOT NULL DEFAULT 25000,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS server_secrets (
+        id TEXT PRIMARY KEY,
+        secret_hex TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS account_bot_config (
+        account_id TEXT PRIMARY KEY,
+        json_payload TEXT NOT NULL,
+        day_start_equity REAL NOT NULL,
+        day_start_date TEXT NOT NULL,
+        starting_equity REAL NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO account_bot_config (account_id, json_payload, day_start_equity, day_start_date, starting_equity, updated_at)
+      SELECT 'default', json_payload, day_start_equity, day_start_date, starting_equity, updated_at FROM bot_config WHERE id = 1;
+
+      CREATE TABLE IF NOT EXISTS account_wallet_snapshots (
+        account_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        total_equity_usdt REAL NOT NULL,
+        available_balance_usdt REAL NOT NULL,
+        total_margin_balance_usdt REAL NOT NULL,
+        cumulative_funding_usdt REAL NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO account_wallet_snapshots (account_id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt, cumulative_funding_usdt, updated_at)
+      SELECT 'default', source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt, cumulative_funding_usdt, updated_at FROM wallet_snapshots WHERE id = 1;
+
+      CREATE TABLE sleeves_v4 (
+        account_id TEXT NOT NULL DEFAULT 'default',
+        id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        allocated_equity REAL NOT NULL,
+        realized_pnl REAL NOT NULL,
+        current_side TEXT,
+        raw_signal INTEGER NOT NULL DEFAULT 0,
+        lockout_direction TEXT,
+        lockout_reason TEXT,
+        ema20 REAL,
+        atr14 REAL,
+        keltner_upper REAL,
+        keltner_lower REAL,
+        supertrend_value REAL,
+        supertrend_dir INTEGER NOT NULL DEFAULT 0,
+        ema200 REAL,
+        last_evaluated_close_time INTEGER,
+        PRIMARY KEY (account_id, id)
+      );
+      INSERT INTO sleeves_v4 (
+        account_id, id, symbol, engine, timeframe, enabled, allocated_equity, realized_pnl,
+        current_side, raw_signal, lockout_direction, lockout_reason,
+        ema20, atr14, keltner_upper, keltner_lower, supertrend_value, supertrend_dir,
+        ema200, last_evaluated_close_time
+      )
+      SELECT
+        'default', id, symbol, engine, timeframe, enabled, allocated_equity, realized_pnl,
+        current_side, raw_signal, lockout_direction, lockout_reason,
+        ema20, atr14, keltner_upper, keltner_lower, supertrend_value, supertrend_dir,
+        ema200, last_evaluated_close_time
+      FROM sleeves;
+      DROP TABLE sleeves;
+      ALTER TABLE sleeves_v4 RENAME TO sleeves;
+      CREATE INDEX IF NOT EXISTS idx_sleeves_account ON sleeves(account_id, symbol, engine);
+
+      CREATE TABLE positions_v4 (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        sleeve_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty REAL NOT NULL,
+        entry_price REAL NOT NULL,
+        mark_price REAL NOT NULL,
+        stop_loss REAL NOT NULL,
+        take_profit REAL,
+        trailing_stop_price REAL,
+        leverage REAL NOT NULL,
+        notional_usdt REAL NOT NULL,
+        margin_usdt REAL NOT NULL,
+        sl_distance_pct REAL NOT NULL,
+        exchange_order_id TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        UNIQUE (account_id, sleeve_id)
+      );
+      INSERT INTO positions_v4 (
+        id, account_id, sleeve_id, symbol, engine, side, qty, entry_price, mark_price,
+        stop_loss, take_profit, trailing_stop_price, leverage, notional_usdt,
+        margin_usdt, sl_distance_pct, exchange_order_id, opened_at
+      )
+      SELECT
+        id, 'default', sleeve_id, symbol, engine, side, qty, entry_price, mark_price,
+        stop_loss, take_profit, trailing_stop_price, leverage, notional_usdt,
+        margin_usdt, sl_distance_pct, exchange_order_id, opened_at
+      FROM positions;
+      DROP TABLE positions;
+      ALTER TABLE positions_v4 RENAME TO positions;
+      CREATE INDEX IF NOT EXISTS idx_positions_account ON positions(account_id, opened_at DESC);
+
+      ALTER TABLE orders ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';
+      CREATE INDEX IF NOT EXISTS idx_orders_account_created ON orders(account_id, created_at DESC);
+
+      ALTER TABLE fills ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';
+      DROP INDEX IF EXISTS idx_fills_exec_id;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_account_exec_id ON fills(account_id, exec_id) WHERE exec_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_fills_account_filled ON fills(account_id, filled_at DESC);
+
+      ALTER TABLE trades ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';
+      CREATE INDEX IF NOT EXISTS idx_trades_account_closed ON trades(account_id, closed_at DESC);
+
+      CREATE TABLE equity_snapshots_v4 (
+        account_id TEXT NOT NULL DEFAULT 'default',
+        timestamp INTEGER NOT NULL,
+        total_equity REAL NOT NULL,
+        unrealized_pnl REAL NOT NULL,
+        realized_pnl REAL NOT NULL,
+        gross_leverage REAL NOT NULL,
+        drawdown_pct REAL NOT NULL,
+        PRIMARY KEY (account_id, timestamp)
+      );
+      INSERT INTO equity_snapshots_v4 (account_id, timestamp, total_equity, unrealized_pnl, realized_pnl, gross_leverage, drawdown_pct)
+      SELECT 'default', timestamp, total_equity, unrealized_pnl, realized_pnl, gross_leverage, drawdown_pct
+      FROM equity_snapshots;
+      DROP TABLE equity_snapshots;
+      ALTER TABLE equity_snapshots_v4 RENAME TO equity_snapshots;
+
+      CREATE TABLE funding_events_v4 (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        exec_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        position_qty REAL NOT NULL,
+        funding_rate REAL NOT NULL,
+        fee_usdt REAL NOT NULL,
+        allocated_sleeves_json TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        UNIQUE (account_id, exec_id)
+      );
+      INSERT INTO funding_events_v4 (id, account_id, exec_id, symbol, side, position_qty, funding_rate, fee_usdt, allocated_sleeves_json, timestamp)
+      SELECT id, 'default', exec_id, symbol, side, position_qty, funding_rate, fee_usdt, allocated_sleeves_json, timestamp
+      FROM funding_events;
+      DROP TABLE funding_events;
+      ALTER TABLE funding_events_v4 RENAME TO funding_events;
+      CREATE INDEX IF NOT EXISTS idx_funding_events_account_ts ON funding_events(account_id, timestamp DESC);
+
+      ALTER TABLE audit_logs ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_account_ts ON audit_logs(account_id, id DESC);
+
+      ALTER TABLE agent_runs ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_account_created ON agent_runs(account_id, created_at DESC);
+
+      ALTER TABLE agent_proposals ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';
+      CREATE INDEX IF NOT EXISTS idx_agent_proposals_account_status ON agent_proposals(account_id, status, created_at DESC);
+    `,
+  },
+  {
+    id: 5,
+    name: 'v5_alert_rules',
+    sql: `
+      CREATE TABLE IF NOT EXISTS alert_rules (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        rule_type TEXT NOT NULL,
+        symbol TEXT,
+        threshold REAL NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        cooldown_min INTEGER NOT NULL DEFAULT 15,
+        last_triggered_at INTEGER,
+        trigger_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_rules_account_enabled ON alert_rules(account_id, enabled, created_at DESC);
+    `,
+  },
+  {
+    id: 6,
+    name: 'v6_custom_strategies',
+    sql: `
+      CREATE TABLE IF NOT EXISTS custom_strategies (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_custom_strategies_active_updated ON custom_strategies(active DESC, updated_at DESC);
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

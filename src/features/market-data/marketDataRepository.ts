@@ -32,6 +32,14 @@ export const DEFAULT_BYBIT_INSTRUMENTS: Record<TradingSymbol, InstrumentInfo> = 
   ETHUSDT: { symbol: 'ETHUSDT', qtyStep: 0.01, minOrderQty: 0.01, tickSize: 0.01, maxLeverage: 100 },
   SOLUSDT: { symbol: 'SOLUSDT', qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.01, maxLeverage: 50 },
   DOGEUSDT: { symbol: 'DOGEUSDT', qtyStep: 1, minOrderQty: 1, tickSize: 0.00001, maxLeverage: 50 },
+  XRPUSDT: { symbol: 'XRPUSDT', qtyStep: 1, minOrderQty: 1, tickSize: 0.0001, maxLeverage: 50 },
+  BNBUSDT: { symbol: 'BNBUSDT', qtyStep: 0.01, minOrderQty: 0.01, tickSize: 0.05, maxLeverage: 50 },
+  AVAXUSDT: { symbol: 'AVAXUSDT', qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.005, maxLeverage: 50 },
+  LINKUSDT: { symbol: 'LINKUSDT', qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.001, maxLeverage: 50 },
+  ADAUSDT: { symbol: 'ADAUSDT', qtyStep: 1, minOrderQty: 1, tickSize: 0.0001, maxLeverage: 50 },
+  SUIUSDT: { symbol: 'SUIUSDT', qtyStep: 1, minOrderQty: 1, tickSize: 0.0001, maxLeverage: 50 },
+  ARBUSDT: { symbol: 'ARBUSDT', qtyStep: 1, minOrderQty: 1, tickSize: 0.0001, maxLeverage: 50 },
+  OPUSDT: { symbol: 'OPUSDT', qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.0001, maxLeverage: 50 },
 };
 
 export class MarketDataRepository {

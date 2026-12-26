@@ -1,31 +1,44 @@
 import crypto from 'crypto';
-import type {
-  AgentRun,
-  BotConfig,
-  Candle,
-  ChartPayload,
-  DashboardState,
-  EngineType,
-  PortfolioKpis,
-  PresetName,
-  SleeveState,
-  SystemLog,
-  SystemLogLevel,
-  Timeframe,
-  TradingMode,
-  TradingSymbol,
-  UpdateBotConfigInput,
+import type { StrategySpec } from '../../../shared/schemas/strategySpec';
+import {
+  SUPPORTED_TRADING_SYMBOLS,
+  type AgentRun,
+  type BotConfig,
+  type Candle,
+  type ChartPayload,
+  type DashboardState,
+  type EngineType,
+  type OrderMode,
+  type PortfolioKpis,
+  type PresetName,
+  type SleeveState,
+  type SystemLog,
+  type SystemLogLevel,
+  type Timeframe,
+  type TradingMode,
+  type TradingSymbol,
+  type UpdateBotConfigInput,
 } from '../../../shared/schemas/trading';
 import { validateWebhookUrl } from '../alerts/alertService';
 import type { ExecutionRepository } from '../execution/executionRepository';
 import type { ExecutionService } from '../execution/executionService';
 import { allocateFundingAcrossSleeves } from '../execution/liveExecutionMath';
-import { TRACKED_SYMBOLS, type MarketDataService } from '../market-data/marketDataService';
+import {
+  timeframeToMs,
+  TRACKED_SYMBOLS,
+  type MarketDataService,
+} from '../market-data/marketDataService';
 import { checkDailyDrawdownBreaker } from '../risk/riskMath';
 import {
   computeSeriesIndicators,
   evaluateSleeveSignal,
 } from '../strategy-engine/indicators';
+import {
+  compileStrategySpec,
+  evaluateCustomStrategySpec,
+  type CompiledStrategySpec,
+} from '../strategy-engine/specEngine';
+import { collectPhase2Notices } from '../strategy-engine/strategyRoutes';
 import type { PortfolioRepository } from './portfolioRepository';
 
 function getUtcDateString(ts: number): string {
@@ -40,19 +53,35 @@ function getNext4hCloseMs(nowMs: number): number {
 export function buildSleevesForPreset(
   preset: PresetName,
   totalEquity: number,
-  btcTimeframe: Timeframe
+  btcTimeframe: Timeframe,
+  symbols: readonly TradingSymbol[] = TRACKED_SYMBOLS
 ): SleeveState[] {
+  const uniqueSymbols: TradingSymbol[] = [];
+  for (const s of symbols) {
+    if (!uniqueSymbols.includes(s)) uniqueSymbols.push(s);
+  }
+  const activeSymbols = uniqueSymbols.length > 0 ? uniqueSymbols : [...TRACKED_SYMBOLS];
+
   const specs: Array<{ symbol: TradingSymbol; engine: EngineType }> = [];
-  for (const symbol of TRACKED_SYMBOLS) {
-    specs.push({ symbol, engine: 'KELTNER_BREAKOUT' });
-    if (preset === '8Sleeve_Dual') {
-      specs.push({ symbol, engine: 'SUPERTREND_EMA200' });
+  for (const symbol of activeSymbols) {
+    if (preset === 'D34_ST34_ISO1Pct') {
+      specs.push({ symbol, engine: 'DONCHIAN_SUPERTREND' });
+    } else {
+      specs.push({ symbol, engine: 'KELTNER_BREAKOUT' });
+      if (preset === '8Sleeve_Dual') {
+        specs.push({ symbol, engine: 'SUPERTREND_EMA200' });
+      }
     }
   }
 
   const perSleeve = Number((totalEquity / specs.length).toFixed(2));
   return specs.map(({ symbol, engine }) => {
-    const shortEngine = engine === 'KELTNER_BREAKOUT' ? 'KELTNER' : 'SUPERTREND';
+    const shortEngine =
+      engine === 'KELTNER_BREAKOUT'
+        ? 'KELTNER'
+        : engine === 'DONCHIAN_SUPERTREND'
+          ? 'D34ST34'
+          : 'SUPERTREND';
     return {
       id: `${symbol}_${shortEngine}`,
       symbol,
@@ -74,8 +103,41 @@ export function buildSleevesForPreset(
       supertrendDir: 0,
       ema200: null,
       lastEvaluatedCloseTime: null,
+      customStrategyId: null,
     };
   });
+}
+
+export function buildSleevesForCustomStrategy(
+  spec: StrategySpec,
+  totalEquity: number,
+  symbols: readonly TradingSymbol[]
+): SleeveState[] {
+  const activeSymbols = symbols.length > 0 ? symbols : [...TRACKED_SYMBOLS];
+  const perSleeve = Number((totalEquity / activeSymbols.length).toFixed(2));
+  return activeSymbols.map((symbol) => ({
+    id: `${symbol}_CUSTOM`,
+    symbol,
+    engine: 'CUSTOM_SPEC',
+    timeframe: spec.universe.timeframe,
+    enabled: true,
+    allocatedEquity: perSleeve,
+    realizedPnl: 0,
+    unrealizedPnl: 0,
+    currentSide: null,
+    rawSignal: 0,
+    lockoutDirection: null,
+    lockoutReason: null,
+    ema20: null,
+    atr14: null,
+    keltnerUpper: null,
+    keltnerLower: null,
+    supertrendValue: null,
+    supertrendDir: 0,
+    ema200: null,
+    lastEvaluatedCloseTime: null,
+    customStrategyId: spec.id,
+  }));
 }
 
 export class PortfolioService {
@@ -88,43 +150,66 @@ export class PortfolioService {
   private onLogAppended?: (log: SystemLog) => void;
   private getAgentDeskSummary?: () => { agentRuns: AgentRun[]; pendingProposalCount: number };
   private rebalanceTimer: NodeJS.Timeout | null = null;
+  private activeCompiledSpec: CompiledStrategySpec | null = null;
+
+  private accountName: string;
+  private onModeSwitched?: (targetMode: TradingMode) => Promise<void>;
 
   constructor(
     private readonly portfolioRepo: PortfolioRepository,
     private readonly execRepo: ExecutionRepository,
     private readonly marketData: MarketDataService,
     private readonly initialEnv: {
+      accountId?: string;
+      accountName?: string;
       mode: TradingMode;
       initialPaperEquity: number;
       discordWebhookUrl: string;
       telegramEnabled: boolean;
-      hasBybitCredentials: boolean;
+      hasBybitCredentials: boolean | (() => boolean);
+      initialPreset?: PresetName;
+      initialRiskProfile?: 'BALANCED' | 'AGGRESSIVE' | 'CUSTOM';
+      initialOrderMode?: OrderMode;
+      onModeSwitched?: (targetMode: TradingMode) => Promise<void>;
     }
   ) {
+    this.accountName = initialEnv.accountName ?? initialEnv.accountId ?? 'Primary Desk';
+    this.onModeSwitched = initialEnv.onModeSwitched;
     const existing = this.portfolioRepo.getStoredConfig();
     if (existing) {
-      this.config = existing.config;
+      const tradingSymbols =
+        Array.isArray(existing.config.tradingSymbols) && existing.config.tradingSymbols.length > 0
+          ? existing.config.tradingSymbols
+          : [...TRACKED_SYMBOLS];
+      this.config = {
+        ...existing.config,
+        tradingSymbols,
+        activeCustomStrategyId: existing.config.activeCustomStrategyId ?? null,
+      };
       this.dayStartEquity = existing.dayStartEquity;
       this.dayStartDate = existing.dayStartDate;
       this.startingEquity = existing.startingEquity;
     } else {
       const now = Date.now();
+      const riskProfile = initialEnv.initialRiskProfile ?? 'BALANCED';
+      const riskPerTradePct = riskProfile === 'AGGRESSIVE' ? 10 : 6;
+      const maxLeverage = riskProfile === 'AGGRESSIVE' ? 8 : 5;
       this.startingEquity = initialEnv.initialPaperEquity;
       this.dayStartEquity = initialEnv.initialPaperEquity;
       this.dayStartDate = getUtcDateString(now);
       this.config = {
         mode: initialEnv.mode,
-        preset: '8Sleeve_Dual',
-        riskProfile: 'BALANCED',
-        riskPerTradePct: 6,
-        maxLeverage: 5,
+        preset: initialEnv.initialPreset ?? '8Sleeve_Dual',
+        riskProfile,
+        riskPerTradePct,
+        maxLeverage,
         slAtrMultiplier: 2.0,
         slMinDistancePct: 1.5,
         slMaxDistancePct: 12.0,
         tpRMultiple: 3.0,
         useTrailingAtrStop: false,
         trailingAtrMultiplier: 2.5,
-        orderMode: 'POST_ONLY_LIMIT',
+        orderMode: initialEnv.initialOrderMode ?? 'POST_ONLY_LIMIT',
         postOnlyTimeoutSec: 20,
         postOnlyFallback: 'MARKET',
         chaseMaxAttempts: 4,
@@ -140,9 +225,174 @@ export class PortfolioService {
         lastRebalanceAt: now,
         discordWebhookUrl: initialEnv.discordWebhookUrl,
         telegramEnabled: initialEnv.telegramEnabled,
+        tradingSymbols: [...TRACKED_SYMBOLS],
+        activeCustomStrategyId: null,
       };
       this.persistConfig();
     }
+    this.marketData.ensureSymbolsLoaded(this.config.tradingSymbols);
+  }
+
+  public setActiveCustomStrategy(spec: StrategySpec | null): void {
+    this.activeCompiledSpec = spec ? compileStrategySpec(spec) : null;
+  }
+
+  public getActiveCustomStrategy(): StrategySpec | null {
+    return this.activeCompiledSpec?.spec ?? null;
+  }
+
+  public activateCustomStrategy(spec: StrategySpec): { notices: string[] } {
+    const compiled = compileStrategySpec(spec);
+    const { supportedSymbols, notices } = collectPhase2Notices(spec);
+    if (supportedSymbols.length === 0) {
+      throw new Error(
+        `Strategy "${spec.name}" specifies no symbols in ApexSleeve's tracked universe (${SUPPORTED_TRADING_SYMBOLS.join(', ')})`
+      );
+    }
+
+    const symbolsToLoad: TradingSymbol[] = [...supportedSymbols];
+    if (
+      (SUPPORTED_TRADING_SYMBOLS as readonly string[]).includes(spec.universe.benchmarkSymbol) &&
+      !symbolsToLoad.includes(spec.universe.benchmarkSymbol as TradingSymbol)
+    ) {
+      symbolsToLoad.push(spec.universe.benchmarkSymbol as TradingSymbol);
+    }
+    this.marketData.ensureSymbolsLoaded(symbolsToLoad, spec.universe.timeframe);
+
+    const totalEq = this.getTotalEquity();
+    const customSleeves = buildSleevesForCustomStrategy(spec, totalEq, supportedSymbols);
+    const clampedSlMin = Math.max(0.5, Math.min(10, spec.risk.slMinPct));
+    const clampedSlMax = Math.max(clampedSlMin + 0.5, Math.min(25, Math.max(2, spec.risk.slMaxPct)));
+
+    this.activeCompiledSpec = compiled;
+    this.config = {
+      ...this.config,
+      preset: 'CUSTOM_STRATEGY',
+      riskProfile: 'CUSTOM',
+      activeCustomStrategyId: spec.id,
+      tradingSymbols: supportedSymbols,
+      riskPerTradePct: Math.max(0.5, Math.min(25, spec.risk.riskPerTradePct)),
+      maxLeverage: Math.max(1, Math.min(25, spec.risk.maxLeverage)),
+      maxGrossLeverageCap: Math.max(1, Math.min(25, spec.risk.maxGrossLeverageCap)),
+      slAtrMultiplier: Math.max(0.5, Math.min(6, spec.risk.slAtrMultiplier)),
+      slMinDistancePct: clampedSlMin,
+      slMaxDistancePct: clampedSlMax,
+      tpRMultiple:
+        spec.risk.tpRMultiple !== null
+          ? Math.max(1, Math.min(10, spec.risk.tpRMultiple))
+          : 3.0,
+      useTrailingAtrStop: spec.risk.trailingStop !== 'NONE',
+      orderMode: spec.risk.orderMode,
+    };
+
+    this.execRepo.clearAllPositions();
+    this.execRepo.replaceSleeves(customSleeves);
+    this.refreshAllSleeveIndicators();
+    this.persistConfig();
+
+    this.log(
+      'INFO',
+      'StrategyEngine',
+      `Activated custom strategy "${spec.name}" (${spec.id}) on ${this.accountName}: ${customSleeves.length} sleeves @ ${spec.universe.timeframe}, risk ${spec.risk.riskPerTradePct}%, maxLev ${spec.risk.maxLeverage}x, margin ${spec.risk.marginMode}`
+    );
+    for (const notice of notices) {
+      this.log('WARN', 'StrategyEngine', notice);
+    }
+
+    this.onStateChanged?.();
+    return { notices };
+  }
+
+  public deactivateCustomStrategy(fallbackPreset: PresetName = '8Sleeve_Dual'): void {
+    const prevId = this.config.activeCustomStrategyId;
+    this.activeCompiledSpec = null;
+    if (this.config.preset === 'CUSTOM_STRATEGY' || prevId !== null) {
+      const totalEq = this.getTotalEquity();
+      const restoredPreset = fallbackPreset === 'CUSTOM_STRATEGY' ? '8Sleeve_Dual' : fallbackPreset;
+      const newSleeves = buildSleevesForPreset(
+        restoredPreset,
+        totalEq,
+        this.config.btcTimeframeOverride,
+        this.config.tradingSymbols
+      );
+      this.config = {
+        ...this.config,
+        preset: restoredPreset,
+        activeCustomStrategyId: null,
+      };
+      this.execRepo.clearAllPositions();
+      this.execRepo.replaceSleeves(newSleeves);
+      this.refreshAllSleeveIndicators();
+      this.persistConfig();
+      this.log(
+        'INFO',
+        'StrategyEngine',
+        `Deactivated custom strategy "${prevId ?? 'unknown'}" and restored built-in preset ${restoredPreset}`
+      );
+      this.onStateChanged?.();
+    }
+  }
+
+  public getAccountId(): string {
+    return this.initialEnv.accountId ?? this.portfolioRepo.getAccountId();
+  }
+
+  public getAccountName(): string {
+    return this.accountName;
+  }
+
+  public setAccountName(name: string): void {
+    this.accountName = name;
+    this.portfolioRepo.setAccountName(name);
+    this.execRepo.setAccountName(name);
+  }
+
+  public getDayStartEquity(): number {
+    return this.dayStartEquity;
+  }
+
+  public getStartingEquity(): number {
+    return this.startingEquity;
+  }
+
+  public syncAccountMode(mode: TradingMode): void {
+    if (this.config.mode !== mode) {
+      this.config = { ...this.config, mode };
+      this.persistConfig();
+    }
+  }
+
+  public setPaused(paused: boolean): BotConfig {
+    this.config = { ...this.config, botPaused: paused };
+    this.persistConfig();
+    this.log(
+      'RISK',
+      'AccountControl',
+      `${paused ? 'Paused' : 'Resumed'} automated strategy execution for ${this.accountName}`
+    );
+    this.onStateChanged?.();
+    return this.getConfig();
+  }
+
+  public updateInitialPaperEquity(nextEquity: number): void {
+    this.startingEquity = nextEquity;
+    if (this.config.mode === 'PAPER' && this.execRepo.getTradeCount() === 0) {
+      this.dayStartEquity = nextEquity;
+      const sleeves = this.execRepo.getSleeves();
+      if (sleeves.length > 0) {
+        const perSleeve = Number((nextEquity / sleeves.length).toFixed(2));
+        for (const s of sleeves) {
+          this.execRepo.updateSleeve({ ...s, allocatedEquity: perSleeve });
+        }
+      }
+    }
+    this.persistConfig();
+  }
+
+  private hasCredentialsConfigured(): boolean {
+    return typeof this.initialEnv.hasBybitCredentials === 'function'
+      ? this.initialEnv.hasBybitCredentials()
+      : this.initialEnv.hasBybitCredentials;
   }
 
   public attachAgentDeskSummary(
@@ -219,12 +469,14 @@ export class PortfolioService {
    * equity snapshots, and live open positions without look-ahead bias.
    */
   public async initializePortfolio(): Promise<void> {
+    this.marketData.ensureSymbolsLoaded(this.config.tradingSymbols);
     let sleeves = this.execRepo.getSleeves();
     if (sleeves.length === 0) {
       sleeves = buildSleevesForPreset(
         this.config.preset,
         this.startingEquity,
-        this.config.btcTimeframeOverride
+        this.config.btcTimeframeOverride,
+        this.config.tradingSymbols
       );
       this.execRepo.replaceSleeves(sleeves);
     }
@@ -443,23 +695,63 @@ export class PortfolioService {
     );
   }
 
+  private getBarsSinceLastStop(sleeveId: string, timeframe: Timeframe, nowCloseTime: number): number | null {
+    const recent = this.execRepo.getTrades({ limit: 80 });
+    const lastStop = recent.find((t) => t.sleeveId === sleeveId && t.exitReason === 'STOP_LOSS');
+    if (!lastStop) return null;
+    const elapsedMs = Math.max(0, nowCloseTime - lastStop.closedAt);
+    return Math.floor(elapsedMs / timeframeToMs(timeframe));
+  }
+
   public refreshAllSleeveIndicators(): void {
     const sleeves = this.execRepo.getSleeves();
     for (const s of sleeves) {
-      const candles = this.marketData.getCandles(s.symbol, s.timeframe, 260);
+      const candles = this.marketData.getCandles(s.symbol, s.timeframe, 280);
       const series = computeSeriesIndicators(candles);
       const latest = series.at(-1);
       if (!latest) continue;
+
+      let rawSignal =
+        s.engine === 'KELTNER_BREAKOUT'
+          ? latest.rawSignalA
+          : s.engine === 'DONCHIAN_SUPERTREND'
+            ? (latest.rawSignalC ?? 0)
+            : latest.rawSignalB;
+
+      if (s.engine === 'CUSTOM_SPEC' && this.activeCompiledSpec) {
+        const spec = this.activeCompiledSpec.spec;
+        const benchmarkSym = (SUPPORTED_TRADING_SYMBOLS as readonly string[]).includes(
+          spec.universe.benchmarkSymbol
+        )
+          ? (spec.universe.benchmarkSymbol as TradingSymbol)
+          : 'BTCUSDT';
+        const benchmarkCandles = this.marketData.getCandles(benchmarkSym, s.timeframe, 280);
+        const evalRes = evaluateCustomStrategySpec({
+          spec: this.activeCompiledSpec,
+          candles,
+          benchmarkCandles,
+          currentSide: s.currentSide,
+          lockoutDirection: s.lockoutDirection,
+        });
+        rawSignal = evalRes.rawSignal;
+      }
+
       this.execRepo.updateSleeve({
         ...s,
         ema20: latest.ema20,
         atr14: latest.atr14,
         keltnerUpper: latest.keltnerUpper,
         keltnerLower: latest.keltnerLower,
-        supertrendValue: latest.supertrendValue,
-        supertrendDir: latest.supertrendDir,
+        supertrendValue:
+          s.engine === 'DONCHIAN_SUPERTREND'
+            ? (latest.supertrend34Value ?? latest.supertrendValue)
+            : latest.supertrendValue,
+        supertrendDir:
+          s.engine === 'DONCHIAN_SUPERTREND'
+            ? (latest.supertrend34Dir ?? latest.supertrendDir)
+            : latest.supertrendDir,
         ema200: latest.ema200,
-        rawSignal: s.engine === 'KELTNER_BREAKOUT' ? latest.rawSignalA : latest.rawSignalB,
+        rawSignal,
       });
     }
   }
@@ -474,19 +766,122 @@ export class PortfolioService {
 
     if (sleeves.length === 0) return;
 
-    const series = computeSeriesIndicators(
-      this.marketData.getCandles(candle.symbol, candle.timeframe, 260)
-    );
+    const candles = this.marketData.getCandles(candle.symbol, candle.timeframe, 280);
+    const series = computeSeriesIndicators(candles);
     const latest = series.at(-1);
     if (!latest) return;
 
+    const btcCandles = this.marketData.getCandles('BTCUSDT', candle.timeframe, 280);
+    const btcLatest = computeSeriesIndicators(btcCandles).at(-1);
+
     for (const sleeve of sleeves) {
       const currentPos = this.execRepo.getPositionBySleeveId(sleeve.id);
+
+      if (sleeve.engine === 'CUSTOM_SPEC' && this.activeCompiledSpec) {
+        const spec = this.activeCompiledSpec.spec;
+        const benchmarkSym = (SUPPORTED_TRADING_SYMBOLS as readonly string[]).includes(
+          spec.universe.benchmarkSymbol
+        )
+          ? (spec.universe.benchmarkSymbol as TradingSymbol)
+          : 'BTCUSDT';
+        const benchmarkCandles =
+          benchmarkSym === 'BTCUSDT'
+            ? btcCandles
+            : this.marketData.getCandles(benchmarkSym, candle.timeframe, 280);
+        const barsSinceStop = this.getBarsSinceLastStop(
+          sleeve.id,
+          candle.timeframe,
+          candle.closeTime
+        );
+
+        const evalRes = evaluateCustomStrategySpec({
+          spec: this.activeCompiledSpec,
+          candles,
+          benchmarkCandles,
+          currentSide: currentPos?.side ?? null,
+          lockoutDirection: sleeve.lockoutDirection,
+          barsSinceStop,
+        });
+
+        this.execRepo.updateSleeve({
+          ...sleeve,
+          rawSignal: evalRes.rawSignal,
+          lockoutDirection: evalRes.nextLockoutDirection,
+          lockoutReason: evalRes.nextLockoutDirection ? sleeve.lockoutReason : null,
+          ema20: latest.ema20,
+          atr14: latest.atr14,
+          keltnerUpper: latest.keltnerUpper,
+          keltnerLower: latest.keltnerLower,
+          supertrendValue: latest.supertrendValue,
+          supertrendDir: latest.supertrendDir,
+          ema200: latest.ema200,
+          lastEvaluatedCloseTime: candle.closeTime,
+        });
+
+        if (!sleeve.enabled || this.config.botPaused) {
+          continue;
+        }
+
+        const execPrice = this.marketData.getPrice(candle.symbol);
+        if (evalRes.action === 'EXIT_TO_FLAT' && currentPos) {
+          await this.executionService.closeSleevePosition({
+            position: currentPos,
+            exitPrice: execPrice,
+            reason: 'SIGNAL_EXIT',
+            timestamp: Date.now(),
+          });
+        } else if (
+          (evalRes.action === 'OPEN_LONG' || evalRes.action === 'OPEN_SHORT') &&
+          !currentPos &&
+          latest.atr14 !== null
+        ) {
+          const openCount = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym)).length;
+          if (openCount >= spec.universe.maxConcurrentPositions) {
+            this.log(
+              'RISK',
+              'StrategyEngine',
+              `${sleeve.symbol}: ${spec.name} entry skipped — maxConcurrentPositions (${spec.universe.maxConcurrentPositions}) reached`
+            );
+            continue;
+          }
+
+          const refreshed = this.execRepo.getSleeveById(sleeve.id);
+          if (refreshed) {
+            await this.executionService.openSleevePosition({
+              sleeve: refreshed,
+              side: evalRes.action === 'OPEN_LONG' ? 'LONG' : 'SHORT',
+              entryPrice: execPrice,
+              atr14: latest.atr14,
+              timestamp: Date.now(),
+              slDistanceOverride: evalRes.slPct !== null ? evalRes.slPct / 100 : null,
+              tpRMultipleOverride: spec.risk.tpRMultiple,
+              isolatedMarginCapPct: spec.risk.isolatedMarginCapPct,
+              combinedPlannedSlCapPct: spec.risk.pyramiding.combinedPlannedSlCapPct,
+              marginMode: spec.risk.marginMode,
+            });
+          }
+        }
+        continue;
+      }
+
       const decision = evaluateSleeveSignal(
         sleeve.engine,
         latest,
         currentPos?.side ?? null,
-        sleeve.lockoutDirection
+        sleeve.lockoutDirection,
+        sleeve.engine === 'DONCHIAN_SUPERTREND'
+          ? {
+              benchmarkClose: btcLatest?.close ?? null,
+              benchmarkEma200: btcLatest?.ema200 ?? null,
+              maxAtrPct: 8.5,
+              barsSinceStop: this.getBarsSinceLastStop(
+                sleeve.id,
+                candle.timeframe,
+                candle.closeTime
+              ),
+              cooldownBarsAfterStop: 2,
+            }
+          : undefined
       );
 
       this.execRepo.updateSleeve({
@@ -498,8 +893,14 @@ export class PortfolioService {
         atr14: latest.atr14,
         keltnerUpper: latest.keltnerUpper,
         keltnerLower: latest.keltnerLower,
-        supertrendValue: latest.supertrendValue,
-        supertrendDir: latest.supertrendDir,
+        supertrendValue:
+          sleeve.engine === 'DONCHIAN_SUPERTREND'
+            ? (latest.supertrend34Value ?? latest.supertrendValue)
+            : latest.supertrendValue,
+        supertrendDir:
+          sleeve.engine === 'DONCHIAN_SUPERTREND'
+            ? (latest.supertrend34Dir ?? latest.supertrendDir)
+            : latest.supertrendDir,
         ema200: latest.ema200,
         lastEvaluatedCloseTime: candle.closeTime,
       });
@@ -529,6 +930,14 @@ export class PortfolioService {
             entryPrice: execPrice,
             atr14: latest.atr14,
             timestamp: Date.now(),
+            ...(sleeve.engine === 'DONCHIAN_SUPERTREND'
+              ? {
+                  tpRMultipleOverride: null,
+                  isolatedMarginCapPct: 12.5,
+                  combinedPlannedSlCapPct: 2.0,
+                  marginMode: 'ISOLATED' as const,
+                }
+              : {}),
           });
         }
       }
@@ -603,11 +1012,52 @@ export class PortfolioService {
 
     const prevPreset = this.config.preset;
     const prevBtcTf = this.config.btcTimeframeOverride;
+    const prevSymbols = this.config.tradingSymbols ?? [...TRACKED_SYMBOLS];
+
+    let nextTradingSymbols = prevSymbols;
+    if (patch.tradingSymbols) {
+      const deduped: TradingSymbol[] = [];
+      for (const s of patch.tradingSymbols) {
+        if (!deduped.includes(s)) deduped.push(s);
+      }
+      if (deduped.length < 1 || deduped.length > 12) {
+        throw new Error('Select between 1 and 12 trading pairs per account');
+      }
+      const openPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+      const blockedRemovals = openPositions
+        .map((p) => p.symbol)
+        .filter((sym) => !deduped.includes(sym));
+      if (blockedRemovals.length > 0) {
+        const uniqueBlocked = Array.from(new Set(blockedRemovals));
+        throw new Error(
+          `Close open position(s) on ${uniqueBlocked.join(', ')} before removing those pairs`
+        );
+      }
+      nextTradingSymbols = deduped;
+    }
 
     let nextConfig: BotConfig = {
       ...this.config,
       ...patch,
+      tradingSymbols: nextTradingSymbols,
     };
+
+    if (patch.preset && patch.preset !== 'CUSTOM_STRATEGY') {
+      nextConfig = { ...nextConfig, activeCustomStrategyId: null };
+      this.activeCompiledSpec = null;
+      if (patch.preset === 'D34_ST34_ISO1Pct' && patch.riskPerTradePct === undefined) {
+        nextConfig = {
+          ...nextConfig,
+          riskProfile: 'CUSTOM',
+          riskPerTradePct: 1.0,
+          maxLeverage: 5,
+          maxGrossLeverageCap: 5,
+          slAtrMultiplier: 2.5,
+          slMinDistancePct: 1.5,
+          slMaxDistancePct: 10.0,
+        };
+      }
+    }
 
     if (patch.riskProfile === 'BALANCED') {
       nextConfig = { ...nextConfig, riskPerTradePct: 6, maxLeverage: 5 };
@@ -619,19 +1069,54 @@ export class PortfolioService {
       throw new Error('SL minimum distance must be less than maximum distance');
     }
 
-    this.config = nextConfig;
+    const symbolsChanged =
+      nextTradingSymbols.length !== prevSymbols.length ||
+      nextTradingSymbols.some((s, i) => s !== prevSymbols[i]);
 
-    if (patch.preset && patch.preset !== prevPreset) {
+    this.config = nextConfig;
+    if (symbolsChanged) {
+      this.marketData.ensureSymbolsLoaded(nextTradingSymbols);
+    }
+
+    if (patch.preset && patch.preset !== prevPreset && patch.preset !== 'CUSTOM_STRATEGY') {
       const totalEq = this.getTotalEquity();
       const newSleeves = buildSleevesForPreset(
         nextConfig.preset,
         totalEq,
-        nextConfig.btcTimeframeOverride
+        nextConfig.btcTimeframeOverride,
+        nextTradingSymbols
       );
       this.execRepo.clearAllPositions();
       this.execRepo.replaceSleeves(newSleeves);
       this.refreshAllSleeveIndicators();
-      this.log('INFO', 'Strategy', `Switched active preset to ${nextConfig.preset} (${newSleeves.length} sleeves)`);
+      this.log(
+        'INFO',
+        'Strategy',
+        `Switched active preset to ${nextConfig.preset} (${newSleeves.length} sleeves across ${nextTradingSymbols.length} pairs)`
+      );
+    } else if (symbolsChanged) {
+      const existingById = new Map(this.execRepo.getSleeves().map((s) => [s.id, s]));
+      const totalEq = this.getTotalEquity();
+      const templateSleeves = buildSleevesForPreset(
+        nextConfig.preset,
+        totalEq,
+        nextConfig.btcTimeframeOverride,
+        nextTradingSymbols
+      );
+      const perSleeveEq = Number((totalEq / templateSleeves.length).toFixed(2));
+      const mergedSleeves = templateSleeves.map((tpl) => {
+        const prev = existingById.get(tpl.id);
+        return prev
+          ? { ...prev, allocatedEquity: perSleeveEq, timeframe: tpl.timeframe }
+          : { ...tpl, allocatedEquity: perSleeveEq };
+      });
+      this.execRepo.replaceSleeves(mergedSleeves);
+      this.refreshAllSleeveIndicators();
+      this.log(
+        'INFO',
+        'Strategy',
+        `Updated trading pairs to ${nextTradingSymbols.join(', ')} (${mergedSleeves.length} sleeves)`
+      );
     } else if (patch.btcTimeframeOverride && patch.btcTimeframeOverride !== prevBtcTf) {
       const sleeves = this.execRepo.getSleeves();
       for (const s of sleeves) {
@@ -656,17 +1141,21 @@ export class PortfolioService {
     if (targetMode === 'MAINNET' && confirmationText !== 'ENABLE MAINNET') {
       throw new Error('Explicit confirmation text "ENABLE MAINNET" is required to switch to MAINNET');
     }
-    if (targetMode !== 'PAPER' && !this.initialEnv.hasBybitCredentials) {
+    if (targetMode !== 'PAPER' && !this.hasCredentialsConfigured()) {
       throw new Error(
-        `Cannot switch to ${targetMode}: BYBIT_API_KEY and BYBIT_API_SECRET must be configured in server environment`
+        `Cannot switch ${this.accountName} to ${targetMode}: configure Bybit API credentials on this account first`
       );
     }
 
     this.config = { ...this.config, mode: targetMode };
     this.persistConfig();
-    await this.marketData.bootstrap(targetMode);
+    if (this.onModeSwitched) {
+      await this.onModeSwitched(targetMode);
+    } else {
+      await this.marketData.bootstrap(targetMode);
+    }
     await this.executionService.reconcileWithExchange();
-    this.log('RISK', 'ModeSwitch', `Switched trading environment to ${targetMode}`);
+    this.log('RISK', 'ModeSwitch', `Switched trading environment to ${targetMode} (${this.accountName})`);
     this.onStateChanged?.();
     return this.getConfig();
   }
@@ -786,6 +1275,11 @@ export class PortfolioService {
     };
 
     return {
+      selectedAccountId: this.getAccountId(),
+      selectedAccountName: this.accountName,
+      isConsolidated: false,
+      activeAccount: null,
+      accounts: [],
       config: this.getConfig(),
       kpis: this.computeKpis(),
       wallet: this.executionService.getWalletSnapshot(),
@@ -802,9 +1296,12 @@ export class PortfolioService {
       recentTrades: this.execRepo.getTrades({ limit: 100 }),
       equityHistory: this.portfolioRepo.getEquityHistory(200),
       monthlyReturns: this.portfolioRepo.getMonthlyReturns(this.startingEquity),
+      dailyReturns: this.portfolioRepo.getDailyReturns(this.startingEquity),
       recentLogs: this.portfolioRepo.getRecentLogs(100),
       agentRuns: agentSummary.agentRuns,
       pendingProposalCount: agentSummary.pendingProposalCount,
+      alertRules: [],
+      customStrategies: [],
       serverTime: Date.now(),
     };
   }
@@ -820,6 +1317,7 @@ export class PortfolioService {
     const trades = this.execRepo.getTrades({ symbol, limit: 80 });
 
     return {
+      accountId: this.getAccountId(),
       symbol,
       timeframe: effectiveTf,
       candles,
@@ -832,6 +1330,42 @@ export class PortfolioService {
   public markBotPaused(): void {
     this.config = { ...this.config, botPaused: true };
     this.persistConfig();
+    this.onStateChanged?.();
+  }
+
+  public resetPaperLedger(initialPaperEquity: number): void {
+    if (this.config.mode !== 'PAPER') {
+      throw new Error('Paper ledger reset is only allowed for accounts running in PAPER mode');
+    }
+    this.executionService.shutdown();
+    this.execRepo.clearPaperAccountData();
+    this.portfolioRepo.clearEquitySnapshots();
+
+    const now = Date.now();
+    this.startingEquity = initialPaperEquity;
+    this.dayStartEquity = initialPaperEquity;
+    this.dayStartDate = getUtcDateString(now);
+    this.config = {
+      ...this.config,
+      dailyDrawdownTripped: false,
+      lastRebalanceAt: now,
+    };
+
+    const freshSleeves = buildSleevesForPreset(
+      this.config.preset,
+      initialPaperEquity,
+      this.config.btcTimeframeOverride,
+      this.config.tradingSymbols
+    );
+    this.execRepo.replaceSleeves(freshSleeves);
+    this.persistConfig();
+    this.refreshAllSleeveIndicators();
+    this.recordEquitySnapshot();
+    this.log(
+      'RISK',
+      'PaperReset',
+      `Reset PAPER ledger for "${this.accountName}" to $${initialPaperEquity.toFixed(2)} across ${freshSleeves.length} sleeves`
+    );
     this.onStateChanged?.();
   }
 

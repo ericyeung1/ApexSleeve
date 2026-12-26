@@ -1,15 +1,48 @@
 import { z } from 'zod';
+import { CustomStrategySummarySchema } from './strategySpec';
 
-export const SymbolSchema = z.enum(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+export const DEFAULT_TRADING_SYMBOLS = [
+  'BTCUSDT',
+  'ETHUSDT',
+  'SOLUSDT',
+  'DOGEUSDT',
+] as const;
+
+export const SUPPORTED_TRADING_SYMBOLS = [
+  'BTCUSDT',
+  'ETHUSDT',
+  'SOLUSDT',
+  'DOGEUSDT',
+  'XRPUSDT',
+  'BNBUSDT',
+  'AVAXUSDT',
+  'LINKUSDT',
+  'ADAUSDT',
+  'SUIUSDT',
+  'ARBUSDT',
+  'OPUSDT',
+] as const;
+
+export const SymbolSchema = z.enum(SUPPORTED_TRADING_SYMBOLS);
 export type TradingSymbol = z.infer<typeof SymbolSchema>;
 
-export const TimeframeSchema = z.enum(['4H', '12H']);
+export const TimeframeSchema = z.enum(['1H', '2H', '4H', '12H', '1D']);
 export type Timeframe = z.infer<typeof TimeframeSchema>;
 
-export const EngineTypeSchema = z.enum(['KELTNER_BREAKOUT', 'SUPERTREND_EMA200']);
+export const EngineTypeSchema = z.enum([
+  'KELTNER_BREAKOUT',
+  'SUPERTREND_EMA200',
+  'DONCHIAN_SUPERTREND',
+  'CUSTOM_SPEC',
+]);
 export type EngineType = z.infer<typeof EngineTypeSchema>;
 
-export const PresetNameSchema = z.enum(['8Sleeve_Dual', '4Coin_Keltner']);
+export const PresetNameSchema = z.enum([
+  '8Sleeve_Dual',
+  '4Coin_Keltner',
+  'D34_ST34_ISO1Pct',
+  'CUSTOM_STRATEGY',
+]);
 export type PresetName = z.infer<typeof PresetNameSchema>;
 
 export const TradingModeSchema = z.enum(['PAPER', 'TESTNET', 'MAINNET']);
@@ -78,6 +111,11 @@ export const IndicatorSnapshotSchema = z.object({
   supertrendDir: SignalDirectionSchema,
   rawSignalA: SignalDirectionSchema,
   rawSignalB: SignalDirectionSchema,
+  donchianHigh34: z.number().nullable().optional(),
+  donchianLow34: z.number().nullable().optional(),
+  supertrend34Value: z.number().nullable().optional(),
+  supertrend34Dir: SignalDirectionSchema.optional(),
+  rawSignalC: SignalDirectionSchema.optional(),
 });
 export type IndicatorSnapshot = z.infer<typeof IndicatorSnapshotSchema>;
 
@@ -109,14 +147,25 @@ export const BotConfigSchema = z.object({
   lastRebalanceAt: z.number().int(),
   discordWebhookUrl: z.string().max(500).default(''),
   telegramEnabled: z.boolean().default(false),
+  tradingSymbols: z
+    .array(SymbolSchema)
+    .min(1)
+    .max(12)
+    .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
+  activeCustomStrategyId: z.string().nullable().optional(),
 });
 export type BotConfig = z.infer<typeof BotConfigSchema>;
 
-export const UpdateBotConfigInputSchema = BotConfigSchema.partial().omit({
-  mode: true,
-  dailyDrawdownTripped: true,
-  lastRebalanceAt: true,
-});
+export const UpdateBotConfigInputSchema = BotConfigSchema.partial()
+  .omit({
+    mode: true,
+    dailyDrawdownTripped: true,
+    lastRebalanceAt: true,
+  })
+  .extend({
+    tradingSymbols: z.array(SymbolSchema).min(1).max(12).optional(),
+    activeCustomStrategyId: z.string().nullable().optional(),
+  });
 export type UpdateBotConfigInput = z.infer<typeof UpdateBotConfigInputSchema>;
 
 export const SwitchModeInputSchema = z.object({
@@ -127,6 +176,8 @@ export type SwitchModeInput = z.infer<typeof SwitchModeInputSchema>;
 
 export const SleeveStateSchema = z.object({
   id: z.string(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   symbol: SymbolSchema,
   engine: EngineTypeSchema,
   timeframe: TimeframeSchema,
@@ -146,6 +197,7 @@ export const SleeveStateSchema = z.object({
   supertrendDir: SignalDirectionSchema,
   ema200: z.number().nullable(),
   lastEvaluatedCloseTime: z.number().int().nullable(),
+  customStrategyId: z.string().nullable().optional(),
 });
 export type SleeveState = z.infer<typeof SleeveStateSchema>;
 
@@ -155,6 +207,8 @@ export const ToggleSleeveInputSchema = z.object({
 
 export const PositionSchema = z.object({
   id: z.string(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   sleeveId: z.string(),
   symbol: SymbolSchema,
   engine: EngineTypeSchema,
@@ -178,6 +232,8 @@ export type Position = z.infer<typeof PositionSchema>;
 
 export const TradeRecordSchema = z.object({
   id: z.string(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   sleeveId: z.string(),
   symbol: SymbolSchema,
   engine: EngineTypeSchema,
@@ -213,6 +269,8 @@ export type SystemLogLevel = z.infer<typeof SystemLogLevelSchema>;
 
 export const SystemLogSchema = z.object({
   id: z.number().int(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   timestamp: z.number().int(),
   level: SystemLogLevelSchema,
   component: z.string(),
@@ -236,6 +294,8 @@ export type TpslMode = z.infer<typeof TpslModeSchema>;
 
 export const OrderRecordSchema = z.object({
   id: z.string(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   sleeveId: z.string(),
   symbol: SymbolSchema,
   side: PositionSideSchema,
@@ -280,6 +340,8 @@ export type OrderbookQuote = z.infer<typeof OrderbookQuoteSchema>;
 
 export const FillRecordSchema = z.object({
   id: z.string(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   orderId: z.string(),
   sleeveId: z.string(),
   symbol: SymbolSchema,
@@ -398,6 +460,8 @@ export type AgentRun = z.infer<typeof AgentRunSchema>;
 
 export const FundingEventSchema = z.object({
   id: z.string(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
   execId: z.string(),
   symbol: SymbolSchema,
   side: PositionSideSchema,
@@ -497,6 +561,17 @@ export const MonthlyReturnSchema = z.object({
 });
 export type MonthlyReturn = z.infer<typeof MonthlyReturnSchema>;
 
+export const DailyReturnSchema = z.object({
+  date: z.string(), // YYYY-MM-DD (UTC)
+  year: z.number().int(),
+  month: z.number().int().min(1).max(12),
+  day: z.number().int().min(1).max(31),
+  returnPct: z.number(),
+  netPnl: z.number(),
+  tradeCount: z.number().int(),
+});
+export type DailyReturn = z.infer<typeof DailyReturnSchema>;
+
 export const TickerPriceSchema = z.object({
   symbol: SymbolSchema,
   price: z.number(),
@@ -512,7 +587,109 @@ export const AuthStatusSchema = z.object({
 });
 export type AuthStatus = z.infer<typeof AuthStatusSchema>;
 
+export const CredentialSourceSchema = z.enum(['NONE', 'ENV', 'STORED']);
+export type CredentialSource = z.infer<typeof CredentialSourceSchema>;
+
+export const EnvPrefixSchema = z
+  .string()
+  .trim()
+  .regex(/^$|^[A-Z][A-Z0-9_]{0,31}$/, 'Env prefix must be uppercase letters, numbers, or underscores (e.g. BYBIT_SUB1)');
+
+export const BybitAccountSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  label: z.string(),
+  bybitUid: z.string(),
+  mode: TradingModeSchema,
+  credentialSource: CredentialSourceSchema,
+  envPrefix: z.string(),
+  apiKeyMasked: z.string(),
+  hasCredentials: z.boolean(),
+  recvWindow: z.number().int(),
+  initialPaperEquity: z.number(),
+  isDefault: z.boolean(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type BybitAccount = z.infer<typeof BybitAccountSchema>;
+
+export const AccountSummarySchema = BybitAccountSchema.extend({
+  totalEquity: z.number(),
+  startingEquity: z.number(),
+  dailyPnl: z.number(),
+  dailyPnlPct: z.number(),
+  unrealizedPnl: z.number(),
+  realizedPnl: z.number(),
+  cumulativeFundingUsdt: z.number(),
+  activeGrossLeverage: z.number(),
+  winRatePct: z.number(),
+  profitFactor: z.number(),
+  totalTrades: z.number().int(),
+  openPositionCount: z.number().int(),
+  enabledSleeveCount: z.number().int(),
+  totalSleeveCount: z.number().int(),
+  preset: PresetNameSchema,
+  riskProfile: z.enum(['BALANCED', 'AGGRESSIVE', 'CUSTOM']),
+  orderMode: OrderModeSchema,
+  botPaused: z.boolean(),
+  dailyDrawdownTripped: z.boolean(),
+  privateWsConnected: z.boolean(),
+  privateWsAuthenticated: z.boolean(),
+  equitySharePct: z.number(),
+});
+export type AccountSummary = z.infer<typeof AccountSummarySchema>;
+
+export const CreateBybitAccountInputSchema = z.object({
+  name: z.string().trim().min(2, 'Account name must be at least 2 characters').max(64),
+  label: z.string().trim().max(48).default(''),
+  bybitUid: z.string().trim().max(32).default(''),
+  mode: TradingModeSchema.default('PAPER'),
+  credentialSource: CredentialSourceSchema.default('NONE'),
+  envPrefix: EnvPrefixSchema.default(''),
+  apiKey: z.string().trim().max(128).optional(),
+  apiSecret: z.string().trim().max(256).optional(),
+  recvWindow: z.coerce.number().int().min(1000).max(60000).default(5000),
+  initialPaperEquity: z.coerce.number().min(500).max(100_000_000).default(25000),
+  preset: PresetNameSchema.default('8Sleeve_Dual'),
+  riskProfile: z.enum(['BALANCED', 'AGGRESSIVE', 'CUSTOM']).default('BALANCED'),
+  orderMode: OrderModeSchema.default('POST_ONLY_LIMIT'),
+  confirmationText: z.string().optional(),
+});
+export type CreateBybitAccountInput = z.infer<typeof CreateBybitAccountInputSchema>;
+
+export const UpdateBybitAccountInputSchema = z.object({
+  name: z.string().trim().min(2, 'Account name must be at least 2 characters').max(64).optional(),
+  label: z.string().trim().max(48).optional(),
+  bybitUid: z.string().trim().max(32).optional(),
+  mode: TradingModeSchema.optional(),
+  credentialSource: CredentialSourceSchema.optional(),
+  envPrefix: EnvPrefixSchema.optional(),
+  apiKey: z.string().trim().max(128).optional(),
+  apiSecret: z.string().trim().max(256).optional(),
+  clearStoredCredentials: z.boolean().optional(),
+  recvWindow: z.coerce.number().int().min(1000).max(60000).optional(),
+  initialPaperEquity: z.coerce.number().min(500).max(100_000_000).optional(),
+  confirmationText: z.string().optional(),
+});
+export type UpdateBybitAccountInput = z.infer<typeof UpdateBybitAccountInputSchema>;
+
+export const AccountConnectionTestResultSchema = z.object({
+  ok: z.boolean(),
+  accountId: z.string(),
+  mode: TradingModeSchema,
+  latencyMs: z.number(),
+  totalEquityUsdt: z.number().nullable(),
+  availableBalanceUsdt: z.number().nullable(),
+  message: z.string(),
+});
+export type AccountConnectionTestResult = z.infer<typeof AccountConnectionTestResultSchema>;
+
 export const DashboardStateSchema = z.object({
+  selectedAccountId: z.string(),
+  selectedAccountName: z.string(),
+  isConsolidated: z.boolean(),
+  activeAccount: BybitAccountSchema.nullable(),
+  accounts: z.array(AccountSummarySchema),
   config: BotConfigSchema,
   kpis: PortfolioKpisSchema,
   wallet: WalletSnapshotSchema,
@@ -529,14 +706,18 @@ export const DashboardStateSchema = z.object({
   recentTrades: z.array(TradeRecordSchema),
   equityHistory: z.array(EquitySnapshotSchema),
   monthlyReturns: z.array(MonthlyReturnSchema),
+  dailyReturns: z.array(DailyReturnSchema),
   recentLogs: z.array(SystemLogSchema),
   agentRuns: z.array(AgentRunSchema),
   pendingProposalCount: z.number().int(),
+  alertRules: z.array(z.lazy(() => AlertRuleSchema)).default([]),
+  customStrategies: z.array(CustomStrategySummarySchema).default([]),
   serverTime: z.number().int(),
 });
 export type DashboardState = z.infer<typeof DashboardStateSchema>;
 
 export const ChartPayloadSchema = z.object({
+  accountId: z.string().optional(),
   symbol: SymbolSchema,
   timeframe: TimeframeSchema,
   candles: z.array(CandleSchema),
@@ -546,6 +727,203 @@ export const ChartPayloadSchema = z.object({
 });
 export type ChartPayload = z.infer<typeof ChartPayloadSchema>;
 
+export const UpdatePositionStopsInputSchema = z.object({
+  stopLoss: z.coerce.number().finite().positive('Stop-loss must be a positive price'),
+  takeProfit: z.coerce.number().finite().positive('Take-profit must be a positive price').nullable().optional(),
+});
+export type UpdatePositionStopsInput = z.infer<typeof UpdatePositionStopsInputSchema>;
+
+export const TestAlertInputSchema = z.object({
+  discordWebhookUrl: z.string().max(500).optional(),
+});
+export type TestAlertInput = z.infer<typeof TestAlertInputSchema>;
+
+export const TestAlertChannelResultSchema = z.object({
+  channel: z.enum(['DISCORD', 'TELEGRAM']),
+  sent: z.boolean(),
+  message: z.string(),
+});
+export type TestAlertChannelResult = z.infer<typeof TestAlertChannelResultSchema>;
+
+export const TestAlertResultSchema = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  channels: z.array(TestAlertChannelResultSchema),
+});
+export type TestAlertResult = z.infer<typeof TestAlertResultSchema>;
+
+export const CopyStrategyInputSchema = z.object({
+  sourceAccountId: z.string().trim().min(1).max(64),
+});
+export type CopyStrategyInput = z.infer<typeof CopyStrategyInputSchema>;
+
+export const BacktestRequestSchema = z.object({
+  accountId: z.string().trim().max(64).optional(),
+  preset: PresetNameSchema.default('8Sleeve_Dual'),
+  initialEquity: z.coerce.number().min(500).max(100_000_000).default(25000),
+  riskPerTradePct: z.coerce.number().min(0.5).max(25).default(6),
+  maxLeverage: z.coerce.number().min(1).max(25).default(5),
+  slAtrMultiplier: z.coerce.number().min(0.5).max(6).default(2.0),
+  slMinDistancePct: z.coerce.number().min(0.5).max(10).default(1.5),
+  slMaxDistancePct: z.coerce.number().min(2).max(25).default(12.0),
+  tpRMultiple: z.coerce.number().min(1).max(10).default(3.0),
+  useTrailingAtrStop: z.boolean().default(false),
+  trailingAtrMultiplier: z.coerce.number().min(1).max(6).default(2.5),
+  orderMode: OrderModeSchema.default('POST_ONLY_LIMIT'),
+  btcTimeframeOverride: TimeframeSchema.default('4H'),
+  maxGrossLeverageCap: z.coerce.number().min(1).max(25).default(6),
+  symbols: z.array(SymbolSchema).min(1).max(8).optional(),
+});
+export type BacktestRequest = z.infer<typeof BacktestRequestSchema>;
+
+export const BacktestSleeveSummarySchema = z.object({
+  sleeveId: z.string(),
+  symbol: SymbolSchema,
+  engine: EngineTypeSchema,
+  timeframe: TimeframeSchema,
+  trades: z.number().int(),
+  wins: z.number().int(),
+  winRatePct: z.number(),
+  netPnl: z.number(),
+  returnPct: z.number(),
+  profitFactor: z.number(),
+  avgRMultiple: z.number(),
+});
+export type BacktestSleeveSummary = z.infer<typeof BacktestSleeveSummarySchema>;
+
+export const BacktestEquityPointSchema = z.object({
+  timestamp: z.number().int(),
+  equity: z.number(),
+  drawdownPct: z.number(),
+});
+export type BacktestEquityPoint = z.infer<typeof BacktestEquityPointSchema>;
+
+export const BacktestResultSchema = z.object({
+  initialEquity: z.number(),
+  finalEquity: z.number(),
+  netPnl: z.number(),
+  totalReturnPct: z.number(),
+  maxDrawdownPct: z.number(),
+  sharpeRatio: z.number(),
+  profitFactor: z.number(),
+  winRatePct: z.number(),
+  avgRMultiple: z.number(),
+  totalTrades: z.number().int(),
+  totalFees: z.number(),
+  barsSimulated: z.number().int(),
+  startTime: z.number().int(),
+  endTime: z.number().int(),
+  equityCurve: z.array(BacktestEquityPointSchema),
+  sleeveSummaries: z.array(BacktestSleeveSummarySchema),
+  recentTrades: z.array(TradeRecordSchema),
+});
+export type BacktestResult = z.infer<typeof BacktestResultSchema>;
+
+export const PartialCloseInputSchema = z.object({
+  closePct: z.coerce.number().finite().min(5).max(100),
+});
+export type PartialCloseInput = z.infer<typeof PartialCloseInputSchema>;
+
+export const ManualOrderInputSchema = z.object({
+  sleeveId: z.string().trim().min(1).max(64),
+  side: PositionSideSchema,
+  riskPctOverride: z.coerce.number().finite().min(0.25).max(25).optional(),
+  stopLoss: z.coerce.number().finite().positive().optional(),
+  takeProfit: z.coerce.number().finite().positive().nullable().optional(),
+});
+export type ManualOrderInput = z.infer<typeof ManualOrderInputSchema>;
+
+export const AlertRuleTypeSchema = z.enum(['PRICE_ABOVE', 'PRICE_BELOW', 'DRAWDOWN_ABOVE']);
+export type AlertRuleType = z.infer<typeof AlertRuleTypeSchema>;
+
+export const AlertRuleSchema = z.object({
+  id: z.string(),
+  accountId: z.string(),
+  accountName: z.string().optional(),
+  ruleType: AlertRuleTypeSchema,
+  symbol: SymbolSchema.nullable(),
+  threshold: z.number().positive(),
+  note: z.string().max(160),
+  enabled: z.boolean(),
+  cooldownMin: z.number().int().min(1).max(1440),
+  lastTriggeredAt: z.number().int().nullable(),
+  triggerCount: z.number().int().min(0),
+  createdAt: z.number().int(),
+});
+export type AlertRule = z.infer<typeof AlertRuleSchema>;
+
+export const CreateAlertRuleInputSchema = z
+  .object({
+    accountId: z.string().trim().max(64).optional(),
+    ruleType: AlertRuleTypeSchema,
+    symbol: SymbolSchema.nullable().optional(),
+    threshold: z.coerce.number().finite().positive('Threshold must be a positive number'),
+    note: z.string().trim().max(160).default(''),
+    cooldownMin: z.coerce.number().int().min(1).max(1440).default(15),
+  })
+  .refine(
+    (v) =>
+      v.ruleType === 'DRAWDOWN_ABOVE'
+        ? v.threshold <= 100
+        : v.symbol !== null && v.symbol !== undefined,
+    {
+      message: 'Price alerts require a symbol; drawdown alerts must be between 0 and 100%',
+    }
+  );
+export type CreateAlertRuleInput = z.infer<typeof CreateAlertRuleInputSchema>;
+
+export const UpdateAlertRuleInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  threshold: z.coerce.number().finite().positive().optional(),
+  cooldownMin: z.coerce.number().int().min(1).max(1440).optional(),
+  note: z.string().trim().max(160).optional(),
+});
+export type UpdateAlertRuleInput = z.infer<typeof UpdateAlertRuleInputSchema>;
+
+export const OptimizeObjectiveSchema = z.enum([
+  'SHARPE',
+  'RETURN_DD',
+  'PROFIT_FACTOR',
+  'NET_RETURN',
+]);
+export type OptimizeObjective = z.infer<typeof OptimizeObjectiveSchema>;
+
+export const OptimizeBacktestRequestSchema = BacktestRequestSchema.extend({
+  slAtrValues: z.array(z.coerce.number().min(0.5).max(6)).min(1).max(5).default([1.5, 2.0, 2.5, 3.0]),
+  tpRValues: z.array(z.coerce.number().min(1).max(10)).min(1).max(5).default([2.0, 3.0, 4.0]),
+  trailingOptions: z.array(z.boolean()).min(1).max(2).default([false, true]),
+  objective: OptimizeObjectiveSchema.default('SHARPE'),
+});
+export type OptimizeBacktestRequest = z.infer<typeof OptimizeBacktestRequestSchema>;
+
+export const OptimizeCandidateSchema = z.object({
+  rank: z.number().int(),
+  slAtrMultiplier: z.number(),
+  tpRMultiple: z.number(),
+  useTrailingAtrStop: z.boolean(),
+  trailingAtrMultiplier: z.number(),
+  totalReturnPct: z.number(),
+  netPnl: z.number(),
+  maxDrawdownPct: z.number(),
+  returnToDrawdown: z.number(),
+  sharpeRatio: z.number(),
+  profitFactor: z.number(),
+  winRatePct: z.number(),
+  avgRMultiple: z.number(),
+  totalTrades: z.number().int(),
+  score: z.number(),
+});
+export type OptimizeCandidate = z.infer<typeof OptimizeCandidateSchema>;
+
+export const OptimizeBacktestResultSchema = z.object({
+  objective: OptimizeObjectiveSchema,
+  evaluatedCount: z.number().int(),
+  durationMs: z.number(),
+  barsSimulated: z.number().int(),
+  candidates: z.array(OptimizeCandidateSchema),
+});
+export type OptimizeBacktestResult = z.infer<typeof OptimizeBacktestResultSchema>;
+
 export const WsBroadcastMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('state:snapshot'),
@@ -554,6 +932,8 @@ export const WsBroadcastMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('ticker:update'),
     payload: z.object({
+      selectedAccountId: z.string(),
+      accounts: z.array(AccountSummarySchema),
       tickers: z.record(SymbolSchema, TickerPriceSchema),
       orderbooks: z.record(SymbolSchema, OrderbookQuoteSchema),
       positions: z.array(PositionSchema),

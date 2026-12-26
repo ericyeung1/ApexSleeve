@@ -14,7 +14,17 @@ export function formatUsdt(value: number, showSign: boolean = false): string {
 export function formatPrice(symbol: TradingSymbol, price: number | null): string {
   if (price === null || !Number.isFinite(price)) return '—';
   if (symbol === 'DOGEUSDT') return price.toFixed(5);
-  if (symbol === 'SOLUSDT' || symbol === 'ETHUSDT') return price.toFixed(2);
+  if (
+    symbol === 'XRPUSDT' ||
+    symbol === 'ADAUSDT' ||
+    symbol === 'SUIUSDT' ||
+    symbol === 'ARBUSDT' ||
+    symbol === 'OPUSDT'
+  ) {
+    return price.toFixed(4);
+  }
+  if (symbol === 'LINKUSDT' || symbol === 'AVAXUSDT') return price.toFixed(3);
+  if (symbol === 'SOLUSDT' || symbol === 'ETHUSDT' || symbol === 'BNBUSDT') return price.toFixed(2);
   return price.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 }
 

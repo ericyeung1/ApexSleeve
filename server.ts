@@ -6,21 +6,16 @@ import { WebSocket, WebSocketServer } from 'ws';
 import type { SystemLog, WsBroadcastMessage } from './shared/schemas/trading';
 import { env } from './src/config/env';
 import { openDatabase } from './src/db/database';
-import { AlertService } from './src/features/alerts/alertService';
-import { MultiAgentDeskService } from './src/features/agents/agentDeskService';
-import { AgentRepository } from './src/features/agents/agentRepository';
+import { AccountManager, CONSOLIDATED_ACCOUNT_ID } from './src/features/accounts/accountManager';
+import { createAccountRoutes } from './src/features/accounts/accountRoutes';
 import { createAgentRoutes } from './src/features/agents/agentRoutes';
 import { createBacktestRoutes } from './src/features/backtest/backtestRoutes';
-import { BacktestService } from './src/features/backtest/backtestService';
-import { ExecutionRepository } from './src/features/execution/executionRepository';
-import { ExecutionService } from './src/features/execution/executionService';
 import { BybitV5Client } from './src/features/market-data/bybitClient';
 import { MarketDataRepository } from './src/features/market-data/marketDataRepository';
 import { createMarketDataRoutes } from './src/features/market-data/marketDataRoutes';
 import { MarketDataService } from './src/features/market-data/marketDataService';
-import { PortfolioRepository } from './src/features/portfolio/portfolioRepository';
 import { createPortfolioRoutes } from './src/features/portfolio/portfolioRoutes';
-import { PortfolioService } from './src/features/portfolio/portfolioService';
+import { createStrategyRoutes } from './src/features/strategy-engine/strategyRoutes';
 import { AuthService } from './src/middleware/auth';
 
 async function startServer(): Promise<void> {
@@ -28,40 +23,78 @@ async function startServer(): Promise<void> {
   const db = openDatabase(env.SQLITE_PATH);
 
   const marketRepo = new MarketDataRepository(db);
-  const execRepo = new ExecutionRepository(db);
-  const portfolioRepo = new PortfolioRepository(db);
-  const agentRepo = new AgentRepository(db);
   const authService = new AuthService(db, env.APP_AUTH_SECRET);
 
   let marketData!: MarketDataService;
-  let portfolio!: PortfolioService;
-  let execution!: ExecutionService;
+  let accountManager!: AccountManager;
   let wsServer!: WebSocketServer;
+  const clientScope = new Map<WebSocket, string>();
   let lastTickerBroadcastAt = 0;
 
-  const broadcast = (message: WsBroadcastMessage): void => {
-    if (!wsServer) return;
-    const serialized = JSON.stringify(message);
+  const getEffectiveScope = (socket: WebSocket): string => {
+    const scope = clientScope.get(socket) ?? CONSOLIDATED_ACCOUNT_ID;
+    if (scope !== CONSOLIDATED_ACCOUNT_ID && !accountManager?.hasAccount(scope)) {
+      clientScope.set(socket, CONSOLIDATED_ACCOUNT_ID);
+      return CONSOLIDATED_ACCOUNT_ID;
+    }
+    return scope;
+  };
+
+  const broadcastFullState = (): void => {
+    if (!wsServer || !accountManager) return;
+    const cache = new Map<string, string>();
     for (const client of wsServer.clients) {
-      if (client.readyState === WebSocket.OPEN) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const scope = getEffectiveScope(client);
+      let serialized = cache.get(scope);
+      if (!serialized) {
+        const msg: WsBroadcastMessage = {
+          type: 'state:snapshot',
+          payload: accountManager.getDashboardState(scope),
+        };
+        serialized = JSON.stringify(msg);
+        cache.set(scope, serialized);
+      }
+      client.send(serialized);
+    }
+  };
+
+  const broadcastTickerUpdate = (): void => {
+    if (!wsServer || !accountManager) return;
+    const cache = new Map<string, string>();
+    for (const client of wsServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const scope = getEffectiveScope(client);
+      let serialized = cache.get(scope);
+      if (!serialized) {
+        const msg: WsBroadcastMessage = {
+          type: 'ticker:update',
+          payload: accountManager.getTickerUpdatePayload(scope),
+        };
+        serialized = JSON.stringify(msg);
+        cache.set(scope, serialized);
+      }
+      client.send(serialized);
+    }
+  };
+
+  const broadcastLog = (entry: SystemLog): void => {
+    if (!wsServer) return;
+    const serialized = JSON.stringify({ type: 'log:append', payload: entry } satisfies WsBroadcastMessage);
+    for (const client of wsServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const scope = getEffectiveScope(client);
+      if (scope === CONSOLIDATED_ACCOUNT_ID || !entry.accountId || entry.accountId === scope) {
         client.send(serialized);
       }
     }
   };
 
-  const broadcastFullState = (): void => {
-    if (!portfolio) return;
-    broadcast({ type: 'state:snapshot', payload: portfolio.getDashboardState() });
-  };
-
-  const broadcastLog = (entry: SystemLog): void => {
-    broadcast({ type: 'log:append', payload: entry });
-  };
-
-  const bybitClient = new BybitV5Client(
+  // Shared public market-data Bybit client (private feeds are managed per account inside AccountManager)
+  const publicBybitClient = new BybitV5Client(
     env.TRADING_MODE,
-    env.BYBIT_API_KEY,
-    env.BYBIT_API_SECRET,
+    '',
+    '',
     env.BYBIT_RECV_WINDOW,
     {
       onTicker: (ticker) => {
@@ -77,122 +110,48 @@ async function startServer(): Promise<void> {
         marketData?.updateWsHealth(patch);
       },
       onLog: (level, component, message) => {
-        portfolio?.log(level, component, message);
+        accountManager?.logToDefault(level, component, message);
       },
     }
   );
 
   marketData = new MarketDataService(
     marketRepo,
-    bybitClient,
+    publicBybitClient,
     {
       onPriceTick: (symbol, price) => {
-        if (!execution || !portfolio) return;
-        void execution.evaluateLiveStops(symbol, price).then((closedAny) => {
-          portfolio.checkAndUpdateDrawdownBreaker();
+        if (!accountManager) return;
+        void accountManager.onPriceTick(symbol, price).then((closedAny) => {
           if (closedAny) {
-            portfolio.recordEquitySnapshot();
             broadcastFullState();
             return;
           }
           const now = Date.now();
           if (now - lastTickerBroadcastAt >= 1200) {
             lastTickerBroadcastAt = now;
-            broadcast({
-              type: 'ticker:update',
-              payload: {
-                tickers: marketData.getTickers(),
-                orderbooks: marketData.getOrderbooks(),
-                positions: execRepo.getPositions((sym) => marketData.getPrice(sym)),
-                kpis: portfolio.computeKpis(),
-                wsHealth: marketData.getWsHealth(),
-                serverTime: now,
-              },
-            });
+            broadcastTickerUpdate();
           }
         });
       },
       onCandleClosed: (candle) => {
-        void portfolio?.onConfirmedClosedCandle(candle);
+        accountManager?.onCandleClosed(candle);
       },
       onLog: (level, component, message) => {
-        portfolio?.log(level, component, message);
+        accountManager?.logToDefault(level, component, message);
       },
     },
     env.TRADING_MODE
   );
 
-  portfolio = new PortfolioService(portfolioRepo, execRepo, marketData, {
-    mode: env.TRADING_MODE,
-    initialPaperEquity: env.INITIAL_PAPER_EQUITY,
-    discordWebhookUrl: env.DISCORD_WEBHOOK_URL,
-    telegramEnabled: Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),
-    hasBybitCredentials: Boolean(env.BYBIT_API_KEY && env.BYBIT_API_SECRET),
+  accountManager = new AccountManager(db, marketData, env);
+  accountManager.setHooks({
+    onStateChanged: () => broadcastFullState(),
+    onLogAppended: (log) => broadcastLog(log),
   });
 
-  const alertService = new AlertService(
-    () => portfolio.getConfig().discordWebhookUrl,
-    env.TELEGRAM_BOT_TOKEN,
-    env.TELEGRAM_CHAT_ID,
-    (level, component, message) => {
-      portfolio.log(level, component, message);
-    }
-  );
-
-  execution = new ExecutionService(
-    execRepo,
-    marketData,
-    bybitClient,
-    alertService,
-    () => portfolio.getConfig(),
-    () => portfolio.getTotalEquity(),
-    (level, component, message, meta) => {
-      portfolio.log(level, component, message, meta);
-    }
-  );
-
-  execution.setStateChangeListener(broadcastFullState);
-
-  bybitClient.setPrivateListeners({
-    onPrivateOrder: (ev) => execution.handlePrivateOrder(ev),
-    onPrivateExecution: (ev) => {
-      void execution.handlePrivateExecution(ev).then(() => {
-        portfolio.checkAndUpdateDrawdownBreaker();
-        portfolio.recordEquitySnapshot();
-      });
-    },
-    onPrivatePosition: (pos) => execution.handlePrivatePosition(pos),
-    onPrivateWallet: (wallet) => execution.handlePrivateWallet(wallet),
-    onPrivateReconnected: () => {
-      void execution.reconcileWithExchange().then(() => {
-        portfolio.recordEquitySnapshot();
-        broadcastFullState();
-      });
-    },
-  });
-
-  portfolio.attachExecutionService(execution, {
-    onStateChanged: broadcastFullState,
-    onLogAppended: broadcastLog,
-  });
-
-  const agentDesk = new MultiAgentDeskService(
-    agentRepo,
-    portfolio,
-    execution,
-    execRepo,
-    marketData
-  );
-  const backtestService = new BacktestService(env.BACKTEST_RESULTS_DIR);
-  agentDesk.setStateChangeListener(broadcastFullState);
-  portfolio.attachAgentDeskSummary(() => ({
-    agentRuns: agentDesk.getRecentRuns(12),
-    pendingProposalCount: agentDesk.getPendingProposalCount(),
-  }));
-
-  // Bootstrap market data and portfolio warmup before accepting requests
-  await marketData.bootstrap(portfolio.getConfig().mode);
-  await portfolio.initializePortfolio();
+  // Bootstrap shared public market data first, then initialize all configured Bybit accounts
+  await marketData.bootstrap(env.TRADING_MODE);
+  await accountManager.initializeAll();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -200,22 +159,27 @@ async function startServer(): Promise<void> {
 
   // Docker & platform healthcheck endpoint
   app.get('/health', (_req, res) => {
+    const accounts = accountManager.getAccountSummaries();
     res.status(200).json({
       status: 'ok',
-      mode: portfolio.getConfig().mode,
+      accountCount: accounts.length,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
       wsHealth: marketData.getWsHealth(),
     });
   });
 
-  app.use('/api', createMarketDataRoutes(marketData, portfolio));
+  app.use('/api', createMarketDataRoutes(marketData, accountManager));
+  app.use(
+    '/api',
+    createAccountRoutes({
+      accountManager,
+      auth: authService,
+    })
+  );
   app.use(
     '/api',
     createPortfolioRoutes({
-      portfolio,
-      execution,
-      execRepo,
-      portfolioRepo,
+      accountManager,
       marketData,
       auth: authService,
     })
@@ -223,12 +187,19 @@ async function startServer(): Promise<void> {
   app.use(
     '/api',
     createAgentRoutes({
-      agentDesk,
-      portfolio,
+      accountManager,
       auth: authService,
     })
   );
-  app.use('/api', createBacktestRoutes(backtestService));
+  app.use('/api', createBacktestRoutes({ marketData }));
+  app.use(
+    '/api',
+    createStrategyRoutes({
+      accountManager,
+      marketData,
+      auth: authService,
+    })
+  );
 
   const server = http.createServer(app);
   wsServer = new WebSocketServer({ noServer: true });
@@ -242,12 +213,48 @@ async function startServer(): Promise<void> {
     }
   });
 
-  wsServer.on('connection', (socket) => {
+  wsServer.on('connection', (socket, request) => {
+    const reqUrl = new URL(request.url ?? '/ws', 'http://localhost');
+    const requestedScope = reqUrl.searchParams.get('accountId')?.trim() || CONSOLIDATED_ACCOUNT_ID;
+    const effectiveScope =
+      requestedScope === CONSOLIDATED_ACCOUNT_ID || accountManager.hasAccount(requestedScope)
+        ? requestedScope
+        : CONSOLIDATED_ACCOUNT_ID;
+
+    clientScope.set(socket, effectiveScope);
+
     const initial: WsBroadcastMessage = {
       type: 'state:snapshot',
-      payload: portfolio.getDashboardState(),
+      payload: accountManager.getDashboardState(effectiveScope),
     };
     socket.send(JSON.stringify(initial));
+
+    socket.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString()) as { type?: string; accountId?: string };
+        if (parsed.type === 'subscribe:account' && typeof parsed.accountId === 'string') {
+          const next = parsed.accountId.trim();
+          const validScope =
+            next === CONSOLIDATED_ACCOUNT_ID || accountManager.hasAccount(next)
+              ? next
+              : CONSOLIDATED_ACCOUNT_ID;
+          clientScope.set(socket, validScope);
+          const snap: WsBroadcastMessage = {
+            type: 'state:snapshot',
+            payload: accountManager.getDashboardState(validScope),
+          };
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify(snap));
+          }
+        }
+      } catch {
+        // Ignore malformed client WS messages
+      }
+    });
+
+    socket.on('close', () => {
+      clientScope.delete(socket);
+    });
   });
 
   const isProd = env.NODE_ENV === 'production';
@@ -273,18 +280,18 @@ async function startServer(): Promise<void> {
   }
 
   server.listen(env.PORT, '0.0.0.0', () => {
-    portfolio.log(
+    const summaries = accountManager.getAccountSummaries();
+    accountManager.logToDefault(
       'INFO',
       'Server',
-      `ApexSleeve Bot listening on http://0.0.0.0:${env.PORT} (mode=${portfolio.getConfig().mode})`
+      `ApexSleeve Bot listening on http://0.0.0.0:${env.PORT} (${summaries.length} configured accounts)`
     );
   });
 
   const gracefulShutdown = (signal: string): void => {
-    portfolio.log('INFO', 'Server', `Received ${signal}, shutting down gracefully...`);
-    execution.shutdown();
+    accountManager.logToDefault('INFO', 'Server', `Received ${signal}, shutting down gracefully...`);
+    accountManager.shutdown();
     marketData.shutdown();
-    portfolio.shutdown();
     wsServer.close();
     server.close(() => {
       db.close();

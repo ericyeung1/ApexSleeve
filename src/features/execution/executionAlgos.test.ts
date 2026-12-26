@@ -38,6 +38,7 @@ function makeConfig(overrides: Partial<BotConfig> = {}): BotConfig {
     lastRebalanceAt: Date.now(),
     discordWebhookUrl: '',
     telegramEnabled: false,
+    tradingSymbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'],
     ...overrides,
   };
 }

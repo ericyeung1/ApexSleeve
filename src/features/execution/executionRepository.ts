@@ -18,6 +18,7 @@ import type {
 } from '../../../shared/schemas/trading';
 
 interface SleeveRow {
+  account_id: string;
   id: string;
   symbol: TradingSymbol;
   engine: EngineType;
@@ -41,6 +42,7 @@ interface SleeveRow {
 
 interface PositionRow {
   id: string;
+  account_id: string;
   sleeve_id: string;
   symbol: TradingSymbol;
   engine: EngineType;
@@ -61,6 +63,7 @@ interface PositionRow {
 
 interface OrderRow {
   id: string;
+  account_id: string;
   sleeve_id: string;
   symbol: TradingSymbol;
   side: PositionSide;
@@ -91,6 +94,7 @@ interface OrderRow {
 
 interface FillRow {
   id: string;
+  account_id: string;
   order_id: string;
   sleeve_id: string;
   symbol: TradingSymbol;
@@ -109,6 +113,7 @@ interface FillRow {
 
 interface FundingEventRow {
   id: string;
+  account_id: string;
   exec_id: string;
   symbol: TradingSymbol;
   side: PositionSide;
@@ -120,6 +125,7 @@ interface FundingEventRow {
 }
 
 interface WalletSnapshotRow {
+  account_id: string;
   source: string;
   total_equity_usdt: number;
   available_balance_usdt: number;
@@ -130,6 +136,7 @@ interface WalletSnapshotRow {
 
 interface TradeRow {
   id: string;
+  account_id: string;
   sleeve_id: string;
   symbol: TradingSymbol;
   engine: EngineType;
@@ -156,39 +163,29 @@ function clampSignal(v: number): SignalDirection {
 }
 
 export class ExecutionRepository {
-  constructor(private readonly db: Database.Database) {}
+  private accountName: string;
 
-  public getSleeves(): SleeveState[] {
-    const rows = this.db.prepare('SELECT * FROM sleeves ORDER BY symbol ASC, engine ASC').all() as SleeveRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      symbol: row.symbol,
-      engine: row.engine,
-      timeframe: row.timeframe,
-      enabled: row.enabled === 1,
-      allocatedEquity: row.allocated_equity,
-      realizedPnl: row.realized_pnl,
-      unrealizedPnl: 0,
-      currentSide: row.current_side,
-      rawSignal: clampSignal(row.raw_signal),
-      lockoutDirection: row.lockout_direction,
-      lockoutReason: row.lockout_reason,
-      ema20: row.ema20,
-      atr14: row.atr14,
-      keltnerUpper: row.keltner_upper,
-      keltnerLower: row.keltner_lower,
-      supertrendValue: row.supertrend_value,
-      supertrendDir: clampSignal(row.supertrend_dir),
-      ema200: row.ema200,
-      lastEvaluatedCloseTime: row.last_evaluated_close_time,
-    }));
+  constructor(
+    private readonly db: Database.Database,
+    private readonly accountId: string = 'default',
+    accountName?: string
+  ) {
+    this.accountName = accountName ?? accountId;
   }
 
-  public getSleeveById(id: string): SleeveState | null {
-    const row = this.db.prepare('SELECT * FROM sleeves WHERE id = ?').get(id) as SleeveRow | undefined;
-    if (!row) return null;
+  public getAccountId(): string {
+    return this.accountId;
+  }
+
+  public setAccountName(name: string): void {
+    this.accountName = name;
+  }
+
+  private mapSleeveRow(row: SleeveRow): SleeveState {
     return {
       id: row.id,
+      accountId: this.accountId,
+      accountName: this.accountName,
       symbol: row.symbol,
       engine: row.engine,
       timeframe: row.timeframe,
@@ -211,20 +208,36 @@ export class ExecutionRepository {
     };
   }
 
+  public getSleeves(): SleeveState[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sleeves WHERE account_id = ? ORDER BY symbol ASC, engine ASC')
+      .all(this.accountId) as SleeveRow[];
+    return rows.map((row) => this.mapSleeveRow(row));
+  }
+
+  public getSleeveById(id: string): SleeveState | null {
+    const row = this.db
+      .prepare('SELECT * FROM sleeves WHERE account_id = ? AND id = ?')
+      .get(this.accountId, id) as SleeveRow | undefined;
+    if (!row) return null;
+    return this.mapSleeveRow(row);
+  }
+
   public replaceSleeves(sleeves: readonly SleeveState[]): void {
-    const del = this.db.prepare('DELETE FROM sleeves');
+    const del = this.db.prepare('DELETE FROM sleeves WHERE account_id = ?');
     const ins = this.db.prepare(`
       INSERT INTO sleeves (
-        id, symbol, engine, timeframe, enabled, allocated_equity, realized_pnl,
+        account_id, id, symbol, engine, timeframe, enabled, allocated_equity, realized_pnl,
         current_side, raw_signal, lockout_direction, lockout_reason,
         ema20, atr14, keltner_upper, keltner_lower, supertrend_value, supertrend_dir,
         ema200, last_evaluated_close_time
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const tx = this.db.transaction(() => {
-      del.run();
+      del.run(this.accountId);
       for (const s of sleeves) {
         ins.run(
+          this.accountId,
           s.id,
           s.symbol,
           s.engine,
@@ -270,7 +283,7 @@ export class ExecutionRepository {
           supertrend_dir = ?,
           ema200 = ?,
           last_evaluated_close_time = ?
-        WHERE id = ?
+        WHERE account_id = ? AND id = ?
       `)
       .run(
         sleeve.timeframe,
@@ -289,66 +302,36 @@ export class ExecutionRepository {
         sleeve.supertrendDir,
         sleeve.ema200,
         sleeve.lastEvaluatedCloseTime,
+        this.accountId,
         sleeve.id
       );
   }
 
   public setAllSleevesEnabled(enabled: boolean): number {
-    const info = this.db.prepare('UPDATE sleeves SET enabled = ?').run(enabled ? 1 : 0);
+    const info = this.db
+      .prepare('UPDATE sleeves SET enabled = ? WHERE account_id = ?')
+      .run(enabled ? 1 : 0, this.accountId);
     return info.changes;
   }
 
-  public getPositions(priceLookup?: (symbol: TradingSymbol) => number): Position[] {
-    const rows = this.db.prepare('SELECT * FROM positions ORDER BY opened_at DESC').all() as PositionRow[];
-    return rows.map((row) => {
-      const mark = priceLookup ? priceLookup(row.symbol) : row.mark_price;
-      const diff = row.side === 'LONG' ? mark - row.entry_price : row.entry_price - mark;
-      const unrealizedPnl = Number((diff * row.qty).toFixed(2));
-      const unrealizedPnlPct =
-        row.margin_usdt > 0 ? Number(((unrealizedPnl / row.margin_usdt) * 100).toFixed(2)) : 0;
-
-      return {
-        id: row.id,
-        sleeveId: row.sleeve_id,
-        symbol: row.symbol,
-        engine: row.engine,
-        side: row.side,
-        qty: row.qty,
-        entryPrice: row.entry_price,
-        markPrice: mark,
-        stopLoss: row.stop_loss,
-        takeProfit: row.take_profit,
-        trailingStopPrice: row.trailing_stop_price,
-        leverage: row.leverage,
-        notionalUsdt: row.notional_usdt,
-        marginUsdt: row.margin_usdt,
-        unrealizedPnl,
-        unrealizedPnlPct,
-        slDistancePct: row.sl_distance_pct,
-        exchangeOrderId: row.exchange_order_id,
-        openedAt: row.opened_at,
-      };
-    });
-  }
-
-  public getPositionBySleeveId(sleeveId: string): Position | null {
-    const row = this.db
-      .prepare('SELECT * FROM positions WHERE sleeve_id = ?')
-      .get(sleeveId) as PositionRow | undefined;
-    if (!row) return null;
-    const diff = row.side === 'LONG' ? row.mark_price - row.entry_price : row.entry_price - row.mark_price;
+  private mapPositionRow(row: PositionRow, markPriceOverride?: number): Position {
+    const mark = markPriceOverride ?? row.mark_price;
+    const diff = row.side === 'LONG' ? mark - row.entry_price : row.entry_price - mark;
     const unrealizedPnl = Number((diff * row.qty).toFixed(2));
     const unrealizedPnlPct =
       row.margin_usdt > 0 ? Number(((unrealizedPnl / row.margin_usdt) * 100).toFixed(2)) : 0;
+
     return {
       id: row.id,
+      accountId: this.accountId,
+      accountName: this.accountName,
       sleeveId: row.sleeve_id,
       symbol: row.symbol,
       engine: row.engine,
       side: row.side,
       qty: row.qty,
       entryPrice: row.entry_price,
-      markPrice: row.mark_price,
+      markPrice: mark,
       stopLoss: row.stop_loss,
       takeProfit: row.take_profit,
       trailingStopPrice: row.trailing_stop_price,
@@ -363,15 +346,32 @@ export class ExecutionRepository {
     };
   }
 
+  public getPositions(priceLookup?: (symbol: TradingSymbol) => number): Position[] {
+    const rows = this.db
+      .prepare('SELECT * FROM positions WHERE account_id = ? ORDER BY opened_at DESC')
+      .all(this.accountId) as PositionRow[];
+    return rows.map((row) =>
+      this.mapPositionRow(row, priceLookup ? priceLookup(row.symbol) : undefined)
+    );
+  }
+
+  public getPositionBySleeveId(sleeveId: string): Position | null {
+    const row = this.db
+      .prepare('SELECT * FROM positions WHERE account_id = ? AND sleeve_id = ?')
+      .get(this.accountId, sleeveId) as PositionRow | undefined;
+    if (!row) return null;
+    return this.mapPositionRow(row);
+  }
+
   public upsertPosition(pos: Position): void {
     this.db
       .prepare(`
         INSERT INTO positions (
-          id, sleeve_id, symbol, engine, side, qty, entry_price, mark_price,
+          id, account_id, sleeve_id, symbol, engine, side, qty, entry_price, mark_price,
           stop_loss, take_profit, trailing_stop_price, leverage, notional_usdt,
           margin_usdt, sl_distance_pct, exchange_order_id, opened_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(sleeve_id) DO UPDATE SET
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, sleeve_id) DO UPDATE SET
           qty = excluded.qty,
           entry_price = excluded.entry_price,
           mark_price = excluded.mark_price,
@@ -385,6 +385,7 @@ export class ExecutionRepository {
       `)
       .run(
         pos.id,
+        this.accountId,
         pos.sleeveId,
         pos.symbol,
         pos.engine,
@@ -405,11 +406,13 @@ export class ExecutionRepository {
   }
 
   public deletePositionBySleeveId(sleeveId: string): void {
-    this.db.prepare('DELETE FROM positions WHERE sleeve_id = ?').run(sleeveId);
+    this.db
+      .prepare('DELETE FROM positions WHERE account_id = ? AND sleeve_id = ?')
+      .run(this.accountId, sleeveId);
   }
 
   public clearAllPositions(): void {
-    this.db.prepare('DELETE FROM positions').run();
+    this.db.prepare('DELETE FROM positions WHERE account_id = ?').run(this.accountId);
   }
 
   public recordOrder(order: {
@@ -447,15 +450,16 @@ export class ExecutionRepository {
     this.db
       .prepare(`
         INSERT INTO orders (
-          id, sleeve_id, symbol, side, order_type, qty, filled_qty, remaining_qty,
+          id, account_id, sleeve_id, symbol, side, order_type, qty, filled_qty, remaining_qty,
           price, avg_fill_price, stop_loss, take_profit, tpsl_mode, stop_order_type,
           reduce_only, status, exchange_order_id, order_link_id, expires_at,
           benchmark_price, slippage_bps, slippage_usdt, chase_attempts, slice_index, slice_total,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         order.id,
+        this.accountId,
         order.sleeveId,
         order.symbol,
         order.side,
@@ -518,7 +522,7 @@ export class ExecutionRepository {
           slippage_usdt = ?,
           chase_attempts = ?,
           updated_at = ?
-        WHERE id = ?
+        WHERE account_id = ? AND id = ?
       `)
       .run(
         patch.status ?? current.status,
@@ -533,6 +537,7 @@ export class ExecutionRepository {
         patch.slippageUsdt !== undefined ? patch.slippageUsdt : current.slippageUsdt,
         patch.chaseAttempts !== undefined ? patch.chaseAttempts : current.chaseAttempts,
         Date.now(),
+        this.accountId,
         id
       );
   }
@@ -540,6 +545,8 @@ export class ExecutionRepository {
   private mapOrderRow(row: OrderRow): OrderRecord {
     return {
       id: row.id,
+      accountId: this.accountId,
+      accountName: this.accountName,
       sleeveId: row.sleeve_id,
       symbol: row.symbol,
       side: row.side,
@@ -570,9 +577,9 @@ export class ExecutionRepository {
   }
 
   public getOrderById(id: string): OrderRecord | null {
-    const row = this.db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as
-      | OrderRow
-      | undefined;
+    const row = this.db
+      .prepare('SELECT * FROM orders WHERE account_id = ? AND id = ?')
+      .get(this.accountId, id) as OrderRow | undefined;
     return row ? this.mapOrderRow(row) : null;
   }
 
@@ -582,14 +589,14 @@ export class ExecutionRepository {
   ): OrderRecord | null {
     if (exchangeOrderId) {
       const byEx = this.db
-        .prepare('SELECT * FROM orders WHERE exchange_order_id = ? LIMIT 1')
-        .get(exchangeOrderId) as OrderRow | undefined;
+        .prepare('SELECT * FROM orders WHERE account_id = ? AND exchange_order_id = ? LIMIT 1')
+        .get(this.accountId, exchangeOrderId) as OrderRow | undefined;
       if (byEx) return this.mapOrderRow(byEx);
     }
     if (orderLinkId) {
       const byLink = this.db
-        .prepare('SELECT * FROM orders WHERE order_link_id = ? LIMIT 1')
-        .get(orderLinkId) as OrderRow | undefined;
+        .prepare('SELECT * FROM orders WHERE account_id = ? AND order_link_id = ? LIMIT 1')
+        .get(this.accountId, orderLinkId) as OrderRow | undefined;
       if (byLink) return this.mapOrderRow(byLink);
     }
     return null;
@@ -597,29 +604,29 @@ export class ExecutionRepository {
 
   public getRecentOrders(limit: number = 80): OrderRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT ?')
-      .all(limit) as OrderRow[];
+      .prepare('SELECT * FROM orders WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(this.accountId, limit) as OrderRow[];
     return rows.map((r) => this.mapOrderRow(r));
   }
 
   public cancelOpenOrdersInDb(): number {
     const info = this.db
       .prepare(
-        "UPDATE orders SET status = 'CANCELLED', remaining_qty = 0, updated_at = ? WHERE status IN ('OPEN', 'PENDING', 'PARTIALLY_FILLED')"
+        "UPDATE orders SET status = 'CANCELLED', remaining_qty = 0, updated_at = ? WHERE account_id = ? AND status IN ('OPEN', 'PENDING', 'PARTIALLY_FILLED')"
       )
-      .run(Date.now());
+      .run(Date.now(), this.accountId);
     return info.changes;
   }
 
   public hasExecId(execId: string): boolean {
     if (!execId) return false;
     const fillRow = this.db
-      .prepare('SELECT 1 as found FROM fills WHERE exec_id = ? LIMIT 1')
-      .get(execId) as { found: number } | undefined;
+      .prepare('SELECT 1 as found FROM fills WHERE account_id = ? AND exec_id = ? LIMIT 1')
+      .get(this.accountId, execId) as { found: number } | undefined;
     if (fillRow) return true;
     const fundingRow = this.db
-      .prepare('SELECT 1 as found FROM funding_events WHERE exec_id = ? LIMIT 1')
-      .get(execId) as { found: number } | undefined;
+      .prepare('SELECT 1 as found FROM funding_events WHERE account_id = ? AND exec_id = ? LIMIT 1')
+      .get(this.accountId, execId) as { found: number } | undefined;
     return Boolean(fundingRow);
   }
 
@@ -647,14 +654,15 @@ export class ExecutionRepository {
     this.db
       .prepare(`
         INSERT INTO fills (
-          id, exec_id, order_id, sleeve_id, symbol, side, qty, fill_price,
+          id, account_id, exec_id, order_id, sleeve_id, symbol, side, qty, fill_price,
           benchmark_price, slippage_bps, slippage_usdt, fee_usdt, is_maker,
           algo_type, chase_attempts, filled_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         fill.id,
+        this.accountId,
         fill.execId ?? null,
         fill.orderId,
         fill.sleeveId,
@@ -676,10 +684,12 @@ export class ExecutionRepository {
 
   public getRecentFills(limit: number = 120): FillRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM fills ORDER BY filled_at DESC LIMIT ?')
-      .all(limit) as FillRow[];
+      .prepare('SELECT * FROM fills WHERE account_id = ? ORDER BY filled_at DESC LIMIT ?')
+      .all(this.accountId, limit) as FillRow[];
     return rows.map((row) => ({
       id: row.id,
+      accountId: this.accountId,
+      accountName: this.accountName,
       orderId: row.order_id,
       sleeveId: row.sleeve_id,
       symbol: row.symbol,
@@ -704,11 +714,12 @@ export class ExecutionRepository {
     this.db
       .prepare(`
         INSERT INTO funding_events (
-          id, exec_id, symbol, side, position_qty, funding_rate, fee_usdt, allocated_sleeves_json, timestamp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, account_id, exec_id, symbol, side, position_qty, funding_rate, fee_usdt, allocated_sleeves_json, timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         event.id,
+        this.accountId,
         event.execId,
         event.symbol,
         event.side,
@@ -723,10 +734,12 @@ export class ExecutionRepository {
 
   public getFundingEvents(limit: number = 100): FundingEvent[] {
     const rows = this.db
-      .prepare('SELECT * FROM funding_events ORDER BY timestamp DESC LIMIT ?')
-      .all(limit) as FundingEventRow[];
+      .prepare('SELECT * FROM funding_events WHERE account_id = ? ORDER BY timestamp DESC LIMIT ?')
+      .all(this.accountId, limit) as FundingEventRow[];
     return rows.map((row) => ({
       id: row.id,
+      accountId: this.accountId,
+      accountName: this.accountName,
       execId: row.exec_id,
       symbol: row.symbol,
       side: row.side,
@@ -743,18 +756,18 @@ export class ExecutionRepository {
 
   public getCumulativeFundingUsdt(): number {
     const row = this.db
-      .prepare('SELECT COALESCE(SUM(fee_usdt), 0) as total FROM funding_events')
-      .get() as { total: number };
+      .prepare('SELECT COALESCE(SUM(fee_usdt), 0) as total FROM funding_events WHERE account_id = ?')
+      .get(this.accountId) as { total: number };
     return Number((row.total ?? 0).toFixed(4));
   }
 
   public saveWalletSnapshot(snapshot: WalletSnapshot): void {
     this.db
       .prepare(`
-        INSERT INTO wallet_snapshots (
-          id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt, cumulative_funding_usdt, updated_at
-        ) VALUES (1, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
+        INSERT INTO account_wallet_snapshots (
+          account_id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt, cumulative_funding_usdt, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id) DO UPDATE SET
           source = excluded.source,
           total_equity_usdt = excluded.total_equity_usdt,
           available_balance_usdt = excluded.available_balance_usdt,
@@ -763,6 +776,7 @@ export class ExecutionRepository {
           updated_at = excluded.updated_at
       `)
       .run(
+        this.accountId,
         snapshot.source,
         snapshot.totalEquityUsdt,
         snapshot.availableBalanceUsdt,
@@ -774,8 +788,8 @@ export class ExecutionRepository {
 
   public getWalletSnapshot(): WalletSnapshot | null {
     const row = this.db
-      .prepare('SELECT * FROM wallet_snapshots WHERE id = 1')
-      .get() as WalletSnapshotRow | undefined;
+      .prepare('SELECT * FROM account_wallet_snapshots WHERE account_id = ?')
+      .get(this.accountId) as WalletSnapshotRow | undefined;
     if (!row) return null;
     return {
       source: row.source === 'BYBIT_UNIFIED' ? 'BYBIT_UNIFIED' : 'PAPER_LEDGER',
@@ -791,13 +805,14 @@ export class ExecutionRepository {
     this.db
       .prepare(`
         INSERT INTO trades (
-          id, sleeve_id, symbol, engine, side, qty, entry_price, exit_price,
+          id, account_id, sleeve_id, symbol, engine, side, qty, entry_price, exit_price,
           stop_loss, take_profit, r_multiple, gross_pnl, fees, net_pnl,
           exit_reason, order_type, opened_at, closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         trade.id,
+        this.accountId,
         trade.sleeveId,
         trade.symbol,
         trade.engine,
@@ -823,8 +838,8 @@ export class ExecutionRepository {
     side?: PositionSide;
     limit?: number;
   }): TradeRecord[] {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
+    const clauses: string[] = ['account_id = ?'];
+    const params: unknown[] = [this.accountId];
 
     if (filters?.symbol) {
       clauses.push('symbol = ?');
@@ -835,7 +850,7 @@ export class ExecutionRepository {
       params.push(filters.side);
     }
 
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const where = `WHERE ${clauses.join(' AND ')}`;
     const limit = filters?.limit ?? 200;
     params.push(limit);
 
@@ -845,6 +860,8 @@ export class ExecutionRepository {
 
     return rows.map((row) => ({
       id: row.id,
+      accountId: this.accountId,
+      accountName: this.accountName,
       sleeveId: row.sleeve_id,
       symbol: row.symbol,
       engine: row.engine,
@@ -866,7 +883,21 @@ export class ExecutionRepository {
   }
 
   public getTradeCount(): number {
-    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM trades').get() as { cnt: number };
+    const row = this.db
+      .prepare('SELECT COUNT(*) as cnt FROM trades WHERE account_id = ?')
+      .get(this.accountId) as { cnt: number };
     return row.cnt;
+  }
+
+  public clearPaperAccountData(): void {
+    const tx = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM positions WHERE account_id = ?').run(this.accountId);
+      this.db.prepare('DELETE FROM orders WHERE account_id = ?').run(this.accountId);
+      this.db.prepare('DELETE FROM fills WHERE account_id = ?').run(this.accountId);
+      this.db.prepare('DELETE FROM trades WHERE account_id = ?').run(this.accountId);
+      this.db.prepare('DELETE FROM funding_events WHERE account_id = ?').run(this.accountId);
+      this.db.prepare('DELETE FROM wallet_snapshots WHERE account_id = ?').run(this.accountId);
+    });
+    tx();
   }
 }

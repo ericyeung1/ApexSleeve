@@ -1,28 +1,33 @@
-import type {
-  Candle,
-  InstrumentInfo,
-  OrderbookQuote,
-  TickerPrice,
-  Timeframe,
-  TradingMode,
-  TradingSymbol,
-  WsHealth,
+import {
+  DEFAULT_TRADING_SYMBOLS,
+  SUPPORTED_TRADING_SYMBOLS,
+  type Candle,
+  type InstrumentInfo,
+  type OrderbookQuote,
+  type TickerPrice,
+  type Timeframe,
+  type TradingMode,
+  type TradingSymbol,
+  type WsHealth,
 } from '../../../shared/schemas/trading';
 import { BybitV5Client, type BybitOrderbookL1Event } from './bybitClient';
 import { DEFAULT_BYBIT_INSTRUMENTS, MarketDataRepository } from './marketDataRepository';
 
-export const TRACKED_SYMBOLS: readonly TradingSymbol[] = [
-  'BTCUSDT',
-  'ETHUSDT',
-  'SOLUSDT',
-  'DOGEUSDT',
-];
+export const TRACKED_SYMBOLS: readonly TradingSymbol[] = DEFAULT_TRADING_SYMBOLS;
 
-const BASE_FALLBACK_PRICES: Record<TradingSymbol, { price: number; vol: number }> = {
-  BTCUSDT: { price: 94250, vol: 0.0115 },
-  ETHUSDT: { price: 3340, vol: 0.0145 },
-  SOLUSDT: { price: 214.5, vol: 0.021 },
-  DOGEUSDT: { price: 0.362, vol: 0.026 },
+const BASE_FALLBACK_PRICES: Record<TradingSymbol, { price: number; vol: number; change24h: number }> = {
+  BTCUSDT: { price: 94250, vol: 0.0115, change24h: 1.42 },
+  ETHUSDT: { price: 3340, vol: 0.0145, change24h: 2.18 },
+  SOLUSDT: { price: 214.5, vol: 0.021, change24h: 3.64 },
+  DOGEUSDT: { price: 0.362, vol: 0.026, change24h: -0.84 },
+  XRPUSDT: { price: 2.38, vol: 0.024, change24h: 2.95 },
+  BNBUSDT: { price: 692.5, vol: 0.0135, change24h: 0.88 },
+  AVAXUSDT: { price: 41.2, vol: 0.023, change24h: 1.76 },
+  LINKUSDT: { price: 24.6, vol: 0.022, change24h: 3.12 },
+  ADAUSDT: { price: 0.96, vol: 0.025, change24h: -0.62 },
+  SUIUSDT: { price: 4.18, vol: 0.028, change24h: 4.35 },
+  ARBUSDT: { price: 0.89, vol: 0.024, change24h: -1.14 },
+  OPUSDT: { price: 2.14, vol: 0.023, change24h: 1.28 },
 };
 
 function mulberry32(seed: number): () => number {
@@ -36,17 +41,47 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+export function timeframeToMs(timeframe: Timeframe): number {
+  switch (timeframe) {
+    case '1H':
+      return 1 * 3600 * 1000;
+    case '2H':
+      return 2 * 3600 * 1000;
+    case '4H':
+      return 4 * 3600 * 1000;
+    case '12H':
+      return 12 * 3600 * 1000;
+    case '1D':
+      return 24 * 3600 * 1000;
+  }
+}
+
+function timeframeSeedOffset(timeframe: Timeframe): number {
+  switch (timeframe) {
+    case '1H':
+      return 5;
+    case '2H':
+      return 9;
+    case '4H':
+      return 13;
+    case '12H':
+      return 77;
+    case '1D':
+      return 131;
+  }
+}
+
 function generateDeterministicCandles(
   symbol: TradingSymbol,
   timeframe: Timeframe,
   count: number,
   nowMs: number
 ): Candle[] {
-  const intervalMs = timeframe === '12H' ? 12 * 3600 * 1000 : 4 * 3600 * 1000;
+  const intervalMs = timeframeToMs(timeframe);
   const currentBucketOpen = Math.floor(nowMs / intervalMs) * intervalMs;
   const seedBase =
     symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17) +
-    (timeframe === '12H' ? 77 : 13);
+    timeframeSeedOffset(timeframe);
   const rand = mulberry32(seedBase);
   const cfg = BASE_FALLBACK_PRICES[symbol];
 
@@ -167,6 +202,8 @@ export class MarketDataService {
   private fallbackTimer: NodeJS.Timeout | null = null;
   private readonly lastClosedOpenTime = new Map<string, number>();
 
+  private readonly activeSymbols = new Set<TradingSymbol>(DEFAULT_TRADING_SYMBOLS);
+
   constructor(
     private readonly repo: MarketDataRepository,
     private readonly bybit: BybitV5Client,
@@ -174,19 +211,24 @@ export class MarketDataService {
     initialMode: TradingMode
   ) {
     const now = Date.now();
-    this.tickers = {
-      BTCUSDT: { symbol: 'BTCUSDT', price: BASE_FALLBACK_PRICES.BTCUSDT.price, change24hPct: 1.42, updatedAt: now },
-      ETHUSDT: { symbol: 'ETHUSDT', price: BASE_FALLBACK_PRICES.ETHUSDT.price, change24hPct: 2.18, updatedAt: now },
-      SOLUSDT: { symbol: 'SOLUSDT', price: BASE_FALLBACK_PRICES.SOLUSDT.price, change24hPct: 3.64, updatedAt: now },
-      DOGEUSDT: { symbol: 'DOGEUSDT', price: BASE_FALLBACK_PRICES.DOGEUSDT.price, change24hPct: -0.84, updatedAt: now },
-    };
-
-    this.orderbooks = {
-      BTCUSDT: buildSyntheticQuote('BTCUSDT', this.tickers.BTCUSDT.price, DEFAULT_BYBIT_INSTRUMENTS.BTCUSDT.tickSize, now, 0.14),
-      ETHUSDT: buildSyntheticQuote('ETHUSDT', this.tickers.ETHUSDT.price, DEFAULT_BYBIT_INSTRUMENTS.ETHUSDT.tickSize, now, 0.08),
-      SOLUSDT: buildSyntheticQuote('SOLUSDT', this.tickers.SOLUSDT.price, DEFAULT_BYBIT_INSTRUMENTS.SOLUSDT.tickSize, now, -0.11),
-      DOGEUSDT: buildSyntheticQuote('DOGEUSDT', this.tickers.DOGEUSDT.price, DEFAULT_BYBIT_INSTRUMENTS.DOGEUSDT.tickSize, now, -0.05),
-    };
+    this.tickers = {} as Record<TradingSymbol, TickerPrice>;
+    this.orderbooks = {} as Record<TradingSymbol, OrderbookQuote>;
+    for (const sym of SUPPORTED_TRADING_SYMBOLS) {
+      const cfg = BASE_FALLBACK_PRICES[sym];
+      this.tickers[sym] = {
+        symbol: sym,
+        price: cfg.price,
+        change24hPct: cfg.change24h,
+        updatedAt: now,
+      };
+      this.orderbooks[sym] = buildSyntheticQuote(
+        sym,
+        cfg.price,
+        DEFAULT_BYBIT_INSTRUMENTS[sym].tickSize,
+        now,
+        cfg.change24h >= 0 ? 0.1 : -0.08
+      );
+    }
 
     this.wsHealth = {
       publicWsConnected: false,
@@ -231,7 +273,86 @@ export class MarketDataService {
   }
 
   public getCandles(symbol: TradingSymbol, timeframe: Timeframe, limit: number = 280): Candle[] {
-    return this.repo.getCandles(symbol, timeframe, limit);
+    let existing = this.repo.getCandles(symbol, timeframe, limit);
+    if (existing.length < 220) {
+      const generated = generateDeterministicCandles(symbol, timeframe, Math.max(260, limit), Date.now());
+      this.repo.upsertCandles(generated);
+      existing = this.repo.getCandles(symbol, timeframe, limit);
+    }
+    return existing;
+  }
+
+  public getActiveSymbols(): TradingSymbol[] {
+    return Array.from(this.activeSymbols);
+  }
+
+  /**
+   * Ensures instruments, 260 closed candles, tickers, and orderbook quotes are loaded
+   * for any custom trading pairs added to an account.
+   */
+  public ensureSymbolsLoaded(
+    symbols: readonly TradingSymbol[],
+    timeframe: Timeframe = '4H'
+  ): void {
+    const now = Date.now();
+    const added: TradingSymbol[] = [];
+    for (const sym of symbols) {
+      if (!this.activeSymbols.has(sym)) {
+        this.activeSymbols.add(sym);
+        added.push(sym);
+      }
+      const existing4h = this.repo.getCandles(sym, '4H', 260);
+      if (existing4h.length < 220) {
+        const generated = generateDeterministicCandles(sym, '4H', 260, now);
+        this.repo.upsertCandles(generated);
+      }
+      if (timeframe !== '4H') {
+        const existingTf = this.repo.getCandles(sym, timeframe, 280);
+        if (existingTf.length < 220) {
+          const generatedTf = generateDeterministicCandles(sym, timeframe, 280, now);
+          this.repo.upsertCandles(generatedTf);
+        }
+      }
+      const series = this.repo.getCandles(sym, '4H', 260);
+      const latest = series.at(-1);
+      const prev6 = series.at(-7);
+      if (latest && !this.lastLiveOrderbookAt.has(sym)) {
+        const change24h = prev6 ? ((latest.close - prev6.close) / prev6.close) * 100 : 0;
+        this.tickers[sym] = {
+          symbol: sym,
+          price: latest.close,
+          change24hPct: Number(change24h.toFixed(2)),
+          updatedAt: now,
+        };
+        const inst = this.repo.getInstrument(sym);
+        this.orderbooks[sym] = buildSyntheticQuote(
+          sym,
+          latest.close,
+          inst.tickSize,
+          now,
+          change24h >= 0 ? 0.12 : -0.12
+        );
+      }
+    }
+
+    if (added.length > 0 && this.wsHealth.feedSource !== 'SIMULATED_FALLBACK') {
+      void Promise.all(
+        added.map(async (sym) => {
+          try {
+            const [insts, candles4h, obL1] = await Promise.all([
+              this.bybit.fetchInstrumentsInfo([sym]),
+              this.bybit.fetchKlines(sym, '4H', 260),
+              this.bybit.fetchOrderbookL1(sym).catch(() => null),
+            ]);
+            if (insts.length > 0) this.repo.upsertInstruments(insts);
+            if (candles4h.length > 0) this.repo.upsertCandles(candles4h);
+            if (obL1) this.handleIncomingOrderbook(obL1);
+          } catch {
+            // Deterministic fallback candles are already hydrated above
+          }
+        })
+      );
+    }
   }
 
   public updateWsHealth(patch: Partial<WsHealth>): void {
@@ -332,9 +453,6 @@ export class MarketDataService {
       this.wsHealth.feedSource = mode === 'TESTNET' ? 'BYBIT_TESTNET' : 'BYBIT_LIVE';
       this.wsHealth.lastTickAt = Date.now();
       this.bybit.connectPublicWs(TRACKED_SYMBOLS);
-      if (mode !== 'PAPER') {
-        this.bybit.connectPrivateWs();
-      }
       liveSuccess = true;
       this.listeners.onLog(
         'INFO',
@@ -402,8 +520,9 @@ export class MarketDataService {
     let step = 0;
     this.fallbackTimer = setInterval(() => {
       step += 1;
-      for (const symbol of TRACKED_SYMBOLS) {
+      for (const symbol of this.activeSymbols) {
         const current = this.tickers[symbol];
+        if (!current) continue;
         const inst = this.repo.getInstrument(symbol);
         const drift = Math.sin(step * 0.25 + symbol.length) * 0.0006 + (Math.random() - 0.5) * 0.0009;
         const rawNext = Math.max(inst.tickSize * 10, current.price * (1 + drift));

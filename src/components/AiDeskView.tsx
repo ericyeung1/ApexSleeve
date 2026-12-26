@@ -22,9 +22,10 @@ import { formatDateTime } from '../utils/format';
 
 interface AiDeskViewProps {
   state: DashboardState;
-  onRunReview: (focusPrompt?: string) => Promise<{ ok: boolean; error?: string }>;
-  onApproveProposal: (proposalId: string) => Promise<{ ok: boolean; error?: string }>;
-  onRejectProposal: (proposalId: string) => Promise<{ ok: boolean; error?: string }>;
+  onSelectAccount: (accountId: string) => void;
+  onRunReview: (focusPrompt?: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onApproveProposal: (proposalId: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onRejectProposal: (proposalId: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const FOCUS_PRESETS = [
@@ -68,11 +69,20 @@ function getSeverityClasses(severity: 'NORMAL' | 'WATCH' | 'ELEVATED'): string {
 
 export const AiDeskView: React.FC<AiDeskViewProps> = ({
   state,
+  onSelectAccount,
   onRunReview,
   onApproveProposal,
   onRejectProposal,
 }) => {
-  const { agentRuns, pendingProposalCount, config, executionStats } = state;
+  const {
+    agentRuns,
+    pendingProposalCount,
+    config,
+    executionStats,
+    accounts,
+    isConsolidated,
+    selectedAccountName,
+  } = state;
 
   const [focusPrompt, setFocusPrompt] = useState('');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -142,13 +152,44 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {isConsolidated && accounts.length > 1 && (
+        <section className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="text-xs text-text-secondary">
+            AI Desk briefings are scoped per account. Currently inspecting{' '}
+            <span className="font-semibold text-text-primary">{accounts[0]?.name ?? 'Primary Desk'}</span>.
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="ai-desk-account-picker" className="text-xs text-text-muted whitespace-nowrap">
+              Desk Account
+            </label>
+            <select
+              id="ai-desk-account-picker"
+              value={accounts[0]?.id ?? ''}
+              onChange={(e) => onSelectAccount(e.target.value)}
+              className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary min-h-[38px]"
+            >
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({a.preset} · {a.mode})
+                </option>
+              ))}
+            </select>
+          </div>
+        </section>
+      )}
+
       {/* Desk Orchestrator Command Bar */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3.5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-text-primary">
-              Multi-Agent Quantitative Desk
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-text-primary">
+                Multi-Agent Quantitative Desk
+              </h2>
+              <span className="font-mono text-[11px] text-accent-primary">
+                {isConsolidated ? accounts[0]?.name ?? 'Primary Desk' : selectedAccountName}
+              </span>
+            </div>
             <p className="text-xs text-text-muted mt-0.5">
               Four specialist agents audit live telemetry, L1 spreads, and risk caps. All parameter changes require explicit operator approval.
             </p>

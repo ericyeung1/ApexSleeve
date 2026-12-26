@@ -1,16 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Download } from 'lucide-react';
 import {
   AreaSeries,
   ColorType,
   createChart,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import type {
-  DashboardState,
-  OrderMode,
-  PositionSide,
-  TradingSymbol,
+import {
+  DEFAULT_TRADING_SYMBOLS,
+  SUPPORTED_TRADING_SYMBOLS,
+  type DashboardState,
+  type OrderMode,
+  type PositionSide,
+  type TradingSymbol,
 } from '../../shared/schemas/trading';
+import { downloadCsv } from '../utils/csvExport';
 import {
   formatDateTime,
   formatPct,
@@ -18,10 +22,30 @@ import {
   formatUsdt,
   getChartPalette,
 } from '../utils/format';
+import {
+  buildDailyCalendarMonth,
+  listAvailableMonths,
+  shiftCalendarMonth,
+} from '../utils/returnCalendar';
+import { computePerformanceAttribution } from '../utils/tradeAttribution';
 import { EmptyPanelState } from './StateViews';
 
 const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const BOOK_SYMBOLS: TradingSymbol[] = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'];
+const FULL_MONTH_LABELS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 function formatOrderAlgo(
   mode: OrderMode,
@@ -43,7 +67,7 @@ function formatOrderAlgo(
 
 interface TradesAnalyticsViewProps {
   state: DashboardState;
-  onCancelOrder: (orderId: string) => Promise<{ ok: boolean; error?: string }>;
+  onCancelOrder: (orderId: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 type LedgerTab = 'trades' | 'orders' | 'execution' | 'funding';
@@ -61,9 +85,17 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
     fundingEvents,
     equityHistory,
     monthlyReturns,
+    dailyReturns,
     kpis,
+    accounts,
+    isConsolidated,
   } = state;
+  const [heatmapView, setHeatmapView] = useState<'monthly' | 'daily'>('monthly');
+  const [attributionMode, setAttributionMode] = useState<'symbol' | 'engine'>('symbol');
+  const [selectedMonth, setSelectedMonth] = useState<{ year: number; month: number } | null>(null);
+  const [selectedDayDate, setSelectedDayDate] = useState<string | null>(null);
   const [ledgerTab, setLedgerTab] = useState<LedgerTab>('trades');
+  const [accountFilter, setAccountFilter] = useState<string>('ALL');
   const [symbolFilter, setSymbolFilter] = useState<'ALL' | TradingSymbol>('ALL');
   const [sideFilter, setSideFilter] = useState<'ALL' | PositionSide>('ALL');
   const [cancellingId, setCancellingId] = useState<string | null>(null);
@@ -71,42 +103,196 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
 
   const ddContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const activeSymbols = useMemo<TradingSymbol[]>(() => {
+    const set = new Set<TradingSymbol>(state.config.tradingSymbols ?? DEFAULT_TRADING_SYMBOLS);
+    for (const s of state.sleeves) set.add(s.symbol);
+    for (const p of state.positions) set.add(p.symbol);
+    for (const t of recentTrades) set.add(t.symbol);
+    for (const o of recentOrders) set.add(o.symbol);
+    return SUPPORTED_TRADING_SYMBOLS.filter((sym) => set.has(sym));
+  }, [state.config.tradingSymbols, state.sleeves, state.positions, recentTrades, recentOrders]);
+
+  useEffect(() => {
+    if (!isConsolidated) {
+      setAccountFilter('ALL');
+    }
+  }, [isConsolidated]);
+
   const filteredTrades = useMemo(() => {
     return recentTrades.filter((t) => {
+      if (isConsolidated && accountFilter !== 'ALL' && t.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && t.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && t.side !== sideFilter) return false;
       return true;
     });
-  }, [recentTrades, symbolFilter, sideFilter]);
+  }, [recentTrades, isConsolidated, accountFilter, symbolFilter, sideFilter]);
 
   const filteredOrders = useMemo(() => {
     return recentOrders.filter((o) => {
+      if (isConsolidated && accountFilter !== 'ALL' && o.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && o.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && o.side !== sideFilter) return false;
       return true;
     });
-  }, [recentOrders, symbolFilter, sideFilter]);
+  }, [recentOrders, isConsolidated, accountFilter, symbolFilter, sideFilter]);
 
   const filteredFills = useMemo(() => {
     return recentFills.filter((f) => {
+      if (isConsolidated && accountFilter !== 'ALL' && f.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && f.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && f.side !== sideFilter) return false;
       return true;
     });
-  }, [recentFills, symbolFilter, sideFilter]);
+  }, [recentFills, isConsolidated, accountFilter, symbolFilter, sideFilter]);
 
   const filteredFunding = useMemo(() => {
     return fundingEvents.filter((f) => {
+      if (isConsolidated && accountFilter !== 'ALL' && f.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && f.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && f.side !== sideFilter) return false;
       return true;
     });
-  }, [fundingEvents, symbolFilter, sideFilter]);
+  }, [fundingEvents, isConsolidated, accountFilter, symbolFilter, sideFilter]);
 
-  const handleCancelOrderClick = async (orderId: string) => {
+  const attribution = useMemo(
+    () => computePerformanceAttribution(filteredTrades),
+    [filteredTrades]
+  );
+
+  const handleExportActiveLedgerCsv = () => {
+    const scopeSlug = state.selectedAccountName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const dateSlug = new Date().toISOString().slice(0, 10);
+
+    if (ledgerTab === 'trades') {
+      downloadCsv(
+        `apexsleeve-trades-${scopeSlug}-${dateSlug}.csv`,
+        [
+          'Closed UTC',
+          'Account',
+          'Symbol',
+          'Engine',
+          'Side',
+          'Qty',
+          'Entry',
+          'Exit',
+          'Stop Loss',
+          'Take Profit',
+          'R-Multiple',
+          'Gross PnL (USDT)',
+          'Fees (USDT)',
+          'Net PnL (USDT)',
+          'Exit Reason',
+          'Order Algo',
+        ],
+        filteredTrades.map((t) => [
+          new Date(t.closedAt).toISOString(),
+          t.accountName ?? state.selectedAccountName,
+          t.symbol,
+          t.engine,
+          t.side,
+          t.qty,
+          t.entryPrice,
+          t.exitPrice,
+          t.stopLoss,
+          t.takeProfit ?? '',
+          t.rMultiple,
+          t.grossPnl,
+          t.fees,
+          t.netPnl,
+          t.exitReason,
+          t.orderType,
+        ])
+      );
+      return;
+    }
+
+    if (ledgerTab === 'orders') {
+      downloadCsv(
+        `apexsleeve-orders-${scopeSlug}-${dateSlug}.csv`,
+        [
+          'Created UTC',
+          'Account',
+          'Symbol',
+          'Side',
+          'Order Type',
+          'Qty',
+          'Filled Qty',
+          'Limit Price',
+          'Avg Fill',
+          'Status',
+          'Exchange Order ID',
+        ],
+        filteredOrders.map((o) => [
+          new Date(o.createdAt).toISOString(),
+          o.accountName ?? state.selectedAccountName,
+          o.symbol,
+          o.side,
+          o.orderType,
+          o.qty,
+          o.filledQty,
+          o.price ?? '',
+          o.avgFillPrice ?? '',
+          o.status,
+          o.exchangeOrderId,
+        ])
+      );
+      return;
+    }
+
+    if (ledgerTab === 'execution') {
+      downloadCsv(
+        `apexsleeve-fills-${scopeSlug}-${dateSlug}.csv`,
+        [
+          'Filled UTC',
+          'Account',
+          'Symbol',
+          'Side',
+          'Algo',
+          'Qty',
+          'Fill Price',
+          'Benchmark',
+          'Slippage (bps)',
+          'Slippage (USDT)',
+          'Fee (USDT)',
+          'Maker',
+        ],
+        filteredFills.map((f) => [
+          new Date(f.filledAt).toISOString(),
+          f.accountName ?? state.selectedAccountName,
+          f.symbol,
+          f.side,
+          f.algoType,
+          f.qty,
+          f.fillPrice,
+          f.benchmarkPrice ?? '',
+          f.slippageBps ?? '',
+          f.slippageUsdt ?? '',
+          f.feeUsdt,
+          f.isMaker ? 'Maker' : 'Taker',
+        ])
+      );
+      return;
+    }
+
+    downloadCsv(
+      `apexsleeve-funding-${scopeSlug}-${dateSlug}.csv`,
+      ['Timestamp UTC', 'Account', 'Symbol', 'Side', 'Position Qty', 'Funding Rate', 'Fee (USDT)'],
+      filteredFunding.map((f) => [
+        new Date(f.timestamp).toISOString(),
+        f.accountName ?? state.selectedAccountName,
+        f.symbol,
+        f.side,
+        f.positionQty,
+        f.fundingRate,
+        f.feeUsdt,
+      ])
+    );
+  };
+
+  const handleCancelOrderClick = async (orderId: string, accountId?: string) => {
     setCancellingId(orderId);
     setOrderNotice(null);
-    const res = await onCancelOrder(orderId);
+    const res = await onCancelOrder(orderId, accountId);
     setCancellingId(null);
     if (res.ok) {
       setOrderNotice({ type: 'ok', text: 'Pending order cancelled.' });
@@ -184,9 +370,31 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
     return map;
   }, [monthlyReturns]);
 
+  const availableMonths = useMemo(
+    () => listAvailableMonths(dailyReturns, monthlyReturns),
+    [dailyReturns, monthlyReturns]
+  );
+
+  const activeCalendarMonth = selectedMonth ?? availableMonths[0];
+
+  const dailyCalendar = useMemo(
+    () => buildDailyCalendarMonth(activeCalendarMonth.year, activeCalendarMonth.month, dailyReturns),
+    [activeCalendarMonth.year, activeCalendarMonth.month, dailyReturns]
+  );
+
+  const selectedDayRecord = useMemo(() => {
+    if (!selectedDayDate) return null;
+    return dailyReturns.find((d) => d.date === selectedDayDate) ?? null;
+  }, [dailyReturns, selectedDayDate]);
+
+  useEffect(() => {
+    // Reset focused day when switching calendar month or account scope
+    setSelectedDayDate(null);
+  }, [activeCalendarMonth.year, activeCalendarMonth.month, state.selectedAccountId]);
+
   return (
     <div className="space-y-5">
-      {/* Analytics Top Row: Drawdown Curve + Monthly Heatmap */}
+      {/* Analytics Top Row: Drawdown Curve + Return Heatmap (Monthly / Daily) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
           <div className="flex items-center justify-between mb-3">
@@ -206,49 +414,429 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
         </section>
 
         <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
             <div>
-              <h2 className="text-sm font-semibold text-text-primary">Monthly Return Heatmap</h2>
-              <p className="text-xs text-text-muted">Closed trade net return (%) by calendar month</p>
+              <h2 className="text-sm font-semibold text-text-primary">Return Heatmap</h2>
+              <p className="text-xs text-text-muted">
+                {heatmapView === 'monthly'
+                  ? 'Closed trade net return (%) by calendar month — click a month for daily view'
+                  : 'Closed trade net return (%) by UTC calendar day'}
+              </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-text-muted">
-              PF {kpis.profitFactor.toFixed(2)} · Fund {formatUsdt(kpis.cumulativeFundingUsdt, true)}
-            </span>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="hidden sm:inline text-xs font-mono tabular-nums text-text-muted">
+                PF {kpis.profitFactor.toFixed(2)} · Fund {formatUsdt(kpis.cumulativeFundingUsdt, true)}
+              </span>
+              <div
+                role="group"
+                aria-label="Return heatmap granularity"
+                className="inline-flex items-center rounded-md border border-border-strong bg-surface p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={heatmapView === 'monthly'}
+                  onClick={() => setHeatmapView('monthly')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors min-h-[30px] ${
+                    heatmapView === 'monthly'
+                      ? 'bg-accent-primary text-text-primary'
+                      : 'text-text-muted hover:text-text-primary'
+                  }`}
+                >
+                  Monthly
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={heatmapView === 'daily'}
+                  onClick={() => setHeatmapView('daily')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors min-h-[30px] ${
+                    heatmapView === 'daily'
+                      ? 'bg-accent-primary text-text-primary'
+                      : 'text-text-muted hover:text-text-primary'
+                  }`}
+                >
+                  Daily
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div className="space-y-3">
-            {years.map((yr) => (
-              <div key={yr} className="space-y-1.5">
-                <p className="text-xs font-mono font-semibold text-text-secondary">{yr}</p>
-                <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
-                  {MONTH_LABELS.map((label, idx) => {
-                    const rec = monthLookup.get(`${yr}-${idx + 1}`);
-                    const cellTone = !rec
-                      ? 'bg-surface border-border-subtle text-text-muted'
-                      : rec.returnPct > 0
-                        ? 'bg-semantic-green-muted border-semantic-green/40 text-semantic-green'
-                        : rec.returnPct < 0
-                          ? 'bg-semantic-red-muted border-semantic-red/40 text-semantic-red'
-                          : 'bg-surface-hover border-border-strong text-text-secondary';
+          {heatmapView === 'monthly' ? (
+            <div className="space-y-3">
+              {years.map((yr) => (
+                <div key={yr} className="space-y-1.5">
+                  <p className="text-xs font-mono font-semibold text-text-secondary">{yr}</p>
+                  <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
+                    {MONTH_LABELS.map((label, idx) => {
+                      const monthNum = idx + 1;
+                      const rec = monthLookup.get(`${yr}-${monthNum}`);
+                      const cellTone = !rec
+                        ? 'bg-surface border-border-subtle text-text-muted hover:border-border-strong'
+                        : rec.returnPct > 0
+                          ? 'bg-semantic-green-muted border-semantic-green/40 text-semantic-green hover:border-semantic-green'
+                          : rec.returnPct < 0
+                            ? 'bg-semantic-red-muted border-semantic-red/40 text-semantic-red hover:border-semantic-red'
+                            : 'bg-surface-hover border-border-strong text-text-secondary';
 
-                    return (
-                      <div
-                        key={label}
-                        className={`rounded-md border px-2 py-2 text-center ${cellTone}`}
-                      >
-                        <div className="text-[10px] text-text-muted">{label}</div>
-                        <div className="mt-0.5 text-xs font-mono font-semibold tabular-nums">
-                          {rec ? formatPct(rec.returnPct) : '—'}
-                        </div>
-                      </div>
-                    );
-                  })}
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => {
+                            setSelectedMonth({ year: yr, month: monthNum });
+                            setHeatmapView('daily');
+                          }}
+                          title={
+                            rec
+                              ? `${FULL_MONTH_LABELS[idx]} ${yr}: ${formatPct(rec.returnPct)} (${formatUsdt(rec.netPnl, true)} · ${rec.tradeCount} trade${rec.tradeCount === 1 ? '' : 's'})`
+                              : `View ${FULL_MONTH_LABELS[idx]} ${yr} daily calendar`
+                          }
+                          className={`rounded-md border px-2 py-2 text-center transition-colors ${cellTone}`}
+                        >
+                          <div className="text-[10px] text-text-muted">{label}</div>
+                          <div className="mt-0.5 text-xs font-mono font-semibold tabular-nums">
+                            {rec ? formatPct(rec.returnPct) : '—'}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-2.5" data-testid="daily-return-heatmap">
+              {/* Month Navigation + Summary */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Previous month"
+                    onClick={() =>
+                      setSelectedMonth(
+                        shiftCalendarMonth(activeCalendarMonth.year, activeCalendarMonth.month, -1)
+                      )
+                    }
+                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-strong bg-surface text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <span className="min-w-[116px] text-center text-xs font-mono font-semibold text-text-primary">
+                    {FULL_MONTH_LABELS[activeCalendarMonth.month - 1]} {activeCalendarMonth.year}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Next month"
+                    onClick={() =>
+                      setSelectedMonth(
+                        shiftCalendarMonth(activeCalendarMonth.year, activeCalendarMonth.month, 1)
+                      )
+                    }
+                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-strong bg-surface text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-text-muted">
+                  <span
+                    className={
+                      dailyCalendar.totalNetPnl > 0
+                        ? 'text-semantic-green font-semibold'
+                        : dailyCalendar.totalNetPnl < 0
+                          ? 'text-semantic-red font-semibold'
+                          : 'text-text-secondary'
+                    }
+                  >
+                    {dailyCalendar.totalTrades > 0
+                      ? `${formatPct(dailyCalendar.compoundedReturnPct)} (${formatUsdt(dailyCalendar.totalNetPnl, true)})`
+                      : 'No closed trades'}
+                  </span>
+                  {dailyCalendar.totalTrades > 0 && (
+                    <span>
+                      · {dailyCalendar.winDays}W / {dailyCalendar.lossDays}L days
+                    </span>
+                  )}
                 </div>
               </div>
-            ))}
-          </div>
+
+              {/* Weekday Headers */}
+              <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-medium text-text-muted">
+                {WEEKDAY_LABELS.map((wd) => (
+                  <div key={wd} className="py-0.5">
+                    {wd}
+                  </div>
+                ))}
+              </div>
+
+              {/* Calendar Day Cells */}
+              <div className="grid grid-cols-7 gap-1">
+                {dailyCalendar.cells.map((cell) => {
+                  if (cell.day === null) {
+                    return <div key={cell.key} className="h-11 rounded border border-transparent" />;
+                  }
+
+                  const rec = cell.record;
+                  const isSelectedDay = cell.date !== null && selectedDayDate === cell.date;
+                  const isPositive = rec !== null && rec.returnPct > 0;
+                  const isNegative = rec !== null && rec.returnPct < 0;
+
+                  const toneClass = !rec
+                    ? 'bg-surface border-border-subtle/80 text-text-muted'
+                    : isPositive
+                      ? cell.intensity === 3
+                        ? 'bg-semantic-green/25 border-semantic-green/70 text-semantic-green'
+                        : cell.intensity === 2
+                          ? 'bg-semantic-green/15 border-semantic-green/50 text-semantic-green'
+                          : 'bg-semantic-green-muted border-semantic-green/35 text-semantic-green'
+                      : isNegative
+                        ? cell.intensity === 3
+                          ? 'bg-semantic-red/25 border-semantic-red/70 text-semantic-red'
+                          : cell.intensity === 2
+                            ? 'bg-semantic-red/15 border-semantic-red/50 text-semantic-red'
+                            : 'bg-semantic-red-muted border-semantic-red/35 text-semantic-red'
+                        : 'bg-surface-hover border-border-strong text-text-secondary';
+
+                  return (
+                    <button
+                      key={cell.key}
+                      type="button"
+                      onClick={() =>
+                        setSelectedDayDate(
+                          cell.date && cell.date !== selectedDayDate ? cell.date : null
+                        )
+                      }
+                      title={
+                        rec
+                          ? `${cell.date}: ${formatPct(rec.returnPct)} (${formatUsdt(rec.netPnl, true)} · ${rec.tradeCount} trade${rec.tradeCount === 1 ? '' : 's'})`
+                          : `${cell.date}: No closed trades`
+                      }
+                      aria-label={
+                        rec
+                          ? `${cell.date}, return ${formatPct(rec.returnPct)}, ${rec.tradeCount} closed trades`
+                          : `${cell.date}, no closed trades`
+                      }
+                      className={`h-11 rounded border px-0.5 sm:px-1 py-1 flex flex-col justify-between text-left transition-colors ${toneClass} ${
+                        isSelectedDay ? 'ring-1 ring-accent-primary' : ''
+                      }`}
+                    >
+                      <span className="text-[10px] leading-none text-text-muted font-mono tabular-nums">
+                        {cell.day}
+                      </span>
+                      <span className="text-[9px] sm:text-[11px] leading-none font-mono font-semibold tabular-nums tracking-tight sm:tracking-normal truncate w-full text-right">
+                        {rec ? (
+                          Math.abs(rec.returnPct) >= 10 ? (
+                            <>
+                              <span className="sm:hidden">
+                                {`${rec.returnPct >= 0 ? '+' : ''}${Math.round(rec.returnPct)}%`}
+                              </span>
+                              <span className="hidden sm:inline">
+                                {`${rec.returnPct >= 0 ? '+' : ''}${rec.returnPct.toFixed(1)}%`}
+                              </span>
+                            </>
+                          ) : (
+                            `${rec.returnPct >= 0 ? '+' : ''}${rec.returnPct.toFixed(1)}%`
+                          )
+                        ) : (
+                          '—'
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Selected Day Detail Readout */}
+              {selectedDayDate && (
+                <div className="rounded-md border border-border-subtle bg-surface px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                  <span className="text-text-secondary font-semibold">{selectedDayDate}</span>
+                  {selectedDayRecord ? (
+                    <div className="flex items-center gap-3">
+                      <span
+                        className={
+                          selectedDayRecord.returnPct >= 0
+                            ? 'text-semantic-green font-semibold'
+                            : 'text-semantic-red font-semibold'
+                        }
+                      >
+                        {formatPct(selectedDayRecord.returnPct)} ({formatUsdt(selectedDayRecord.netPnl, true)})
+                      </span>
+                      <span className="text-text-muted">
+                        {selectedDayRecord.tradeCount} closed trade
+                        {selectedDayRecord.tradeCount === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-text-muted font-sans">No closed trades settled on this UTC day</span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
+
+      {/* Performance Attribution (By Symbol & By Engine) */}
+      <section
+        aria-label="Performance attribution"
+        className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-text-primary">Performance Attribution</h2>
+            <p className="text-xs text-text-muted">
+              Closed-trade PnL, win rate, profit factor, and expectancy broken down by coin or strategy engine
+            </p>
+          </div>
+          <div
+            role="group"
+            aria-label="Attribution grouping"
+            className="inline-flex items-center rounded-md border border-border-strong bg-surface p-0.5"
+          >
+            {(
+              [
+                { id: 'symbol', label: 'By Symbol' },
+                { id: 'engine', label: 'By Engine' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={attributionMode === opt.id}
+                onClick={() => setAttributionMode(opt.id)}
+                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap min-h-[32px] ${
+                  attributionMode === opt.id
+                    ? 'bg-accent-primary text-text-primary'
+                    : 'text-text-muted hover:text-text-primary'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {(attributionMode === 'symbol' ? attribution.bySymbol : attribution.byEngine).length === 0 ? (
+          <p className="text-xs text-text-muted py-4 text-center">
+            No closed trades match the active filters yet.
+          </p>
+        ) : (
+          <>
+            {/* Mobile compact cards */}
+            <div className="sm:hidden space-y-2">
+              {(attributionMode === 'symbol' ? attribution.bySymbol : attribution.byEngine).map(
+                (row) => (
+                  <div
+                    key={row.key}
+                    className="rounded-md border border-border-subtle bg-surface p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-sans text-xs font-semibold text-text-primary truncate">
+                        {row.label}
+                      </span>
+                      <span
+                        className={`font-mono text-xs font-semibold tabular-nums shrink-0 ${
+                          row.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                        }`}
+                      >
+                        {formatUsdt(row.netPnl, true)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2 text-[11px] font-mono tabular-nums border-t border-border-subtle/60 pt-2">
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">Trades</span>
+                        <span className="text-text-secondary">
+                          {row.trades} ({row.wins}W/{row.losses}L)
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">Win Rate</span>
+                        <span className="text-text-secondary">{row.winRatePct.toFixed(1)}%</span>
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">Avg R</span>
+                        <span
+                          className={
+                            row.avgRMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                          }
+                        >
+                          {row.avgRMultiple >= 0 ? '+' : ''}
+                          {row.avgRMultiple.toFixed(2)}R
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="block font-sans text-[10px] text-text-muted">PF / Fees</span>
+                        <span className="text-text-secondary">
+                          {row.profitFactor.toFixed(2)} · {formatUsdt(row.totalFees)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+
+            {/* Desktop table */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
+                    <th className="py-2 pr-2">
+                      {attributionMode === 'symbol' ? 'Symbol' : 'Strategy Engine'}
+                    </th>
+                    <th className="py-2 px-2 text-right">Trades (W/L)</th>
+                    <th className="py-2 px-2 text-right">Win Rate</th>
+                    <th className="py-2 px-2 text-right">Avg R</th>
+                    <th className="py-2 px-2 text-right">Profit Factor</th>
+                    <th className="py-2 px-2 text-right">Fees</th>
+                    <th className="py-2 pl-2 text-right">Net PnL</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle/60 font-mono tabular-nums">
+                  {(attributionMode === 'symbol' ? attribution.bySymbol : attribution.byEngine).map(
+                    (row) => (
+                      <tr key={row.key} className="hover:bg-surface-hover/40">
+                        <td className="py-2.5 pr-2 font-sans font-semibold text-text-primary">
+                          {row.label}
+                        </td>
+                        <td className="py-2.5 px-2 text-right text-text-secondary">
+                          {row.trades}{' '}
+                          <span className="text-text-muted">
+                            ({row.wins}W/{row.losses}L)
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2 text-right text-text-secondary">
+                          {row.winRatePct.toFixed(1)}%
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right ${
+                            row.avgRMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                          }`}
+                        >
+                          {row.avgRMultiple >= 0 ? '+' : ''}
+                          {row.avgRMultiple.toFixed(2)}R
+                        </td>
+                        <td className="py-2.5 px-2 text-right text-text-secondary">
+                          {row.profitFactor.toFixed(2)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right text-text-muted">
+                          {formatUsdt(row.totalFees)}
+                        </td>
+                        <td
+                          className={`py-2.5 pl-2 text-right font-semibold ${
+                            row.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                          }`}
+                        >
+                          {formatUsdt(row.netPnl, true)}
+                        </td>
+                      </tr>
+                    )
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </section>
 
       {/* Live L1 Orderbook Strip (Best Bid / Ask, Spread bps, Book Imbalance) */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3">
@@ -267,7 +855,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {BOOK_SYMBOLS.map((sym) => {
+          {activeSymbols.map((sym) => {
             const book = orderbooks[sym];
             const imbalancePct = book ? book.imbalance * 100 : 0;
             return (
@@ -347,6 +935,22 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isConsolidated && accounts.length > 1 && (
+              <select
+                aria-label="Filter ledger by account"
+                value={accountFilter}
+                onChange={(e) => setAccountFilter(e.target.value)}
+                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs text-text-primary min-h-[40px]"
+              >
+                <option value="ALL">All Accounts ({accounts.length})</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
               aria-label="Filter ledger by symbol"
               value={symbolFilter}
@@ -354,10 +958,11 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
               className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono text-text-primary min-h-[40px]"
             >
               <option value="ALL">All Symbols</option>
-              <option value="BTCUSDT">BTCUSDT</option>
-              <option value="ETHUSDT">ETHUSDT</option>
-              <option value="SOLUSDT">SOLUSDT</option>
-              <option value="DOGEUSDT">DOGEUSDT</option>
+              {activeSymbols.map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
             </select>
 
             <div className="flex items-center rounded-md border border-border-strong bg-surface p-0.5">
@@ -376,6 +981,15 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              onClick={handleExportActiveLedgerCsv}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[40px]"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export CSV</span>
+            </button>
           </div>
         </div>
 
@@ -397,9 +1011,10 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           filteredTrades.length === 0 ? (
             <EmptyPanelState
               title="No trades match these filters"
-              description="Adjust the symbol or side filter above to inspect closed sleeve executions."
+              description="Adjust the account, symbol, or side filter above to inspect closed sleeve executions."
               actionLabel="Reset Filters"
               onAction={() => {
+                setAccountFilter('ALL');
                 setSymbolFilter('ALL');
                 setSideFilter('ALL');
               }}
@@ -428,10 +1043,15 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                           {formatDateTime(t.closedAt)}
                         </td>
                         <td className="py-2.5 px-2 truncate">
-                          <span className="font-semibold text-text-primary">{t.symbol}</span>
-                          <span className="text-text-muted ml-1.5 text-[11px]">
-                            {t.engine === 'KELTNER_BREAKOUT' ? 'KLT' : 'ST'}
-                          </span>
+                          <div>
+                            <span className="font-semibold text-text-primary">{t.symbol}</span>
+                            <span className="text-text-muted ml-1.5 text-[11px]">
+                              {t.engine === 'KELTNER_BREAKOUT' ? 'KLT' : 'ST'}
+                            </span>
+                          </div>
+                          {isConsolidated && t.accountName && (
+                            <div className="text-[10px] text-text-muted truncate">{t.accountName}</div>
+                          )}
                         </td>
                         <td className="py-2.5 px-2 whitespace-nowrap">
                           <span
@@ -517,8 +1137,11 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-[11px] text-text-muted">
-                      <span>{formatDateTime(t.closedAt)}</span>
-                      <span>
+                      <span className="truncate">
+                        {isConsolidated && t.accountName ? `${t.accountName} · ` : ''}
+                        {formatDateTime(t.closedAt)}
+                      </span>
+                      <span className="shrink-0">
                         {t.exitReason.replace('_', ' ')} · Fee ${t.fees.toFixed(2)}
                       </span>
                     </div>
@@ -569,10 +1192,15 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                             {formatDateTime(ord.createdAt)}
                           </td>
                           <td className="py-2.5 px-2 truncate">
-                            <span className="font-semibold text-text-primary">{ord.symbol}</span>
-                            <span className="text-text-muted ml-1.5 text-[11px]">
-                              {ord.side} · {ord.sleeveId.includes('KELTNER') ? 'KLT' : 'ST'}
-                            </span>
+                            <div>
+                              <span className="font-semibold text-text-primary">{ord.symbol}</span>
+                              <span className="text-text-muted ml-1.5 text-[11px]">
+                                {ord.side} · {ord.sleeveId.includes('KELTNER') ? 'KLT' : 'ST'}
+                              </span>
+                            </div>
+                            {isConsolidated && ord.accountName && (
+                              <div className="text-[10px] text-text-muted truncate">{ord.accountName}</div>
+                            )}
                           </td>
                           <td className="py-2.5 px-2 text-[11px] font-mono text-text-secondary truncate">
                             {formatOrderAlgo(
@@ -602,7 +1230,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                               <button
                                 type="button"
                                 disabled={cancellingId === ord.id}
-                                onClick={() => handleCancelOrderClick(ord.id)}
+                                onClick={() => handleCancelOrderClick(ord.id, ord.accountId)}
                                 className="rounded border border-border-strong px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red transition-colors disabled:opacity-40"
                               >
                                 {cancellingId === ord.id ? '...' : 'Cancel'}
@@ -656,7 +1284,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                           <button
                             type="button"
                             disabled={cancellingId === ord.id}
-                            onClick={() => handleCancelOrderClick(ord.id)}
+                            onClick={() => handleCancelOrderClick(ord.id, ord.accountId)}
                             className="rounded border border-border-strong px-3 py-1.5 text-xs font-medium text-semantic-red min-h-[40px]"
                           >
                             Cancel
@@ -806,10 +1434,15 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                               {formatDateTime(fill.filledAt)}
                             </td>
                             <td className="py-2.5 px-2 truncate">
-                              <span className="font-semibold text-text-primary">{fill.symbol}</span>
-                              <span className="text-text-muted ml-1.5 text-[11px]">
-                                {fill.side} · {fill.sleeveId.includes('KELTNER') ? 'KLT' : 'ST'}
-                              </span>
+                              <div>
+                                <span className="font-semibold text-text-primary">{fill.symbol}</span>
+                                <span className="text-text-muted ml-1.5 text-[11px]">
+                                  {fill.side} · {fill.sleeveId.includes('KELTNER') ? 'KLT' : 'ST'}
+                                </span>
+                              </div>
+                              {isConsolidated && fill.accountName && (
+                                <div className="text-[10px] text-text-muted truncate">{fill.accountName}</div>
+                              )}
                             </td>
                             <td className="py-2.5 px-2 font-mono text-[11px] text-text-secondary truncate">
                               {formatOrderAlgo(fill.algoType, fill.chaseAttempts)}
@@ -923,11 +1556,16 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                         <td className="py-2.5 pr-2 font-mono text-[11px] text-text-muted truncate">
                           {formatDateTime(f.timestamp)}
                         </td>
-                        <td className="py-2.5 px-2 font-semibold text-text-primary">
-                          {f.symbol}{' '}
-                          <span className="font-mono text-[11px] font-normal text-text-muted">
-                            {f.side}
-                          </span>
+                        <td className="py-2.5 px-2 font-semibold text-text-primary truncate">
+                          <div>
+                            {f.symbol}{' '}
+                            <span className="font-mono text-[11px] font-normal text-text-muted">
+                              {f.side}
+                            </span>
+                          </div>
+                          {isConsolidated && f.accountName && (
+                            <div className="text-[10px] font-normal text-text-muted truncate">{f.accountName}</div>
+                          )}
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
                           {f.positionQty}
