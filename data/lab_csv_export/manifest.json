@@ -1,0 +1,58 @@
+{
+  "source": "C:\\Users\\User\\.gemini\\antigravity\\brain\\2012d237-ca26-412a-a430-f129b4c3b704\\scratch\\bybit_crypto_2020_2026.parquet",
+  "exported_symbols": 799,
+  "active_symbols": 487,
+  "delisted_symbols": 312,
+  "skipped_schema_1char": [
+    "4USDT",
+    "AUSDT",
+    "BUSDT",
+    "CUSDT",
+    "FUSDT",
+    "GUSDT",
+    "HUSDT",
+    "JUSDT",
+    "KUSDT",
+    "MUSDT",
+    "OUSDT",
+    "QUSDT",
+    "SUSDT",
+    "TUSDT",
+    "WUSDT"
+  ],
+  "skipped_empty": [],
+  "total_bars": 657962,
+  "total_funding_rows": 419514,
+  "batches": [
+    {
+      "folder": "batch_active_1",
+      "files": 233,
+      "bytes": 16694816,
+      "mb": 15.92
+    },
+    {
+      "folder": "batch_active_2",
+      "files": 238,
+      "bytes": 16720915,
+      "mb": 15.95
+    },
+    {
+      "folder": "batch_active_3",
+      "files": 16,
+      "bytes": 1198150,
+      "mb": 1.14
+    },
+    {
+      "folder": "batch_delisted_1",
+      "files": 250,
+      "bytes": 11166860,
+      "mb": 10.65
+    },
+    {
+      "folder": "batch_delisted_2",
+      "files": 62,
+      "bytes": 2711225,
+      "mb": 2.59
+    }
+  ]
+}
