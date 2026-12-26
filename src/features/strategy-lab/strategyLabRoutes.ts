@@ -6,6 +6,7 @@ import {
   type StrategySpec,
 } from '../../../shared/schemas/strategySpec';
 import {
+  LabBulkImportInputSchema,
   LabDeployInputSchema,
   LabImportCsvInputSchema,
   LabRunConfigSchema,
@@ -17,7 +18,11 @@ import {
 import type { AuthService } from '../../middleware/auth';
 import { CONSOLIDATED_ACCOUNT_ID, type AccountManager } from '../accounts/accountManager';
 import { collectPhase2Notices } from '../strategy-engine/strategyRoutes';
-import { LabDataService, type SyncProgressEvent } from './labDataService';
+import {
+  LabDataService,
+  type SyncDatasetsResult,
+  type SyncProgressEvent,
+} from './labDataService';
 import { LabRepository, type LabFundingRate } from './labRepository';
 import { runIsolatedLabBacktest } from './labRunner';
 
@@ -70,6 +75,8 @@ export function createStrategyLabRoutes(deps: {
 
   let activeRun: ActiveRunState | null = null;
   let activeSync: ActiveSyncState | null = null;
+  let lastSyncResult: SyncDatasetsResult | null = null;
+  let lastSyncError: string | null = null;
 
   const getActiveRunPayload = () =>
     activeRun
@@ -82,14 +89,25 @@ export function createStrategyLabRoutes(deps: {
       : null;
 
   // --------------------------------------------------------------------------
-  // Datasets: Coverage, Public Bybit Sync, CSV Import
+  // Datasets: Coverage, Public Bybit Sync (Selected or All Active Perps), CSV & Bulk Import
   // --------------------------------------------------------------------------
   router.get('/lab/datasets', (_req, res) => {
     res.json({
       coverage: repo.getDatasetCoverage(),
       syncing: activeSync !== null,
       syncProgress: activeSync?.progress ?? null,
+      lastSyncResult,
+      lastSyncError,
     });
+  });
+
+  router.post('/lab/datasets/sync/cancel', auth.requireAuth, (_req, res) => {
+    if (!activeSync) {
+      res.status(404).json({ error: 'No active dataset sync to cancel' });
+      return;
+    }
+    activeSync.abortController.abort();
+    res.json({ ok: true, cancelling: true });
   });
 
   router.post('/lab/datasets/sync', auth.requireAuth, async (req, res) => {
@@ -109,6 +127,39 @@ export function createStrategyLabRoutes(deps: {
       progress: null,
       startedAt: Date.now(),
     };
+    lastSyncError = null;
+
+    // Large exchange-wide syncs run asynchronously so HTTP never times out; client polls GET /lab/datasets
+    if (parsed.data.syncAllActiveLinearPerps || parsed.data.symbols.length > 20) {
+      void dataService
+        .syncFromBybitPublic({
+          ...parsed.data,
+          signal: abortController.signal,
+          onProgress: (ev) => {
+            if (activeSync) {
+              activeSync.progress = ev;
+            }
+          },
+        })
+        .then((result) => {
+          lastSyncResult = result;
+          lastSyncError = null;
+        })
+        .catch((err) => {
+          lastSyncError = err instanceof Error ? err.message : 'Failed to sync Bybit public data';
+        })
+        .finally(() => {
+          activeSync = null;
+        });
+
+      res.status(202).json({
+        ok: true,
+        async: true,
+        syncing: true,
+        coverage: repo.getDatasetCoverage(),
+      });
+      return;
+    }
 
     try {
       const result = await dataService.syncFromBybitPublic({
@@ -120,6 +171,8 @@ export function createStrategyLabRoutes(deps: {
           }
         },
       });
+      lastSyncResult = result;
+      lastSyncError = null;
 
       res.json({
         ok: true,
@@ -128,6 +181,7 @@ export function createStrategyLabRoutes(deps: {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to sync Bybit public data';
+      lastSyncError = message;
       res.status(502).json({ error: message });
     } finally {
       activeSync = null;
@@ -149,6 +203,25 @@ export function createStrategyLabRoutes(deps: {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to import CSV dataset';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  router.post('/lab/datasets/import-bulk', auth.requireAuth, (req, res) => {
+    const parsed = LabBulkImportInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid bulk import payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const result = dataService.importBulkToLab(parsed.data);
+      res.json({
+        ok: true,
+        result,
+        coverage: repo.getDatasetCoverage(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to bulk import CSV datasets';
       res.status(400).json({ error: message });
     }
   });
@@ -225,46 +298,98 @@ export function createStrategyLabRoutes(deps: {
       }
     }
 
+    // Resolve effective universe symbols (support ALL_SYNCED / DYNAMIC_EXCHANGE_WIDE without 12-coin cap)
+    let resolvedSymbols: TradingSymbol[] = [...config.symbols];
+    if (
+      config.universeMode === 'ALL_SYNCED' ||
+      config.universeMode === 'DYNAMIC_EXCHANGE_WIDE' ||
+      resolvedSymbols.length === 0
+    ) {
+      if (
+        customSpec &&
+        customSpec.universe.symbolMode === 'FIXED' &&
+        config.universeMode !== 'ALL_SYNCED' &&
+        customSpec.universe.symbols.length > 0
+      ) {
+        resolvedSymbols = customSpec.universe.symbols as TradingSymbol[];
+      } else {
+        resolvedSymbols = repo.listAllSyncedSymbols(config.timeframe, 1500);
+      }
+    }
+
+    if (resolvedSymbols.length === 0) {
+      res.status(400).json({
+        error: `No Strategy Lab symbols synced for timeframe ${config.timeframe}. Sync Bybit Data or Import CSV first.`,
+      });
+      return;
+    }
+
+    const effectiveConfig: LabRunConfig = {
+      ...config,
+      symbols: resolvedSymbols,
+    };
+
     // Load isolated candles (+ warmup bars prior to startTs) and funding from lab_* tables ONLY
     const symbolsToLoad = Array.from(
-      new Set<TradingSymbol>([...config.symbols, config.benchmarkSymbol])
+      new Set<TradingSymbol>([...effectiveConfig.symbols, effectiveConfig.benchmarkSymbol])
     );
     const candlesBySymbol: Partial<Record<TradingSymbol, Candle[]>> = {};
     const fundingBySymbol: Partial<Record<TradingSymbol, LabFundingRate[]>> = {};
+    const symbolMetaMap = repo.getSymbolMetadataMap();
+    const listingTimeBySymbol: Partial<Record<TradingSymbol, number>> = {};
     let totalTargetBars = 0;
 
     for (const symbol of symbolsToLoad) {
-      const mainCandles = repo.getCandles(symbol, config.timeframe, config.startTs, config.endTs);
+      const mainCandles = repo.getCandles(
+        symbol,
+        effectiveConfig.timeframe,
+        effectiveConfig.startTs,
+        effectiveConfig.endTs
+      );
       const warmup =
-        config.startTs !== null
-          ? repo.getWarmupCandlesBefore(symbol, config.timeframe, config.startTs, WARMUP_BARS_BEFORE_START)
+        effectiveConfig.startTs !== null
+          ? repo.getWarmupCandlesBefore(
+              symbol,
+              effectiveConfig.timeframe,
+              effectiveConfig.startTs,
+              WARMUP_BARS_BEFORE_START
+            )
           : [];
       const merged = [...warmup, ...mainCandles];
       candlesBySymbol[symbol] = merged;
 
-      if (config.symbols.includes(symbol)) {
+      const meta = symbolMetaMap.get(symbol);
+      if (meta?.listingTime) {
+        listingTimeBySymbol[symbol] = meta.listingTime;
+      }
+
+      if (effectiveConfig.symbols.includes(symbol)) {
         totalTargetBars += mainCandles.length;
       }
 
-      if (config.includeFunding) {
+      if (effectiveConfig.includeFunding) {
         fundingBySymbol[symbol] = repo.getFundingRates(
           symbol,
-          warmup[0]?.openTime ?? config.startTs,
-          config.endTs
+          warmup[0]?.openTime ?? effectiveConfig.startTs,
+          effectiveConfig.endTs
         );
       }
     }
 
     if (totalTargetBars === 0) {
+      const previewSyms =
+        effectiveConfig.symbols.length <= 8
+          ? effectiveConfig.symbols.join(', ')
+          : `${effectiveConfig.symbols.slice(0, 6).join(', ')} + ${effectiveConfig.symbols.length - 6} more`;
       res.status(400).json({
-        error: `No Strategy Lab candles found for ${config.symbols.join(', ')} (${config.timeframe}) in the selected date range. Sync Bybit Data or Import CSV first.`,
+        error: `No Strategy Lab candles found for ${previewSyms} (${effectiveConfig.timeframe}) in the selected date range. Sync Bybit Data or Import CSV first.`,
       });
       return;
     }
 
     const runId = `lab-${crypto.randomUUID().slice(0, 12)}`;
     const runConfigToPersist: LabRunConfig = {
-      ...config,
+      ...effectiveConfig,
       // Avoid duplicating huge raw inline JSON inside config_json; frozen spec is stored in strategy_spec_json
       inlineSpecJson: null,
       strategyId: resolvedStrategyId,
@@ -272,11 +397,11 @@ export function createStrategyLabRoutes(deps: {
 
     const createdRun = repo.createRun({
       id: runId,
-      name: config.name,
+      name: effectiveConfig.name,
       strategyId: resolvedStrategyId,
-      sourceType: config.sourceType,
-      preset: config.sourceType === 'PRESET' ? config.preset : null,
-      timeframe: config.timeframe,
+      sourceType: effectiveConfig.sourceType,
+      preset: effectiveConfig.sourceType === 'PRESET' ? effectiveConfig.preset : null,
+      timeframe: effectiveConfig.timeframe,
       config: runConfigToPersist,
     });
 
@@ -297,6 +422,7 @@ export function createStrategyLabRoutes(deps: {
           candlesBySymbol,
           fundingBySymbol,
           customSpec,
+          listingTimeBySymbol,
           abortSignal: abortController.signal,
           onProgress: (prog) => {
             if (activeRun && activeRun.runId === runId) {
@@ -631,10 +757,11 @@ export function createStrategyLabRoutes(deps: {
       const targetPreset = detail.preset ?? 'D34_ST34_ISO1Pct';
       const cfg = detail.config;
 
-      // Apply exact tested preset & risk parameters via updateConfig (schema omits mode; trading mode never changes)
+      // Apply exact tested preset, symbols & risk parameters via updateConfig (schema omits mode; trading mode never changes)
       runtime.portfolioService.updateConfig({
         preset: targetPreset,
         riskProfile: 'CUSTOM',
+        tradingSymbols: cfg.symbols.length > 0 ? cfg.symbols : undefined,
         riskPerTradePct: cfg.riskPerTradePct,
         maxLeverage: cfg.maxLeverage,
         maxGrossLeverageCap: cfg.maxGrossLeverageCap,
@@ -651,7 +778,7 @@ export function createStrategyLabRoutes(deps: {
       runtime.portfolioService.log(
         'INFO',
         'StrategyLab',
-        `Deployed preset ${targetPreset} from Lab run "${detail.name}" (${detail.id}) to account "${runtime.record.name}" (mode preserved: ${preservedMode}, risk=${cfg.riskPerTradePct}%, maxLev=${cfg.maxLeverage}x)`
+        `Deployed preset ${targetPreset} from Lab run "${detail.name}" (${detail.id}) to account "${runtime.record.name}" (mode preserved: ${preservedMode}, ${cfg.symbols.length} symbols, risk=${cfg.riskPerTradePct}%, maxLev=${cfg.maxLeverage}x)`
       );
     }
 

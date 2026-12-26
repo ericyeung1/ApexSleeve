@@ -5,7 +5,7 @@ export const STRATEGY_SPEC_SCHEMA_VERSION = 'apexsleeve.strategy.v1' as const;
 export const MAX_AST_DEPTH = 10;
 export const MAX_AST_NODES = 128;
 export const MAX_INDICATORS = 32;
-export const MAX_SYMBOLS = 200;
+export const MAX_SYMBOLS = 1500;
 
 export const StrategyTimeframeSchema = z.enum(['1H', '2H', '4H', '12H', '1D']);
 export type StrategyTimeframe = z.infer<typeof StrategyTimeframeSchema>;

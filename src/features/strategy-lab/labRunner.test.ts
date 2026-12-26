@@ -696,5 +696,152 @@ test('IDLS-v2 + 1xL BTC Spot parity backtest verifies LOSER_RET_24H, FIXED_NOTIO
     (result.metrics.spotCollateralRebalances ?? 0) >= 1,
     `Expected >= 1 monthly Spot BTC rebalance, got ${String(result.metrics.spotCollateralRebalances)}`
   );
+  assert.equal(result.metrics.effectiveBtcHaircutPct, 5);
+  assert.ok(
+    (result.metrics.minEffectiveCollateralRatio ?? 0) > 0 &&
+      (result.metrics.minEffectiveCollateralRatio ?? 2) <= 1.0,
+    `Expected effective collateral ratio in (0, 1], got ${String(result.metrics.minEffectiveCollateralRatio)}`
+  );
+  assert.ok(Array.isArray(result.metrics.parityNotes) && result.metrics.parityNotes.length >= 1);
 });
+
+test('Strategy Lab parity: DYNAMIC_TOP_N listingTimeBySymbol avoids false mid-life skips, shortCompoundingMode & bulk delisted import work', async () => {
+  const startTs = Date.UTC(2025, 0, 1, 0, 0, 0);
+  const dayMs = timeframeToMs('1D');
+  const barCount = 85;
+
+  const btcCloses = Array.from({ length: barCount }, (_, i) => 60000 * Math.pow(1.003, i));
+  // MATUREUSDT starts at window startTs (no explicit listingTime -> treated as mature mid-life window)
+  const matureCloses = Array.from({ length: barCount }, (_, i) => 50 * Math.pow(0.996, i));
+  for (let i = 52; i < barCount; i += 1) {
+    matureCloses[i] = matureCloses[51] * 0.92 * Math.pow(0.999, i - 52);
+  }
+  // NEWCOINUSDT has explicit listingTime at day 50 -> violates minListingAgeDays=30 until day 80
+  const newCoinCloses = Array.from({ length: barCount }, (_, i) => 20 * Math.pow(0.995, i));
+  for (let i = 52; i < barCount; i += 1) {
+    newCoinCloses[i] = newCoinCloses[51] * 0.85 * Math.pow(0.999, i - 52);
+  }
+
+  const candlesBySymbol: Record<TradingSymbol, Candle[]> = {
+    BTCUSDT: makeDailyLabCandles({ symbol: 'BTCUSDT', closes: btcCloses, startTs }),
+    MATUREUSDT: makeDailyLabCandles({ symbol: 'MATUREUSDT', closes: matureCloses, startTs }),
+    NEWCOINUSDT: makeDailyLabCandles({ symbol: 'NEWCOINUSDT', closes: newCoinCloses, startTs }),
+  };
+
+  const baseSpec = buildIdlsV2FullNeutralExampleSpec();
+  const dynamicSpec = {
+    ...baseSpec,
+    universe: {
+      ...baseSpec.universe,
+      symbolMode: 'DYNAMIC_TOP_N' as const,
+      topN: 10,
+      minListingAgeDays: 30,
+      minDailyQuoteVolumeUsdt: 1_000_000,
+      maxConcurrentPositions: 5,
+    },
+  };
+
+  const runMtm = await runIsolatedLabBacktest({
+    runId: 'run-listing-mtm',
+    config: makeBaseConfig({
+      sourceType: 'CUSTOM_SPEC',
+      preset: null,
+      timeframe: '1D',
+      symbols: ['BTCUSDT', 'MATUREUSDT', 'NEWCOINUSDT'],
+      benchmarkSymbol: 'BTCUSDT',
+      initialEquity: 100000,
+      includeFunding: false,
+      shortCompoundingMode: 'MTM_EQUITY',
+    }),
+    customSpec: dynamicSpec,
+    candlesBySymbol,
+    listingTimeBySymbol: {
+      NEWCOINUSDT: startTs + 50 * dayMs,
+    },
+  });
+
+  const runFrozen = await runIsolatedLabBacktest({
+    runId: 'run-listing-frozen',
+    config: makeBaseConfig({
+      sourceType: 'CUSTOM_SPEC',
+      preset: null,
+      timeframe: '1D',
+      symbols: ['BTCUSDT', 'MATUREUSDT', 'NEWCOINUSDT'],
+      benchmarkSymbol: 'BTCUSDT',
+      initialEquity: 100000,
+      includeFunding: false,
+      shortCompoundingMode: 'SLEEVE_REBALANCE_FROZEN',
+    }),
+    customSpec: dynamicSpec,
+    candlesBySymbol,
+    listingTimeBySymbol: {
+      NEWCOINUSDT: startTs + 50 * dayMs,
+    },
+  });
+
+  assert.equal(runMtm.status, 'COMPLETED');
+  assert.equal(runFrozen.status, 'COMPLETED');
+  assert.equal(runMtm.metrics.shortCompoundingMode, 'MTM_EQUITY');
+  assert.equal(runFrozen.metrics.shortCompoundingMode, 'SLEEVE_REBALANCE_FROZEN');
+
+  // MATUREUSDT (mid-life window, no explicit listingTime) must NOT be falsely filtered out
+  assert.ok(
+    runMtm.trades.some((t) => t.symbol === 'MATUREUSDT'),
+    'Expected MATUREUSDT to trade under DYNAMIC_TOP_N'
+  );
+  // NEWCOINUSDT must not enter before day 80 (listingTime day 50 + 30d minListingAgeDays)
+  const earlyNewCoinTrade = runMtm.trades.find(
+    (t) => t.symbol === 'NEWCOINUSDT' && t.entryTime < startTs + 80 * dayMs
+  );
+  assert.equal(earlyNewCoinTrade, undefined, 'NEWCOINUSDT should be filtered out before minListingAgeDays');
+
+  // Verify Bulk Historical Import (including delisted symbol + funding CSV + filename sanitization)
+  const db = openDatabase(':memory:');
+  const labRepo = new LabRepository(db);
+  const dataService = new LabDataService(labRepo);
+
+  const sampleCandles = makeDailyLabCandles({
+    symbol: 'LUNA2USDT',
+    closes: [10, 9.5, 9.0, 8.5, 8.0],
+    startTs,
+  });
+  const ohlcvCsv = [
+    'open_time,open,high,low,close,volume',
+    ...sampleCandles.map((c) => `${c.openTime},${c.open},${c.high},${c.low},${c.close},${c.volume}`),
+  ].join('\n');
+  const fundingCsv = [
+    'funding_time,funding_rate',
+    `${startTs + 8 * 3600 * 1000},-0.0005`,
+    `${startTs + 16 * 3600 * 1000},0.0002`,
+  ].join('\n');
+
+  const bulkRes = dataService.importBulkToLab({
+    defaultTimeframe: '1D',
+    defaultStatus: 'DELISTED',
+    files: [
+      {
+        filename: '../../evil/LUNA2USDT_1D.csv',
+        csvText: ohlcvCsv,
+        fundingCsvText: fundingCsv,
+        status: 'DELISTED',
+        listingTime: Date.UTC(2022, 4, 28),
+      },
+    ],
+  });
+
+  assert.equal(bulkRes.importedCount, 1);
+  assert.equal(bulkRes.failedCount, 0);
+  assert.equal(bulkRes.results[0]?.symbol, 'LUNA2USDT');
+  assert.equal(bulkRes.totalBarsImported, 5);
+  assert.equal(bulkRes.totalFundingImported, 2);
+
+  const allSynced = labRepo.listAllSyncedSymbols('1D', 1500);
+  assert.deepEqual(allSynced, ['LUNA2USDT']);
+  const meta = labRepo.getSymbolMetadataMap();
+  assert.equal(meta.get('LUNA2USDT')?.status, 'DELISTED');
+  assert.equal(meta.get('LUNA2USDT')?.listingTime, Date.UTC(2022, 4, 28));
+
+  db.close();
+});
+
 

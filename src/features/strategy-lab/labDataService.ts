@@ -1,11 +1,120 @@
-import type { Timeframe, TradingSymbol } from '../../../shared/schemas/trading';
-import type { LabCandle, LabFundingRate, LabRepository } from './labRepository';
+import {
+  SymbolSchema,
+  type LabBulkImportInput,
+  type LabSymbolStatus,
+  type Timeframe,
+  type TradingSymbol,
+} from '../../../shared/schemas/trading';
+import type { LabCandle, LabFundingRate, LabRepository, LabSymbolMetadata } from './labRepository';
 
 const BYBIT_PUBLIC_BASE_URL = 'https://api.bybit.com';
 const MAX_CSV_BYTES = 15 * 1024 * 1024;
 const BYBIT_KLINE_PAGE_LIMIT = 1000;
 const BYBIT_FUNDING_PAGE_LIMIT = 200;
 const RATE_LIMIT_DELAY_MS = 120;
+
+export function sanitizeImportFilename(rawName: string): string {
+  const base = rawName.replace(/\\/g, '/').split('/').pop() ?? 'dataset.csv';
+  const cleaned = base
+    .replace(/\.\./g, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 128);
+  return cleaned.length > 0 ? cleaned : 'dataset.csv';
+}
+
+export function sanitizeCsvCell(raw: string): string {
+  let cell = raw.trim().replace(/^"|"$/g, '').trim();
+  // Strip spreadsheet formula injection prefixes while preserving signed numbers
+  if (/^[=@\t\r]/.test(cell)) {
+    cell = cell.replace(/^[=@\t\r]+/, '').trim();
+  }
+  return cell;
+}
+
+export function inferSymbolFromFilename(filename: string): TradingSymbol | null {
+  const safe = sanitizeImportFilename(filename).replace(/\.[^.]+$/, '');
+  const tokens = safe.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  for (const token of tokens) {
+    const parsed = SymbolSchema.safeParse(token);
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  const compact = safe.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const match = compact.match(/([A-Z0-9]{2,16}USDT)/);
+  if (match) {
+    const parsed = SymbolSchema.safeParse(match[1]);
+    if (parsed.success) return parsed.data;
+  }
+  return null;
+}
+
+export function parseFundingCsvText(symbol: TradingSymbol, csvText: string): LabFundingRate[] {
+  const byteLength = Buffer.byteLength(csvText, 'utf8');
+  if (byteLength > 5 * 1024 * 1024) {
+    throw new Error('Funding CSV payload exceeds the 5 MB limit');
+  }
+  const lines = csvText
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+
+  if (lines.length < 2) {
+    return [];
+  }
+
+  const rawHeaders = lines[0]
+    .split(',')
+    .map((h) => sanitizeCsvCell(h).toLowerCase());
+  const findCol = (aliases: readonly string[]): number =>
+    rawHeaders.findIndex((h) => aliases.includes(h));
+
+  const tsCol = findCol([
+    'funding_time',
+    'fundingtime',
+    'fundingratetimestamp',
+    'timestamp',
+    'time',
+    'date',
+    'datetime',
+    'ts',
+  ]);
+  const rateCol = findCol(['funding_rate', 'fundingrate', 'rate', 'funding']);
+
+  if (tsCol === -1 || rateCol === -1) {
+    throw new Error(
+      'Funding CSV header must include funding_time (or timestamp/date) and funding_rate (or rate)'
+    );
+  }
+
+  const rates: LabFundingRate[] = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const cols = lines[i].split(',').map(sanitizeCsvCell);
+    const rawTs = cols[tsCol];
+    const rawRate = cols[rateCol];
+    if (!rawTs || rawRate === undefined || rawRate === '') continue;
+
+    let fundingTime: number;
+    const numericTs = Number(rawTs);
+    if (Number.isFinite(numericTs) && rawTs !== '') {
+      fundingTime = numericTs > 1e11 ? Math.floor(numericTs) : Math.floor(numericTs * 1000);
+    } else {
+      const parsedDate = Date.parse(rawTs);
+      if (!Number.isFinite(parsedDate)) {
+        throw new Error(`Funding CSV row ${i + 1}: invalid timestamp "${rawTs}"`);
+      }
+      fundingTime = parsedDate;
+    }
+    const fundingRate = Number(rawRate);
+    if (!Number.isFinite(fundingTime) || fundingTime <= 0 || !Number.isFinite(fundingRate)) {
+      throw new Error(`Funding CSV row ${i + 1}: invalid funding rate or timestamp`);
+    }
+    rates.push({ symbol, fundingTime, fundingRate });
+  }
+
+  return rates;
+}
 
 export function timeframeToMs(timeframe: Timeframe): number {
   switch (timeframe) {
@@ -84,7 +193,7 @@ function isValidOhlc(
 
 export interface SyncProgressEvent {
   symbol: TradingSymbol;
-  stage: 'KLINES' | 'FUNDING';
+  stage: 'DISCOVERY' | 'KLINES' | 'FUNDING';
   fetchedBars: number;
   fetchedFunding: number;
   completedSymbols: number;
@@ -102,6 +211,7 @@ export interface SyncSymbolResult {
 
 export interface SyncDatasetsResult {
   symbols: SyncSymbolResult[];
+  discoveredSymbols?: number;
   totalBarsUpserted: number;
   totalFundingUpserted: number;
   durationMs: number;
@@ -114,6 +224,26 @@ export interface CsvImportResult {
   importedFundingRates: number;
   minOpenTime: number | null;
   maxOpenTime: number | null;
+  status: LabSymbolStatus;
+  listingTime: number | null;
+}
+
+export interface BulkImportFileOutcome {
+  filename: string;
+  symbol: TradingSymbol | null;
+  ok: boolean;
+  importedBars: number;
+  importedFundingRates: number;
+  status?: LabSymbolStatus;
+  error?: string;
+}
+
+export interface BulkImportResult {
+  importedCount: number;
+  failedCount: number;
+  totalBarsImported: number;
+  totalFundingImported: number;
+  results: BulkImportFileOutcome[];
 }
 
 interface BybitApiEnvelope<T> {
@@ -131,6 +261,17 @@ interface BybitFundingResult {
     symbol: string;
     fundingRate: string;
     fundingRateTimestamp: string;
+  }>;
+}
+
+interface BybitInstrumentsInfoResult {
+  nextPageCursor?: string;
+  list?: Array<{
+    symbol: string;
+    contractType?: string;
+    status?: string;
+    quoteCoin?: string;
+    launchTime?: string;
   }>;
 }
 
@@ -358,8 +499,56 @@ export class LabDataService {
     return totalUpserted;
   }
 
+  public async fetchAllActiveLinearUsdtPerps(
+    signal?: AbortSignal
+  ): Promise<Array<{ symbol: TradingSymbol; listingTime: number | null }>> {
+    const discovered = new Map<TradingSymbol, number | null>();
+    let cursor = '';
+    let safetyPages = 0;
+    const maxPages = 15;
+
+    while (safetyPages < maxPages) {
+      if (signal?.aborted) {
+        throw new Error('Sync aborted');
+      }
+      safetyPages += 1;
+      const params = new URLSearchParams({
+        category: 'linear',
+        limit: '1000',
+      });
+      if (cursor) {
+        params.set('cursor', cursor);
+      }
+      const url = `${this.baseUrl}/v5/market/instruments-info?${params.toString()}`;
+      const result = await this.fetchJson<BybitInstrumentsInfoResult>(url, signal);
+      const list = result.list ?? [];
+      for (const item of list) {
+        if (item.quoteCoin !== 'USDT') continue;
+        if (item.contractType && item.contractType !== 'LinearPerpetual') continue;
+        if (item.status && item.status !== 'Trading') continue;
+        const parsedSym = SymbolSchema.safeParse(item.symbol);
+        if (!parsedSym.success) continue;
+        const rawLaunch = item.launchTime ? Number(item.launchTime) : NaN;
+        const listingTime = Number.isFinite(rawLaunch) && rawLaunch > 0 ? Math.floor(rawLaunch) : null;
+        discovered.set(parsedSym.data, listingTime);
+      }
+      const nextCursor = result.nextPageCursor?.trim() ?? '';
+      if (!nextCursor || nextCursor === cursor || list.length === 0) {
+        break;
+      }
+      cursor = nextCursor;
+      await sleepAbortable(RATE_LIMIT_DELAY_MS, signal);
+    }
+
+    return Array.from(discovered.entries()).map(([symbol, listingTime]) => ({
+      symbol,
+      listingTime,
+    }));
+  }
+
   public async syncFromBybitPublic(params: {
     symbols: readonly TradingSymbol[];
+    syncAllActiveLinearPerps?: boolean;
     timeframe: Timeframe;
     startTs: number;
     endTs: number;
@@ -373,12 +562,49 @@ export class LabDataService {
 
     const startedAt = Date.now();
     const tfMs = timeframeToMs(params.timeframe);
-    const uniqueSymbols = Array.from(new Set(params.symbols));
+    let uniqueSymbols = Array.from(new Set(params.symbols));
+    const listingTimeMap = new Map<TradingSymbol, number | null>();
+    let discoveredSymbols: number | undefined;
+
+    if (params.syncAllActiveLinearPerps) {
+      params.onProgress?.({
+        symbol: 'BTCUSDT',
+        stage: 'DISCOVERY',
+        fetchedBars: 0,
+        fetchedFunding: 0,
+        completedSymbols: 0,
+        totalSymbols: 0,
+      });
+      const activePerps = await this.fetchAllActiveLinearUsdtPerps(params.signal);
+      discoveredSymbols = activePerps.length;
+      const merged = new Set<TradingSymbol>(uniqueSymbols);
+      const metaBatch: LabSymbolMetadata[] = [];
+      const nowMs = Date.now();
+      for (const item of activePerps) {
+        merged.add(item.symbol);
+        listingTimeMap.set(item.symbol, item.listingTime);
+        metaBatch.push({
+          symbol: item.symbol,
+          listingTime: item.listingTime,
+          status: 'ACTIVE',
+          source: 'BYBIT_PUBLIC',
+          updatedAt: nowMs,
+        });
+      }
+      if (metaBatch.length > 0) {
+        this.repo.upsertSymbolMetadataBatch(metaBatch);
+      }
+      uniqueSymbols = Array.from(merged).slice(0, 1500);
+    }
+
     const results: SyncSymbolResult[] = [];
     let totalBarsUpserted = 0;
     let totalFundingUpserted = 0;
 
     for (let idx = 0; idx < uniqueSymbols.length; idx += 1) {
+      if (params.signal?.aborted) {
+        throw new Error('Sync aborted');
+      }
       const symbol = uniqueSymbols[idx];
       const warnings: string[] = [];
       let fetchedBars = 0;
@@ -408,25 +634,33 @@ export class LabDataService {
         segments.push([params.startTs, params.endTs]);
       }
 
-      for (const [segStart, segEnd] of segments) {
-        const count = await this.fetchKlineRange(
-          symbol,
-          params.timeframe,
-          segStart,
-          segEnd,
-          params.signal,
-          (barsSoFar) => {
-            params.onProgress?.({
-              symbol,
-              stage: 'KLINES',
-              fetchedBars: fetchedBars + barsSoFar,
-              fetchedFunding,
-              completedSymbols: idx,
-              totalSymbols: uniqueSymbols.length,
-            });
-          }
+      try {
+        for (const [segStart, segEnd] of segments) {
+          const count = await this.fetchKlineRange(
+            symbol,
+            params.timeframe,
+            segStart,
+            segEnd,
+            params.signal,
+            (barsSoFar) => {
+              params.onProgress?.({
+                symbol,
+                stage: 'KLINES',
+                fetchedBars: fetchedBars + barsSoFar,
+                fetchedFunding,
+                completedSymbols: idx,
+                totalSymbols: uniqueSymbols.length,
+              });
+            }
+          );
+          fetchedBars += count;
+        }
+      } catch (err) {
+        if (params.signal?.aborted) throw err;
+        if (!params.syncAllActiveLinearPerps) throw err;
+        warnings.push(
+          `Kline sync skipped for ${symbol}: ${err instanceof Error ? err.message : 'unknown error'}`
         );
-        fetchedBars += count;
       }
 
       if (params.includeFunding) {
@@ -455,6 +689,18 @@ export class LabDataService {
         }
       }
 
+      if (fetchedBars > 0 || skippedUpToDate) {
+        this.repo.upsertSymbolMetadataBatch([
+          {
+            symbol,
+            listingTime: listingTimeMap.get(symbol) ?? null,
+            status: 'ACTIVE',
+            source: 'BYBIT_PUBLIC',
+            updatedAt: Date.now(),
+          },
+        ]);
+      }
+
       totalBarsUpserted += fetchedBars;
       totalFundingUpserted += fetchedFunding;
       results.push({
@@ -478,6 +724,7 @@ export class LabDataService {
 
     return {
       symbols: results,
+      discoveredSymbols,
       totalBarsUpserted,
       totalFundingUpserted,
       durationMs: Date.now() - startedAt,
@@ -488,6 +735,9 @@ export class LabDataService {
     symbol: TradingSymbol;
     timeframe: Timeframe;
     csvText: string;
+    fundingCsvText?: string;
+    status?: LabSymbolStatus;
+    listingTime?: number | null;
   }): CsvImportResult {
     const byteLength = Buffer.byteLength(params.csvText, 'utf8');
     if (byteLength > MAX_CSV_BYTES) {
@@ -506,7 +756,7 @@ export class LabDataService {
 
     const rawHeaders = lines[0]
       .split(',')
-      .map((h) => h.trim().replace(/^"|"$/g, '').toLowerCase());
+      .map((h) => sanitizeCsvCell(h).toLowerCase());
 
     const findCol = (aliases: readonly string[]): number =>
       rawHeaders.findIndex((h) => aliases.includes(h));
@@ -540,7 +790,7 @@ export class LabDataService {
     let maxOpenTime = -Infinity;
 
     for (let i = 1; i < lines.length; i += 1) {
-      const cols = lines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+      const cols = lines[i].split(',').map(sanitizeCsvCell);
       const rawTs = cols[tsCol];
       if (!rawTs) {
         throw new Error(`Row ${i + 1}: missing timestamp`);
@@ -615,10 +865,33 @@ export class LabDataService {
       });
     }
 
+    if (params.fundingCsvText && params.fundingCsvText.trim().length > 0) {
+      const extraFunding = parseFundingCsvText(params.symbol, params.fundingCsvText);
+      fundingRates.push(...extraFunding);
+    }
+
     this.repo.upsertCandles(candles);
     if (fundingRates.length > 0) {
       this.repo.upsertFundingRates(fundingRates);
     }
+
+    const effectiveStatus: LabSymbolStatus = params.status ?? 'IMPORTED';
+    const effectiveListingTime =
+      params.listingTime !== undefined
+        ? params.listingTime
+        : Number.isFinite(minOpenTime)
+          ? minOpenTime
+          : null;
+
+    this.repo.upsertSymbolMetadataBatch([
+      {
+        symbol: params.symbol,
+        listingTime: effectiveListingTime,
+        status: effectiveStatus,
+        source: 'CSV_IMPORT',
+        updatedAt: Date.now(),
+      },
+    ]);
 
     return {
       symbol: params.symbol,
@@ -627,6 +900,77 @@ export class LabDataService {
       importedFundingRates: fundingRates.length,
       minOpenTime: Number.isFinite(minOpenTime) ? minOpenTime : null,
       maxOpenTime: Number.isFinite(maxOpenTime) ? maxOpenTime : null,
+      status: effectiveStatus,
+      listingTime: effectiveListingTime,
+    };
+  }
+
+  public importBulkToLab(input: LabBulkImportInput): BulkImportResult {
+    const results: BulkImportFileOutcome[] = [];
+    let importedCount = 0;
+    let failedCount = 0;
+    let totalBarsImported = 0;
+    let totalFundingImported = 0;
+
+    for (const file of input.files) {
+      const safeFilename = sanitizeImportFilename(file.filename);
+      const resolvedSymbol = file.symbol ?? inferSymbolFromFilename(safeFilename);
+      if (!resolvedSymbol) {
+        failedCount += 1;
+        results.push({
+          filename: safeFilename,
+          symbol: null,
+          ok: false,
+          importedBars: 0,
+          importedFundingRates: 0,
+          error: `Could not infer a valid *USDT symbol from "${safeFilename}"`,
+        });
+        continue;
+      }
+
+      const inferredDelisted = /delist|closed|inactive/i.test(safeFilename);
+      const effectiveStatus: LabSymbolStatus =
+        file.status ?? (inferredDelisted ? 'DELISTED' : input.defaultStatus);
+
+      try {
+        const res = this.importCsvToLab({
+          symbol: resolvedSymbol,
+          timeframe: file.timeframe ?? input.defaultTimeframe,
+          csvText: file.csvText,
+          fundingCsvText: file.fundingCsvText,
+          status: effectiveStatus,
+          listingTime: file.listingTime,
+        });
+        importedCount += 1;
+        totalBarsImported += res.importedBars;
+        totalFundingImported += res.importedFundingRates;
+        results.push({
+          filename: safeFilename,
+          symbol: resolvedSymbol,
+          ok: true,
+          importedBars: res.importedBars,
+          importedFundingRates: res.importedFundingRates,
+          status: res.status,
+        });
+      } catch (err) {
+        failedCount += 1;
+        results.push({
+          filename: safeFilename,
+          symbol: resolvedSymbol,
+          ok: false,
+          importedBars: 0,
+          importedFundingRates: 0,
+          error: err instanceof Error ? err.message : 'Bulk CSV import failed',
+        });
+      }
+    }
+
+    return {
+      importedCount,
+      failedCount,
+      totalBarsImported,
+      totalFundingImported,
+      results,
     };
   }
 }

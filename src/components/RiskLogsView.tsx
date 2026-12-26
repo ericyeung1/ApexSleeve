@@ -29,6 +29,7 @@ import {
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { downloadCsv } from '../utils/csvExport';
 import { formatDateTime, formatPrice, formatShortTime, formatUsdt } from '../utils/format';
+import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
 
 interface RiskLogsViewProps {
   state: DashboardState;
@@ -124,6 +125,17 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
     setMaxGrossLeverageCap(config.maxGrossLeverageCap);
     setDiscordWebhookUrl(config.discordWebhookUrl);
   }, [config]);
+
+  const alertSymbolOptions = useMemo<TradingSymbol[]>(() => {
+    return collectStrategyDrivenSymbols(
+      config.tradingSymbols,
+      state.sleeves.map((s) => s.symbol),
+      positions.map((p) => p.symbol),
+      state.recentTrades.map((t) => t.symbol),
+      Object.keys(tickers),
+      SUPPORTED_TRADING_SYMBOLS
+    );
+  }, [config.tradingSymbols, state.sleeves, positions, state.recentTrades, tickers]);
 
   const filteredLogs = useMemo(() => {
     if (logLevelFilter === 'ALL') return recentLogs;
@@ -781,7 +793,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 onChange={(e) => setAlertSymbol(e.target.value as TradingSymbol)}
                 className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
               >
-                {SUPPORTED_TRADING_SYMBOLS.map((sym) => (
+                {alertSymbolOptions.map((sym) => (
                   <option key={sym} value={sym}>
                     {sym}
                   </option>

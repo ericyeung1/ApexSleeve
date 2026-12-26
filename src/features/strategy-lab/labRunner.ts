@@ -68,6 +68,8 @@ export interface LabRunnerInput {
   customSpec?: StrategySpec | null;
   /** Optional instrument metadata overrides. */
   instruments?: Partial<Record<TradingSymbol, InstrumentInfo>>;
+  /** Optional listing timestamp (ms) per symbol from instrument metadata or bulk import. */
+  listingTimeBySymbol?: Partial<Record<TradingSymbol, number>>;
   /** Cooperative cancellation signal. */
   abortSignal?: AbortSignal;
   /** Progress callback emitted periodically during simulation. */
@@ -268,6 +270,33 @@ export function buildFrozenRunStrategySpec(params: {
     candidate = {
       ...customSpec,
       schemaVersion: STRATEGY_SPEC_SCHEMA_VERSION,
+      rules: {
+        ...customSpec.rules,
+        filters: {
+          ...customSpec.rules.filters,
+          ...(config.reentryLockoutAfterStop !== undefined
+            ? { reentryLockoutAfterStop: config.reentryLockoutAfterStop }
+            : {}),
+        },
+      },
+      backtestDefaults: {
+        ...(customSpec.backtestDefaults ?? {}),
+        initialEquityUsdt: config.initialEquity,
+        feeBpsMaker: config.feeBpsMaker,
+        feeBpsTaker: config.feeBpsTaker,
+        slippageBps: config.slippageBps,
+        includeFunding: config.includeFunding,
+        ...(config.stopLossSlippageBps !== undefined
+          ? { stopLossSlippageBps: config.stopLossSlippageBps }
+          : {}),
+        ...(config.exitFillTiming !== undefined ? { exitFillTiming: config.exitFillTiming } : {}),
+        ...(config.startTs !== null
+          ? { startDate: new Date(config.startTs).toISOString().slice(0, 10) }
+          : {}),
+        ...(config.endTs !== null
+          ? { endDate: new Date(config.endTs).toISOString().slice(0, 10) }
+          : {}),
+      },
       backtestRef,
     };
   } else {
@@ -639,15 +668,24 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   const effectiveCooldownBars = compiledCustom
     ? Math.max(config.cooldownBars, compiledCustom.spec.rules.filters.cooldownBarsAfterStop)
     : config.cooldownBars;
-  const effectiveReentryLockout = compiledCustom
-    ? (compiledCustom.spec.rules.filters.reentryLockoutAfterStop ?? true)
-    : true;
-  const effectiveSlSlipFrac =
-    compiledCustom?.spec.backtestDefaults?.stopLossSlippageBps !== undefined
-      ? compiledCustom.spec.backtestDefaults.stopLossSlippageBps / 10_000
-      : config.slippageBps / 10_000;
+  const effectiveReentryLockout =
+    config.reentryLockoutAfterStop !== undefined
+      ? config.reentryLockoutAfterStop
+      : compiledCustom
+        ? (compiledCustom.spec.rules.filters.reentryLockoutAfterStop ?? true)
+        : true;
+  const effectiveStopLossSlippageBps =
+    config.stopLossSlippageBps !== undefined
+      ? config.stopLossSlippageBps
+      : compiledCustom?.spec.backtestDefaults?.stopLossSlippageBps !== undefined
+        ? compiledCustom.spec.backtestDefaults.stopLossSlippageBps
+        : config.slippageBps;
+  const effectiveSlSlipFrac = effectiveStopLossSlippageBps / 10_000;
   const effectiveExitFillTiming =
-    compiledCustom?.spec.backtestDefaults?.exitFillTiming ?? 'NEXT_BAR_OPEN';
+    config.exitFillTiming ??
+    compiledCustom?.spec.backtestDefaults?.exitFillTiming ??
+    'NEXT_BAR_OPEN';
+  const effectiveShortCompoundingMode = config.shortCompoundingMode ?? 'MTM_EQUITY';
   const spotOverlay =
     compiledCustom?.spec.spotCollateralOverlay?.enabled
       ? compiledCustom.spec.spotCollateralOverlay
@@ -788,10 +826,16 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   let spotCollateralRebalances = 0;
   let usdtBorrowInterestUsdt = 0;
   let lastSpotRebalanceTs: number | null = timeline[0];
+  let rebalanceFrozenBaseEquity = config.initialEquity;
+  let perpPnlSinceRebalance = 0;
+  let minEffectiveCollateralRatio = Infinity;
+  let collateralBlockedEntries = 0;
   const SPOT_BORROW_APR =
     spotOverlay?.usdtBorrowAprPct !== undefined
       ? spotOverlay.usdtBorrowAprPct / 100
       : 0.08; // Conservative 8% APR default on negative USDT borrow balance
+  const effectiveBtcHaircutPct = spotOverlay ? (spotOverlay.btcHaircutPct ?? 5) : 0;
+  const effectiveBtcHaircutFrac = Math.max(0, Math.min(0.95, effectiveBtcHaircutPct / 100));
   const effectiveSpotFeeBps = spotOverlay?.spotFeeBps ?? config.feeBpsTaker;
 
   if (spotOverlay) {
@@ -841,6 +885,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     };
 
   const applyRealizedDelta = (delta: number): void => {
+    perpPnlSinceRebalance += delta;
     if (spotOverlay) {
       usdtCashBalance += delta;
     } else {
@@ -857,6 +902,24 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       ? spotBtcQty * getSpotOverlayPrice(barTs, priceField) + usdtCashBalance
       : realizedEquity;
     return computeMarkToMarketEquity(baseEq, openPositions, lastKnownPrice, overridePrice);
+  };
+
+  const getEffectiveCollateralEquity = (
+    barTs: number,
+    priceField: 'open' | 'close',
+    overridePrice?: (symbol: TradingSymbol) => number | null
+  ): number => {
+    if (!spotOverlay) {
+      return getCurrentMtmEquity(barTs, priceField, overridePrice);
+    }
+    const btcValHaircut =
+      spotBtcQty * getSpotOverlayPrice(barTs, priceField) * (1 - effectiveBtcHaircutFrac);
+    return computeMarkToMarketEquity(
+      btcValHaircut + usdtCashBalance,
+      openPositions,
+      lastKnownPrice,
+      overridePrice
+    );
   };
 
   const closePosition = (
@@ -1040,6 +1103,8 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
           totalFeesUsdt += plan.feeUsdt;
           spotCollateralRebalances += 1;
         }
+        rebalanceFrozenBaseEquity = getCurrentMtmEquity(barOpenTime, 'open');
+        perpPnlSinceRebalance = 0;
         lastSpotRebalanceTs = barOpenTime;
       }
     }
@@ -1097,15 +1162,27 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         tickSize: instrument.tickSize,
       });
 
-      const currentMtmEq = getCurrentMtmEquity(barOpenTime, 'open', (sym) => {
+      const openOverride = (sym: TradingSymbol) => {
         const sIdx = openTimeToIdxBySymbol.get(sym)?.get(barOpenTime);
         return sIdx !== undefined ? closedBySymbol.get(sym)![sIdx].open : null;
-      });
+      };
+      const currentMtmEq = getCurrentMtmEquity(barOpenTime, 'open', openOverride);
       if (currentMtmEq <= 0) continue;
 
+      const effectiveCollateralEq = getEffectiveCollateralEquity(barOpenTime, 'open', openOverride);
+      if (spotOverlay && effectiveCollateralEq <= 0) {
+        collateralBlockedEntries += 1;
+        continue;
+      }
+
+      const sizingEquityBasis =
+        effectiveShortCompoundingMode === 'SLEEVE_REBALANCE_FROZEN' && spotOverlay
+          ? Math.max(1, rebalanceFrozenBaseEquity + perpPnlSinceRebalance)
+          : currentMtmEq;
+
       const sleeveEquity = sleeve.isPortfolioSized
-        ? currentMtmEq
-        : currentMtmEq * sleeve.allocationWeight;
+        ? sizingEquityBasis
+        : sizingEquityBasis * sleeve.allocationWeight;
 
       const sizing = calculatePositionSize({
         sleeveEquity,
@@ -1116,7 +1193,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         instrument,
         isolatedMarginCapPct: effectiveIsolatedCapPct,
         combinedPlannedSlCapPct: effectiveCombinedSlCapPct,
-        totalAccountEquity: currentMtmEq,
+        totalAccountEquity: sizingEquityBasis,
         sizingMode: effectiveSizingMode,
         slotNotionalPct: effectiveSlotNotionalPct,
       });
@@ -1129,13 +1206,18 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         currentGrossNotional += p.qty * refPrice;
       }
 
+      // When Spot BTC collateral overlay is active, enforce UTA gross leverage against haircut-adjusted collateral
+      const grossCapEquityBasis = spotOverlay ? effectiveCollateralEq : currentMtmEq;
       const grossCheck = checkGrossLeverageCap(
-        currentMtmEq,
+        grossCapEquityBasis,
         currentGrossNotional,
         sizing.notionalUsdt,
         effectiveMaxGrossLev
       );
-      if (!grossCheck.allowed) continue;
+      if (!grossCheck.allowed) {
+        if (spotOverlay) collateralBlockedEntries += 1;
+        continue;
+      }
 
       const entryFeeUsdt = sizing.notionalUsdt * entryFeeRate;
       applyRealizedDelta(-entryFeeUsdt);
@@ -1373,6 +1455,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
                 ? 12
                 : 24;
       const ranked: Array<{ symbol: TradingSymbol; ret24h: number }> = [];
+      const timelineStartTs = timeline[0];
       for (const sleeve of sleeveDefs) {
         const sIdx = openTimeToIdxBySymbol.get(sleeve.symbol)?.get(barOpenTime);
         if (sIdx === undefined || sIdx < barsPer24h) continue;
@@ -1380,7 +1463,15 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         const curBar = series[sIdx];
         const prevBar = series[sIdx - barsPer24h];
         if (!prevBar || prevBar.close <= 0 || curBar.close <= 0) continue;
-        if (minAgeMs > 0 && curBar.openTime - series[0].openTime < minAgeMs) continue;
+        if (minAgeMs > 0) {
+          const explicitListingTime = input.listingTimeBySymbol?.[sleeve.symbol];
+          if (explicitListingTime !== undefined && explicitListingTime > 0) {
+            if (curBar.openTime - explicitListingTime < minAgeMs) continue;
+          } else if (series[0].openTime > timelineStartTs + 2 * tfMs) {
+            // Only fall back to first-bar age when the coin appeared mid-window (avoid false skips on sliced windows)
+            if (curBar.openTime - series[0].openTime < minAgeMs) continue;
+          }
+        }
         if (minQv > 0 && curBar.volume * curBar.close < minQv) continue;
         const ret24h = (curBar.close - prevBar.close) / prevBar.close;
         if (Number.isFinite(ret24h)) {
@@ -1549,9 +1640,16 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     }
 
     // ------------------------------------------------------------------
-    // Step E: Mark-to-market equity, drawdown, returns, yearly bucket
+    // Step E: Mark-to-market equity, collateral ratio, drawdown, returns, yearly bucket
     // ------------------------------------------------------------------
     const mtmEquity = getCurrentMtmEquity(barOpenTime, 'close');
+    if (spotOverlay && mtmEquity > 0) {
+      const effColl = getEffectiveCollateralEquity(barOpenTime, 'close');
+      const collRatio = effColl / mtmEquity;
+      if (Number.isFinite(collRatio) && collRatio < minEffectiveCollateralRatio) {
+        minEffectiveCollateralRatio = collRatio;
+      }
+    }
     if (mtmEquity > peakEquity) {
       peakEquity = mtmEquity;
     }
@@ -1693,6 +1791,31 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   const clampFinite = (val: number, fallback: number = 0): number =>
     Number.isFinite(val) ? Number(val.toFixed(2)) : fallback;
 
+  const parityNotes: string[] = [];
+  if (spotOverlay) {
+    parityNotes.push(
+      `UTA BTC collateral haircut ${effectiveBtcHaircutPct.toFixed(1)}% applied to margin capacity${
+        collateralBlockedEntries > 0 ? ` (${collateralBlockedEntries} entries gated by collateral cap)` : ''
+      }.`
+    );
+    parityNotes.push(
+      effectiveShortCompoundingMode === 'SLEEVE_REBALANCE_FROZEN'
+        ? 'Short-leg sizing compounds from rebalance-frozen sleeve equity + short PnL between rebalance dates.'
+        : 'Short-leg sizing scales from live mark-to-market total equity (BTC spot + USDT cash + unrealized PnL).'
+    );
+  }
+  if (effectiveExitFillTiming === 'SAME_BAR_CLOSE') {
+    parityNotes.push('Time/funding/signal exits fill at bar close (SAME_BAR_CLOSE) with configured slippage.');
+  }
+  if (
+    compiledCustom?.spec.universe.symbolMode === 'DYNAMIC_TOP_N' &&
+    sleeveDefs.length < 50
+  ) {
+    parityNotes.push(
+      `Mechanics test only: DYNAMIC_TOP_N ran across ${sleeveDefs.length} synced symbol(s) (< 50). Sync full exchange or bulk-import delisted history for full-universe parity.`
+    );
+  }
+
   const metrics: LabRunMetrics = {
     finalEquity: clampFinite(finalEquity, config.initialEquity),
     retPct: clampFinite(retPct),
@@ -1716,8 +1839,14 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
           spotCollateralRebalances,
           spotBtcQtyFinal: Number(spotBtcQty.toFixed(6)),
           usdtBorrowInterestUsdt: clampFinite(usdtBorrowInterestUsdt),
+          minEffectiveCollateralRatio: Number.isFinite(minEffectiveCollateralRatio)
+            ? Number(minEffectiveCollateralRatio.toFixed(4))
+            : null,
+          effectiveBtcHaircutPct: Number(effectiveBtcHaircutPct.toFixed(2)),
         }
       : {}),
+    shortCompoundingMode: effectiveShortCompoundingMode,
+    ...(parityNotes.length > 0 ? { parityNotes } : {}),
     yearlyRetPct,
   };
 

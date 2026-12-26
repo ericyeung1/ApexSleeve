@@ -6,6 +6,53 @@ import type {
   LabRunDetail,
 } from '../../shared/schemas/trading';
 
+interface ParsedFrozenSpec {
+  universe?: {
+    symbolMode?: string;
+    symbols?: string[];
+    rankBy?: string;
+    topN?: number | null;
+    timeframe?: string;
+    benchmarkSymbol?: string;
+    maxConcurrentPositions?: number;
+  };
+  risk?: {
+    sizingMode?: string;
+    slotNotionalPct?: number | null;
+    riskPerTradePct?: number;
+    marginMode?: string;
+    isolatedMarginCapPct?: number | null;
+    maxLeverage?: number;
+    maxGrossLeverageCap?: number;
+    slMode?: string;
+    slFixedPct?: number | null;
+    slAtrMultiplier?: number;
+    slMinPct?: number;
+    slMaxPct?: number;
+    tpRMultiple?: number | null;
+    trailingStop?: string;
+    maxHoldBars?: number | null;
+    orderMode?: string;
+  };
+  rules?: {
+    filters?: {
+      cooldownBarsAfterStop?: number;
+      reentryLockoutAfterStop?: boolean;
+      minFunding24hSkipEntry?: number | null;
+      minFunding24hForceExit?: number | null;
+    };
+  };
+  spotCollateralOverlay?: {
+    enabled?: boolean;
+    symbol?: string;
+    targetWeight?: number;
+    rebalanceFreq?: string;
+    usdtBorrowAprPct?: number;
+    btcHaircutPct?: number;
+    spotFeeBps?: number;
+  };
+}
+
 interface StrategyLabDeployModalProps {
   open: boolean;
   run: LabRunDetail | null;
@@ -61,10 +108,58 @@ export const StrategyLabDeployModal: React.FC<StrategyLabDeployModalProps> = ({
       currentConfig.preset === targetAccount.preset &&
       currentConfig.orderMode === targetAccount.orderMode;
 
+    let parsedSpec: ParsedFrozenSpec | null = null;
+    if (run.strategySpecJson) {
+      try {
+        parsedSpec = JSON.parse(run.strategySpecJson) as ParsedFrozenSpec;
+      } catch {
+        parsedSpec = null;
+      }
+    }
+
     const labStrategyLabel =
       run.sourceType === 'CUSTOM_SPEC'
         ? `CUSTOM_STRATEGY (${run.strategyId ?? run.name})`
         : (run.preset ?? 'D34_ST34_ISO1Pct');
+
+    const universeLabel =
+      parsedSpec?.universe?.symbolMode === 'DYNAMIC_TOP_N'
+        ? `DYNAMIC_TOP_N · Top ${parsedSpec.universe.topN ?? 10} (${parsedSpec.universe.rankBy ?? 'LOSER_RET_24H'})`
+        : `FIXED · ${(parsedSpec?.universe?.symbols?.length ?? cfg.symbols.length)} pair(s)`;
+
+    const sizingLabel =
+      parsedSpec?.risk?.sizingMode === 'FIXED_NOTIONAL_PCT'
+        ? `Fixed Slot ${parsedSpec.risk.slotNotionalPct ?? 10}% equity`
+        : `Risk ${parsedSpec?.risk?.riskPerTradePct ?? cfg.riskPerTradePct}% / trade`;
+
+    const slLabel =
+      parsedSpec?.risk?.slMode === 'FIXED_PCT'
+        ? `Fixed ${parsedSpec.risk.slFixedPct ?? 20}% (clamp ${parsedSpec.risk.slMinPct ?? cfg.slMinDistancePct}%–${parsedSpec.risk.slMaxPct ?? cfg.slMaxDistancePct}%)`
+        : `${parsedSpec?.risk?.slAtrMultiplier ?? cfg.slAtrMultiplier}x ATR (${parsedSpec?.risk?.slMinPct ?? cfg.slMinDistancePct}%–${parsedSpec?.risk?.slMaxPct ?? cfg.slMaxDistancePct}%)`;
+
+    const tpLabel =
+      parsedSpec?.risk?.trailingStop === 'ATR' || cfg.useTrailingAtrStop
+        ? `Trailing ${cfg.trailingAtrMultiplier}x ATR`
+        : (parsedSpec?.risk?.tpRMultiple ?? cfg.tpRMultiple) !== null
+          ? `Fixed ${parsedSpec?.risk?.tpRMultiple ?? cfg.tpRMultiple}R`
+          : 'Signal Exit Only';
+
+    const exitsExtra = [
+      parsedSpec?.risk?.maxHoldBars ? `TimeStop ${parsedSpec.risk.maxHoldBars} bars` : null,
+      parsedSpec?.rules?.filters?.minFunding24hForceExit !== null &&
+      parsedSpec?.rules?.filters?.minFunding24hForceExit !== undefined
+        ? `FundingExit ${parsedSpec.rules.filters.minFunding24hForceExit}`
+        : null,
+      `Cooldown ${parsedSpec?.rules?.filters?.cooldownBarsAfterStop ?? cfg.cooldownBars} bars`,
+      `Lockout ${parsedSpec?.rules?.filters?.reentryLockoutAfterStop === false ? 'OFF' : 'ON'}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const overlay = parsedSpec?.spotCollateralOverlay;
+    const overlayLabel = overlay?.enabled
+      ? `${Math.round((overlay.targetWeight ?? 1) * 100)}% ${overlay.symbol ?? 'BTCUSDT'} (${overlay.rebalanceFreq ?? 'QUARTERLY'} · ${overlay.usdtBorrowAprPct ?? 12}% APR · ${overlay.btcHaircutPct ?? 5}% haircut · ${overlay.spotFeeBps ?? 10} bps)`
+      : 'Disabled';
 
     const rows: DiffRow[] = [
       {
@@ -74,65 +169,61 @@ export const StrategyLabDeployModal: React.FC<StrategyLabDeployModalProps> = ({
         changed: targetAccount.preset !== (run.sourceType === 'CUSTOM_SPEC' ? 'CUSTOM_STRATEGY' : (run.preset ?? '')),
       },
       {
-        label: 'Timeframe',
+        label: 'Universe & Scanner',
+        liveValue: isTargetCurrent ? `${currentConfig.tradingSymbols.length} tracked pair(s)` : 'Account default',
+        labValue: `${universeLabel} · BM ${parsedSpec?.universe?.benchmarkSymbol ?? cfg.benchmarkSymbol}`,
+        changed: true,
+      },
+      {
+        label: 'Timeframe / Slots',
         liveValue: isTargetCurrent ? currentConfig.btcTimeframeOverride : 'Account default',
-        labValue: cfg.timeframe,
+        labValue: `${parsedSpec?.universe?.timeframe ?? cfg.timeframe} · max ${parsedSpec?.universe?.maxConcurrentPositions ?? cfg.maxConcurrentPositions} pos`,
         changed: isTargetCurrent ? currentConfig.btcTimeframeOverride !== cfg.timeframe : true,
       },
       {
-        label: 'Order Mode',
-        liveValue: targetAccount.orderMode,
-        labValue: cfg.orderMode,
-        changed: targetAccount.orderMode !== cfg.orderMode,
-      },
-      {
-        label: 'Risk / Trade (%)',
-        liveValue: isTargetCurrent ? `${currentConfig.riskPerTradePct}%` : targetAccount.riskProfile,
-        labValue: `${cfg.riskPerTradePct}%`,
-        changed: isTargetCurrent ? currentConfig.riskPerTradePct !== cfg.riskPerTradePct : true,
+        label: 'Sizing & Margin',
+        liveValue: isTargetCurrent ? `${currentConfig.riskPerTradePct}% risk` : targetAccount.riskProfile,
+        labValue: `${sizingLabel} · ${parsedSpec?.risk?.marginMode ?? (cfg.isolatedMarginCapPct !== null ? 'ISOLATED' : 'CROSS')}${
+          (parsedSpec?.risk?.isolatedMarginCapPct ?? cfg.isolatedMarginCapPct) !== null &&
+          parsedSpec?.risk?.marginMode !== 'CROSS'
+            ? ` (${parsedSpec?.risk?.isolatedMarginCapPct ?? cfg.isolatedMarginCapPct}%)`
+            : ''
+        }`,
+        changed: true,
       },
       {
         label: 'Max Leverage / Gross Cap',
         liveValue: isTargetCurrent
           ? `${currentConfig.maxLeverage}x / ${currentConfig.maxGrossLeverageCap}x`
           : 'Account default',
-        labValue: `${cfg.maxLeverage}x / ${cfg.maxGrossLeverageCap}x`,
-        changed: isTargetCurrent
-          ? currentConfig.maxLeverage !== cfg.maxLeverage ||
-            currentConfig.maxGrossLeverageCap !== cfg.maxGrossLeverageCap
-          : true,
-      },
-      {
-        label: 'Stop-Loss (ATR / Clamp)',
-        liveValue: isTargetCurrent
-          ? `${currentConfig.slAtrMultiplier}x (${currentConfig.slMinDistancePct}%–${currentConfig.slMaxDistancePct}%)`
-          : 'Account default',
-        labValue: `${cfg.slAtrMultiplier}x (${cfg.slMinDistancePct}%–${cfg.slMaxDistancePct}%)`,
-        changed: isTargetCurrent
-          ? currentConfig.slAtrMultiplier !== cfg.slAtrMultiplier ||
-            currentConfig.slMinDistancePct !== cfg.slMinDistancePct ||
-            currentConfig.slMaxDistancePct !== cfg.slMaxDistancePct
-          : true,
-      },
-      {
-        label: 'Take-Profit / Trailing',
-        liveValue: isTargetCurrent
-          ? currentConfig.useTrailingAtrStop
-            ? `Trailing ${currentConfig.trailingAtrMultiplier}x ATR`
-            : `Fixed ${currentConfig.tpRMultiple}R`
-          : 'Account default',
-        labValue: cfg.useTrailingAtrStop
-          ? `Trailing ${cfg.trailingAtrMultiplier}x ATR`
-          : cfg.tpRMultiple !== null
-            ? `Fixed ${cfg.tpRMultiple}R`
-            : 'Signal Exit Only',
+        labValue: `${parsedSpec?.risk?.maxLeverage ?? cfg.maxLeverage}x / ${parsedSpec?.risk?.maxGrossLeverageCap ?? cfg.maxGrossLeverageCap}x`,
         changed: true,
       },
       {
-        label: 'Isolated Margin Cap',
-        liveValue: targetAccount.preset === 'D34_ST34_ISO1Pct' ? '1.0% equity' : 'Cross / Unbounded',
-        labValue: cfg.isolatedMarginCapPct !== null ? `${cfg.isolatedMarginCapPct}% equity` : 'Cross / Unbounded',
+        label: 'Order Mode',
+        liveValue: targetAccount.orderMode,
+        labValue: parsedSpec?.risk?.orderMode ?? cfg.orderMode,
+        changed: targetAccount.orderMode !== (parsedSpec?.risk?.orderMode ?? cfg.orderMode),
+      },
+      {
+        label: 'Stops & Targets',
+        liveValue: isTargetCurrent
+          ? `${currentConfig.slAtrMultiplier}x ATR / ${currentConfig.tpRMultiple}R`
+          : 'Account default',
+        labValue: `${slLabel} · ${tpLabel}`,
         changed: true,
+      },
+      {
+        label: 'Exits, Funding & Lockout',
+        liveValue: 'Account defaults',
+        labValue: exitsExtra,
+        changed: true,
+      },
+      {
+        label: 'Spot Collateral Overlay (UTA)',
+        liveValue: 'None / Current',
+        labValue: overlayLabel,
+        changed: Boolean(overlay?.enabled),
       },
     ];
     return rows;

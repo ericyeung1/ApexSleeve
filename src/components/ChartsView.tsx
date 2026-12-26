@@ -12,14 +12,31 @@ import {
 } from 'lightweight-charts';
 import {
   DEFAULT_TRADING_SYMBOLS,
-  SUPPORTED_TRADING_SYMBOLS,
   type ChartPayload,
   type DashboardState,
   type Timeframe,
   type TradingSymbol,
 } from '../../shared/schemas/trading';
 import { formatPrice, getChartPalette } from '../utils/format';
+import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
 import { ErrorRetryBanner } from './StateViews';
+
+const CHART_TIMEFRAMES: readonly Timeframe[] = ['1H', '2H', '4H', '12H', '1D'];
+
+function timeframeToSeconds(tf: Timeframe): number {
+  switch (tf) {
+    case '1H':
+      return 3600;
+    case '2H':
+      return 7200;
+    case '4H':
+      return 14400;
+    case '12H':
+      return 43200;
+    case '1D':
+      return 86400;
+  }
+}
 
 function getSymbolChartPrecision(symbol: TradingSymbol): { precision: number; minMove: number } {
   if (symbol === 'DOGEUSDT') return { precision: 5, minMove: 0.00001 };
@@ -42,14 +59,19 @@ interface ChartsViewProps {
 
 export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
   const availableSymbols = useMemo<TradingSymbol[]>(() => {
-    const set = new Set<TradingSymbol>(state.config.tradingSymbols ?? DEFAULT_TRADING_SYMBOLS);
-    for (const s of state.sleeves) set.add(s.symbol);
-    for (const p of state.positions) set.add(p.symbol);
-    return SUPPORTED_TRADING_SYMBOLS.filter((sym) => set.has(sym));
-  }, [state.config.tradingSymbols, state.sleeves, state.positions]);
+    const collected = collectStrategyDrivenSymbols(
+      state.config.tradingSymbols,
+      state.sleeves.map((s) => s.symbol),
+      state.positions.map((p) => p.symbol),
+      state.recentTrades.map((t) => t.symbol)
+    );
+    return collected.length > 0 ? collected : [...DEFAULT_TRADING_SYMBOLS];
+  }, [state.config.tradingSymbols, state.sleeves, state.positions, state.recentTrades]);
 
   const [symbol, setSymbol] = useState<TradingSymbol>(availableSymbols[0] ?? 'BTCUSDT');
-  const [timeframe, setTimeframe] = useState<Timeframe>(state.config.btcTimeframeOverride);
+  const [timeframe, setTimeframe] = useState<Timeframe>(
+    state.sleeves[0]?.timeframe ?? state.config.btcTimeframeOverride ?? '4H'
+  );
   const [payload, setPayload] = useState<ChartPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +89,16 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
     }
   }, [availableSymbols, symbol]);
 
-  const effectiveTf: Timeframe = symbol === 'BTCUSDT' ? timeframe : '4H';
+  useEffect(() => {
+    const matchingSleeve = state.sleeves.find((s) => s.symbol === symbol);
+    if (matchingSleeve) {
+      setTimeframe(matchingSleeve.timeframe);
+    } else if (state.config.btcTimeframeOverride) {
+      setTimeframe(state.config.btcTimeframeOverride);
+    }
+  }, [symbol, state.sleeves, state.config.btcTimeframeOverride]);
+
+  const effectiveTf: Timeframe = timeframe;
 
   const loadChart = useCallback(async () => {
     setLoading(true);
@@ -270,7 +301,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
     // Historical Trade Entry/Exit Markers
     const candleTimes = new Set(candleData.map((c) => c.time));
     const snapTime = (ms: number): UTCTimestamp => {
-      const intervalSec = effectiveTf === '12H' ? 43200 : 14400;
+      const intervalSec = timeframeToSeconds(effectiveTf);
       const bucket = (Math.floor(ms / 1000 / intervalSec) * intervalSec) as UTCTimestamp;
       if (candleTimes.has(bucket)) return bucket;
       return candleData[candleData.length - 1].time;
@@ -305,43 +336,56 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
     <div className="space-y-4">
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          {/* Symbol Tabs */}
+          {/* Symbol Tabs / Selector + Timeframe */}
           <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Chart symbol">
-            {availableSymbols.map((sym) => (
-              <button
-                key={sym}
-                type="button"
-                role="tab"
-                aria-selected={symbol === sym}
-                onClick={() => setSymbol(sym)}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold font-mono transition-colors min-h-[40px] whitespace-nowrap ${
-                  symbol === sym
-                    ? 'bg-accent-primary text-text-primary'
-                    : 'border border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
-                }`}
+            {availableSymbols.length <= 16 ? (
+              availableSymbols.map((sym) => (
+                <button
+                  key={sym}
+                  type="button"
+                  role="tab"
+                  aria-selected={symbol === sym}
+                  onClick={() => setSymbol(sym)}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold font-mono transition-colors min-h-[40px] whitespace-nowrap ${
+                    symbol === sym
+                      ? 'bg-accent-primary text-text-primary'
+                      : 'border border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
+                  }`}
+                >
+                  {sym.replace('USDT', '')}
+                </button>
+              ))
+            ) : (
+              <select
+                aria-label="Select chart symbol"
+                value={symbol}
+                onChange={(e) => setSymbol(e.target.value as TradingSymbol)}
+                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono font-semibold text-text-primary min-h-[40px]"
               >
-                {sym.replace('USDT', '')}
-              </button>
-            ))}
-
-            {symbol === 'BTCUSDT' && (
-              <div className="flex items-center gap-1 ml-1 pl-2 border-l border-border-subtle">
-                {(['4H', '12H'] as Timeframe[]).map((tf) => (
-                  <button
-                    key={tf}
-                    type="button"
-                    onClick={() => setTimeframe(tf)}
-                    className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors min-h-[40px] ${
-                      timeframe === tf
-                        ? 'bg-surface-hover text-text-primary border border-border-strong'
-                        : 'text-text-muted hover:text-text-primary'
-                    }`}
-                  >
-                    {tf}
-                  </button>
+                {availableSymbols.map((sym) => (
+                  <option key={sym} value={sym}>
+                    {sym}
+                  </option>
                 ))}
-              </div>
+              </select>
             )}
+
+            <div className="flex items-center gap-1 ml-1 pl-2 border-l border-border-subtle">
+              {CHART_TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => setTimeframe(tf)}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors min-h-[40px] ${
+                    timeframe === tf
+                      ? 'bg-surface-hover text-text-primary border border-border-strong'
+                      : 'text-text-muted hover:text-text-primary'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Overlay toggles */}

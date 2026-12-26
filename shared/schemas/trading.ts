@@ -156,7 +156,7 @@ export const BotConfigSchema = z.object({
   tradingSymbols: z
     .array(SymbolSchema)
     .min(1)
-    .max(200)
+    .max(1500)
     .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
   activeCustomStrategyId: z.string().nullable().optional(),
 });
@@ -169,7 +169,7 @@ export const UpdateBotConfigInputSchema = BotConfigSchema.partial()
     lastRebalanceAt: true,
   })
   .extend({
-    tradingSymbols: z.array(SymbolSchema).min(1).max(200).optional(),
+    tradingSymbols: z.array(SymbolSchema).min(1).max(1500).optional(),
     activeCustomStrategyId: z.string().nullable().optional(),
     disableDrawdownAutoFlatten: z.boolean().optional(),
   });
@@ -990,16 +990,33 @@ export const LabExitReasonSchema = z.enum([
 ]);
 export type LabExitReason = z.infer<typeof LabExitReasonSchema>;
 
+export const LabUniverseModeSchema = z.enum([
+  'SELECTED',
+  'ALL_SYNCED',
+  'DYNAMIC_EXCHANGE_WIDE',
+]);
+export type LabUniverseMode = z.infer<typeof LabUniverseModeSchema>;
+
+export const LabShortCompoundingModeSchema = z.enum([
+  'MTM_EQUITY',
+  'SLEEVE_REBALANCE_FROZEN',
+]);
+export type LabShortCompoundingMode = z.infer<typeof LabShortCompoundingModeSchema>;
+
+export const LabSymbolStatusSchema = z.enum(['ACTIVE', 'DELISTED', 'IMPORTED']);
+export type LabSymbolStatus = z.infer<typeof LabSymbolStatusSchema>;
+
 export const LabRunConfigSchema = z.object({
   name: z.string().trim().min(1).max(120).default('Strategy Lab Run'),
   sourceType: LabRunSourceTypeSchema.default('PRESET'),
   preset: PresetNameSchema.nullable().default('D34_ST34_ISO1Pct'),
   strategyId: z.string().trim().max(80).nullable().default(null),
   inlineSpecJson: z.string().max(256 * 1024).nullable().optional(),
+  universeMode: LabUniverseModeSchema.optional(),
   symbols: z
     .array(SymbolSchema)
-    .min(1)
-    .max(200)
+    .min(0)
+    .max(1500)
     .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
   benchmarkSymbol: SymbolSchema.default('BTCUSDT'),
   timeframe: TimeframeSchema.default('4H'),
@@ -1009,6 +1026,10 @@ export const LabRunConfigSchema = z.object({
   feeBpsTaker: z.coerce.number().min(0).max(100).default(5.5),
   feeBpsMaker: z.coerce.number().min(0).max(100).default(2.0),
   slippageBps: z.coerce.number().min(0).max(100).default(2.0),
+  stopLossSlippageBps: z.coerce.number().min(0).max(2000).optional(),
+  exitFillTiming: z.enum(['SAME_BAR_CLOSE', 'NEXT_BAR_OPEN']).optional(),
+  shortCompoundingMode: LabShortCompoundingModeSchema.optional(),
+  reentryLockoutAfterStop: z.boolean().optional(),
   includeFunding: z.boolean().default(true),
   isolatedMarginCapPct: z.coerce.number().min(0.1).max(100).nullable().default(1.0),
   maxConcurrentPositions: z.coerce.number().int().min(1).max(50).default(4),
@@ -1048,6 +1069,10 @@ export const LabRunMetricsSchema = z.object({
   spotCollateralRebalances: z.number().int().optional(),
   spotBtcQtyFinal: z.number().nonnegative().optional(),
   usdtBorrowInterestUsdt: z.number().nonnegative().optional(),
+  minEffectiveCollateralRatio: z.number().nullable().optional(),
+  effectiveBtcHaircutPct: z.number().nullable().optional(),
+  shortCompoundingMode: LabShortCompoundingModeSchema.optional(),
+  parityNotes: z.array(z.string()).optional(),
   yearlyRetPct: z.record(z.string(), z.number()),
 });
 export type LabRunMetrics = z.infer<typeof LabRunMetricsSchema>;
@@ -1085,6 +1110,8 @@ export const LabDatasetCoverageSchema = z.object({
   fundingCount: z.number().int(),
   fundingMinTime: z.number().int().nullable(),
   fundingMaxTime: z.number().int().nullable(),
+  status: LabSymbolStatusSchema.optional(),
+  listingTime: z.number().int().positive().nullable().optional(),
 });
 export type LabDatasetCoverage = z.infer<typeof LabDatasetCoverageSchema>;
 
@@ -1117,25 +1144,52 @@ export const LabRunDetailSchema = LabRunSummarySchema.extend({
 });
 export type LabRunDetail = z.infer<typeof LabRunDetailSchema>;
 
-export const LabSyncDatasetsInputSchema = z.object({
-  symbols: z
-    .array(SymbolSchema)
-    .min(1)
-    .max(200)
-    .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
-  timeframe: TimeframeSchema.default('4H'),
-  startTs: z.coerce.number().int().positive(),
-  endTs: z.coerce.number().int().positive(),
-  includeFunding: z.boolean().default(true),
-});
+export const LabSyncDatasetsInputSchema = z
+  .object({
+    symbols: z
+      .array(SymbolSchema)
+      .min(0)
+      .max(1500)
+      .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
+    syncAllActiveLinearPerps: z.boolean().optional().default(false),
+    timeframe: TimeframeSchema.default('4H'),
+    startTs: z.coerce.number().int().positive(),
+    endTs: z.coerce.number().int().positive(),
+    includeFunding: z.boolean().default(true),
+  })
+  .refine((v) => v.syncAllActiveLinearPerps || v.symbols.length >= 1, {
+    message: 'Provide at least 1 symbol or enable syncAllActiveLinearPerps',
+    path: ['symbols'],
+  });
 export type LabSyncDatasetsInput = z.infer<typeof LabSyncDatasetsInputSchema>;
 
 export const LabImportCsvInputSchema = z.object({
   symbol: SymbolSchema,
   timeframe: TimeframeSchema,
   csvText: z.string().min(10).max(15 * 1024 * 1024),
+  fundingCsvText: z.string().max(5 * 1024 * 1024).optional(),
+  status: LabSymbolStatusSchema.optional(),
+  listingTime: z.coerce.number().int().positive().nullable().optional(),
 });
 export type LabImportCsvInput = z.infer<typeof LabImportCsvInputSchema>;
+
+export const LabBulkImportFileSchema = z.object({
+  filename: z.string().trim().min(1).max(200),
+  symbol: SymbolSchema.optional(),
+  timeframe: TimeframeSchema.optional(),
+  csvText: z.string().min(10).max(15 * 1024 * 1024),
+  fundingCsvText: z.string().max(5 * 1024 * 1024).optional(),
+  status: LabSymbolStatusSchema.optional(),
+  listingTime: z.coerce.number().int().positive().nullable().optional(),
+});
+export type LabBulkImportFile = z.infer<typeof LabBulkImportFileSchema>;
+
+export const LabBulkImportInputSchema = z.object({
+  defaultTimeframe: TimeframeSchema.default('1D'),
+  defaultStatus: LabSymbolStatusSchema.default('IMPORTED'),
+  files: z.array(LabBulkImportFileSchema).min(1).max(500),
+});
+export type LabBulkImportInput = z.infer<typeof LabBulkImportInputSchema>;
 
 export const LabDeployInputSchema = z.object({
   accountId: z.string().trim().min(1).max(64),

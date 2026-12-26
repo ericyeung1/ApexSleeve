@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type { StrategySpec } from '../../../shared/schemas/strategySpec';
 import {
-  SUPPORTED_TRADING_SYMBOLS,
+  SymbolSchema,
   type AgentRun,
   type BotConfig,
   type Candle,
@@ -279,6 +279,7 @@ export class PortfolioService {
       riskProfile: 'CUSTOM',
       activeCustomStrategyId: spec.id,
       tradingSymbols: supportedSymbols,
+      btcTimeframeOverride: spec.universe.timeframe,
       riskPerTradePct: spec.risk.riskPerTradePct,
       maxLeverage: spec.risk.maxLeverage,
       maxGrossLeverageCap: spec.risk.maxGrossLeverageCap,
@@ -383,11 +384,11 @@ export class PortfolioService {
     if (this.config.preset === 'CUSTOM_STRATEGY' || prevId !== null) {
       const totalEq = this.getTotalEquity();
       const restoredPreset = fallbackPreset === 'CUSTOM_STRATEGY' ? '8Sleeve_Dual' : fallbackPreset;
-      const defaultFallbackSymbols = this.config.tradingSymbols.filter((s) =>
-        (SUPPORTED_TRADING_SYMBOLS as readonly string[]).includes(s)
+      const validSymbols = this.config.tradingSymbols.filter(
+        (s) => SymbolSchema.safeParse(s).success
       );
       const restoredSymbols =
-        defaultFallbackSymbols.length > 0 ? defaultFallbackSymbols : [...TRACKED_SYMBOLS];
+        validSymbols.length > 0 ? validSymbols.slice(0, 12) : [...TRACKED_SYMBOLS];
       const newSleeves = buildSleevesForPreset(
         restoredPreset,
         totalEq,
@@ -800,9 +801,7 @@ export class PortfolioService {
 
       if (s.engine === 'CUSTOM_SPEC' && this.activeCompiledSpec) {
         const spec = this.activeCompiledSpec.spec;
-        const benchmarkSym = (SUPPORTED_TRADING_SYMBOLS as readonly string[]).includes(
-          spec.universe.benchmarkSymbol
-        )
+        const benchmarkSym = SymbolSchema.safeParse(spec.universe.benchmarkSymbol).success
           ? (spec.universe.benchmarkSymbol as TradingSymbol)
           : 'BTCUSDT';
         const benchmarkCandles = this.marketData.getCandles(benchmarkSym, s.timeframe, 280);
@@ -1510,8 +1509,11 @@ export class PortfolioService {
   }
 
   public getChartPayload(symbol: TradingSymbol, timeframe?: Timeframe): ChartPayload {
+    const matchingSleeve = this.execRepo.getSleeves().find((s) => s.symbol === symbol);
     const effectiveTf =
-      timeframe ?? (symbol === 'BTCUSDT' ? this.config.btcTimeframeOverride : '4H');
+      timeframe ??
+      matchingSleeve?.timeframe ??
+      (symbol === 'BTCUSDT' ? this.config.btcTimeframeOverride : '4H');
     const candles = this.marketData.getCandles(symbol, effectiveTf, 260);
     const indicators = computeSeriesIndicators(candles);
     const activePositions = this.execRepo

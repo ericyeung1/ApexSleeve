@@ -6,36 +6,50 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import {
+  AlertTriangle,
   BookmarkPlus,
-  Check,
   Database,
   Download,
   FileSpreadsheet,
   FlaskConical,
+  FolderUp,
+  Globe,
   Play,
   RefreshCw,
   Rocket,
+  Search,
   Square,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { CustomStrategySummary } from '../../shared/schemas/strategySpec';
 import {
-  SUPPORTED_TRADING_SYMBOLS,
+  parseAndValidateStrategySpec,
+  type CustomStrategySummary,
+  type StrategySpec,
+} from '../../shared/schemas/strategySpec';
+import {
+  SymbolSchema,
   type AccountSummary,
   type BotConfig,
   type LabDatasetCoverage,
   type LabRunDetail,
-  type LabRunSourceType,
   type LabRunSummary,
-  type OrderMode,
+  type LabSymbolStatus,
   type PresetName,
   type Timeframe,
   type TradingSymbol,
 } from '../../shared/schemas/trading';
 import type { MutationResult } from '../hooks/useTradingSocket';
 import { formatPct, formatUsdt, getChartPalette } from '../utils/format';
+import {
+  applySpecToSetupDraft,
+  createDefaultSetupDraft,
+  draftToLabRunPayload,
+  summarizeCoverageForTimeframe,
+  type StrategySetupDraft,
+} from '../utils/strategySetup';
 import { StrategyLabDeployModal } from './StrategyLabDeployModal';
+import { StrategySetupForm } from './StrategySetupForm';
 
 export type LabWriteRequestFn = <T = unknown>(
   url: string,
@@ -50,6 +64,15 @@ interface ActiveRunInfo {
   startedAt: number;
 }
 
+interface SyncProgressInfo {
+  symbol: TradingSymbol;
+  stage: 'DISCOVERY' | 'KLINES' | 'FUNDING';
+  fetchedBars: number;
+  fetchedFunding: number;
+  completedSymbols: number;
+  totalSymbols: number;
+}
+
 interface StrategyLabPanelProps {
   accounts: readonly AccountSummary[];
   targetAccountId: string;
@@ -57,10 +80,10 @@ interface StrategyLabPanelProps {
   customStrategies: readonly CustomStrategySummary[];
   defaultEquity: number;
   onLabWriteRequest: LabWriteRequestFn;
+  onDeployedToAccount?: (accountId: string) => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ['1H', '2H', '4H', '12H', '1D'];
-const DEFAULT_LAB_SYMBOLS: TradingSymbol[] = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'];
 
 function formatDateShort(ts: number | null): string {
   if (!ts) return '—';
@@ -100,56 +123,53 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
   customStrategies,
   defaultEquity,
   onLabWriteRequest,
+  onDeployedToAccount,
 }) => {
+  // Unified Setup Draft (1:1 with Live Sleeves)
+  const [draft, setDraft] = useState<StrategySetupDraft>(() => {
+    const base = createDefaultSetupDraft(currentConfig);
+    return {
+      ...base,
+      sourceMode: 'PRESET',
+      preset:
+        currentConfig.preset === 'CUSTOM_STRATEGY' ? 'D34_ST34_ISO1Pct' : currentConfig.preset,
+      initialEquity: Math.max(500, Math.round(defaultEquity)),
+      runName: 'D34/ST3.4 ISO 1% Sandbox',
+    };
+  });
+  const [activeCustomSpec, setActiveCustomSpec] = useState<StrategySpec | null>(null);
+  const [specParseError, setSpecParseError] = useState<string | null>(null);
+
   // Dataset manager state
   const [coverage, setCoverage] = useState<LabDatasetCoverage[]>([]);
+  const [coverageSearch, setCoverageSearch] = useState('');
+  const [showAllCoverage, setShowAllCoverage] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [syncSymbols, setSyncSymbols] = useState<TradingSymbol[]>(DEFAULT_LAB_SYMBOLS);
-  const [syncTimeframe, setSyncTimeframe] = useState<Timeframe>('4H');
+  const [syncProgress, setSyncProgress] = useState<SyncProgressInfo | null>(null);
+  const [syncTimeframe, setSyncTimeframe] = useState<Timeframe>('1D');
   const [syncStartDate, setSyncStartDate] = useState<string>(() =>
     toDateInputValue(Date.now() - 365 * 24 * 60 * 60 * 1000)
   );
   const [syncEndDate, setSyncEndDate] = useState<string>(() => toDateInputValue(Date.now()));
   const [syncIncludeFunding, setSyncIncludeFunding] = useState(true);
 
-  const [csvPanelOpen, setCsvPanelOpen] = useState(false);
-  const [csvSymbol, setCsvSymbol] = useState<TradingSymbol>('BTCUSDT');
-  const [csvTimeframe, setCsvTimeframe] = useState<Timeframe>('4H');
+  // Single CSV & Bulk Historical Import state
+  const [importTab, setImportTab] = useState<'none' | 'single' | 'bulk'>('none');
+  const [csvSymbol, setCsvSymbol] = useState<string>('BTCUSDT');
+  const [csvTimeframe, setCsvTimeframe] = useState<Timeframe>('1D');
+  const [csvStatus, setCsvStatus] = useState<LabSymbolStatus>('IMPORTED');
+  const [csvListingDate, setCsvListingDate] = useState<string>('');
   const [csvText, setCsvText] = useState('');
+  const [fundingCsvText, setFundingCsvText] = useState('');
   const [csvImporting, setCsvImporting] = useState(false);
 
-  // Composer state
-  const [runName, setRunName] = useState('D34/ST3.4 ISO 1% Sandbox');
-  const [sourceType, setSourceType] = useState<LabRunSourceType>('PRESET');
-  const [preset, setPreset] = useState<PresetName>('D34_ST34_ISO1Pct');
-  const [customSourceMode, setCustomSourceMode] = useState<'SAVED' | 'INLINE'>('SAVED');
-  const [selectedStrategyId, setSelectedStrategyId] = useState<string>(
-    customStrategies[0]?.id ?? ''
-  );
-  const [inlineSpecJson, setInlineSpecJson] = useState('');
-  const [runSymbols, setRunSymbols] = useState<TradingSymbol[]>(DEFAULT_LAB_SYMBOLS);
-  const [benchmarkSymbol, setBenchmarkSymbol] = useState<TradingSymbol>('BTCUSDT');
-  const [timeframe, setTimeframe] = useState<Timeframe>('4H');
-  const [runStartDate, setRunStartDate] = useState('');
-  const [runEndDate, setRunEndDate] = useState('');
-  const [initialEquity, setInitialEquity] = useState<number>(Math.max(500, Math.round(defaultEquity)));
-  const [feeBpsTaker, setFeeBpsTaker] = useState<number>(5.5);
-  const [feeBpsMaker, setFeeBpsMaker] = useState<number>(2.0);
-  const [slippageBps, setSlippageBps] = useState<number>(2.0);
-  const [includeFunding, setIncludeFunding] = useState<boolean>(true);
-  const [isolatedCapStr, setIsolatedCapStr] = useState<string>('1.0');
-  const [maxConcurrentPositions, setMaxConcurrentPositions] = useState<number>(4);
-  const [cooldownBars, setCooldownBars] = useState<number>(6);
-  const [riskPerTradePct, setRiskPerTradePct] = useState<number>(1.0);
-  const [maxLeverage, setMaxLeverage] = useState<number>(5);
-  const [maxGrossLeverageCap, setMaxGrossLeverageCap] = useState<number>(5);
-  const [slAtrMultiplier, setSlAtrMultiplier] = useState<number>(2.5);
-  const [slMinDistancePct, setSlMinDistancePct] = useState<number>(1.5);
-  const [slMaxDistancePct, setSlMaxDistancePct] = useState<number>(10.0);
-  const [tpRMultipleStr, setTpRMultipleStr] = useState<string>('');
-  const [useTrailingAtrStop, setUseTrailingAtrStop] = useState<boolean>(false);
-  const [trailingAtrMultiplier, setTrailingAtrMultiplier] = useState<number>(2.5);
-  const [orderMode, setOrderMode] = useState<OrderMode>('POST_ONLY_LIMIT');
+  const [bulkTimeframe, setBulkTimeframe] = useState<Timeframe>('1D');
+  const [bulkStatus, setBulkStatus] = useState<LabSymbolStatus>('DELISTED');
+  const [bulkFiles, setBulkFiles] = useState<
+    Array<{ filename: string; csvText: string; fundingCsvText?: string }>
+  >([]);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const bulkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Runs & Detail state
   const [runs, setRuns] = useState<LabRunSummary[]>([]);
@@ -158,124 +178,24 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
   const [selectedDetail, setSelectedDetail] = useState<LabRunDetail | null>(null);
   const [detailNotices, setDetailNotices] = useState<string[]>([]);
   const [tradesPage, setTradesPage] = useState<number>(1);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [compareDetails, setCompareDetails] = useState<LabRunDetail[]>([]);
+
+  // Feedback & modal state
   const [launching, setLaunching] = useState(false);
   const [savingToLib, setSavingToLib] = useState(false);
-
-  // Deploy modal state
   const [deployModalOpen, setDeployModalOpen] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
-
-  // Feedback banner
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const prevSyncingRef = useRef(false);
 
-  const applySpecToComposer = useCallback((rawSpec: unknown) => {
-    if (!rawSpec || typeof rawSpec !== 'object') return;
-    const s = rawSpec as {
-      name?: string;
-      universe?: {
-        timeframe?: Timeframe;
-        maxConcurrentPositions?: number;
-        benchmarkSymbol?: TradingSymbol;
-      };
-      rules?: {
-        filters?: { cooldownBarsAfterStop?: number };
-      };
-      risk?: {
-        riskPerTradePct?: number;
-        maxLeverage?: number;
-        maxGrossLeverageCap?: number;
-        slAtrMultiplier?: number;
-        slMinPct?: number;
-        slMaxPct?: number;
-        tpRMultiple?: number | null;
-        trailingStop?: 'NONE' | 'ATR' | 'SUPERTREND';
-        marginMode?: 'CROSS' | 'ISOLATED';
-        isolatedMarginCapPct?: number | null;
-        orderMode?: OrderMode;
-      };
-      backtestDefaults?: {
-        startDate?: string | null;
-        endDate?: string | null;
-        initialEquityUsdt?: number;
-        feeBpsMaker?: number;
-        feeBpsTaker?: number;
-        slippageBps?: number;
-        includeFunding?: boolean;
-      };
-    };
-    if (s.name) setRunName(s.name);
-    if (s.universe?.timeframe) setTimeframe(s.universe.timeframe);
-    if (s.universe?.benchmarkSymbol) setBenchmarkSymbol(s.universe.benchmarkSymbol);
-    if (typeof s.universe?.maxConcurrentPositions === 'number') {
-      setMaxConcurrentPositions(s.universe.maxConcurrentPositions);
-    }
-    if (typeof s.rules?.filters?.cooldownBarsAfterStop === 'number') {
-      setCooldownBars(s.rules.filters.cooldownBarsAfterStop);
-    }
-    if (s.risk) {
-      if (typeof s.risk.riskPerTradePct === 'number') setRiskPerTradePct(s.risk.riskPerTradePct);
-      if (typeof s.risk.maxLeverage === 'number') setMaxLeverage(s.risk.maxLeverage);
-      if (typeof s.risk.maxGrossLeverageCap === 'number') setMaxGrossLeverageCap(s.risk.maxGrossLeverageCap);
-      if (typeof s.risk.slAtrMultiplier === 'number') setSlAtrMultiplier(s.risk.slAtrMultiplier);
-      if (typeof s.risk.slMinPct === 'number') setSlMinDistancePct(s.risk.slMinPct);
-      if (typeof s.risk.slMaxPct === 'number') setSlMaxDistancePct(s.risk.slMaxPct);
-      if ('tpRMultiple' in s.risk) {
-        setTpRMultipleStr(
-          s.risk.tpRMultiple === null || s.risk.tpRMultiple === undefined
-            ? ''
-            : String(s.risk.tpRMultiple)
-        );
-      }
-      if (s.risk.trailingStop) setUseTrailingAtrStop(s.risk.trailingStop === 'ATR');
-      if (s.risk.marginMode === 'CROSS') {
-        setIsolatedCapStr('');
-      } else if (s.risk.isolatedMarginCapPct !== null && s.risk.isolatedMarginCapPct !== undefined) {
-        setIsolatedCapStr(String(s.risk.isolatedMarginCapPct));
-      }
-      if (s.risk.orderMode) setOrderMode(s.risk.orderMode);
-    }
-    if (s.backtestDefaults) {
-      const bd = s.backtestDefaults;
-      if (bd.startDate !== undefined) setRunStartDate(bd.startDate ?? '');
-      if (bd.endDate !== undefined) setRunEndDate(bd.endDate ?? '');
-      if (typeof bd.initialEquityUsdt === 'number') setInitialEquity(bd.initialEquityUsdt);
-      if (typeof bd.feeBpsMaker === 'number') setFeeBpsMaker(bd.feeBpsMaker);
-      if (typeof bd.feeBpsTaker === 'number') setFeeBpsTaker(bd.feeBpsTaker);
-      if (typeof bd.slippageBps === 'number') setSlippageBps(bd.slippageBps);
-      if (typeof bd.includeFunding === 'boolean') setIncludeFunding(bd.includeFunding);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!selectedStrategyId && customStrategies.length > 0) {
-      setSelectedStrategyId(customStrategies[0].id);
-    }
-  }, [customStrategies, selectedStrategyId]);
-
-  useEffect(() => {
-    if (sourceType !== 'CUSTOM_SPEC' || customSourceMode !== 'SAVED' || !selectedStrategyId) {
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(`/api/strategies/${encodeURIComponent(selectedStrategyId)}`);
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { spec?: unknown };
-        if (!cancelled && data.spec) {
-          applySpecToComposer(data.spec);
-        }
-      } catch {
-        // Ignore transient fetch errors; user can still edit fields manually
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [sourceType, customSourceMode, selectedStrategyId, applySpecToComposer]);
+  const syncedSymbolsForDraftTf = useMemo(
+    () => summarizeCoverageForTimeframe(coverage, draft.timeframe).symbolsForTimeframe,
+    [coverage, draft.timeframe]
+  );
 
   const fetchDatasets = useCallback(async () => {
     try {
@@ -284,13 +204,28 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       const data = (await res.json()) as {
         coverage?: LabDatasetCoverage[];
         syncing?: boolean;
+        syncProgress?: SyncProgressInfo | null;
+        lastSyncResult?: { totalBarsUpserted: number; totalFundingUpserted: number; symbols: unknown[] } | null;
+        lastSyncError?: string | null;
       };
-      setCoverage(data.coverage ?? []);
-      if (typeof data.syncing === 'boolean') {
-        setSyncing(data.syncing);
+      if (data.coverage) setCoverage(data.coverage);
+      const isNowSyncing = Boolean(data.syncing);
+      setSyncing(isNowSyncing);
+      setSyncProgress(data.syncProgress ?? null);
+
+      if (prevSyncingRef.current && !isNowSyncing) {
+        if (data.lastSyncError) {
+          setFeedback({ type: 'err', text: `Sync ended: ${data.lastSyncError}` });
+        } else if (data.lastSyncResult) {
+          setFeedback({
+            type: 'ok',
+            text: `Synced ${data.lastSyncResult.symbols.length} symbols (${data.lastSyncResult.totalBarsUpserted.toLocaleString()} bars, ${data.lastSyncResult.totalFundingUpserted.toLocaleString()} funding rates).`,
+          });
+        }
       }
+      prevSyncingRef.current = isNowSyncing;
     } catch {
-      // ignore transient network errors
+      // Ignore transient poll errors
     }
   }, []);
 
@@ -302,36 +237,27 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
         runs?: LabRunSummary[];
         activeRun?: ActiveRunInfo | null;
       };
-      const list = data.runs ?? [];
-      setRuns(list);
+      if (data.runs) {
+        setRuns(data.runs);
+        setSelectedRunId((prev) => prev ?? data.runs?.[0]?.id ?? null);
+      }
       setActiveRun(data.activeRun ?? null);
-      setSelectedRunId((prev) => {
-        if (prev && list.some((r) => r.id === prev)) return prev;
-        return list[0]?.id ?? null;
-      });
     } catch {
-      // ignore
+      // Ignore transient poll errors
     }
   }, []);
 
   const fetchRunDetail = useCallback(async (runId: string, page: number) => {
     try {
       const res = await fetch(
-        `/api/lab/runs/${encodeURIComponent(runId)}?page=${page}&pageSize=50`
+        `/api/lab/runs/${encodeURIComponent(runId)}?tradesPage=${page}&tradesPageSize=50`
       );
       if (!res.ok) return;
-      const data = (await res.json()) as {
-        run: LabRunDetail;
-        notices?: string[];
-        activeRun?: ActiveRunInfo | null;
-      };
-      setSelectedDetail(data.run);
+      const data = (await res.json()) as { run?: LabRunDetail; notices?: string[] };
+      if (data.run) setSelectedDetail(data.run);
       setDetailNotices(data.notices ?? []);
-      if (data.activeRun !== undefined) {
-        setActiveRun(data.activeRun);
-      }
     } catch {
-      // ignore
+      // Ignore
     }
   }, []);
 
@@ -340,106 +266,225 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     void fetchRuns();
   }, [fetchDatasets, fetchRuns]);
 
-  useEffect(() => {
-    if (!selectedRunId) {
-      setSelectedDetail(null);
-      setDetailNotices([]);
-      return;
-    }
-    void fetchRunDetail(selectedRunId, tradesPage);
-  }, [selectedRunId, tradesPage, fetchRunDetail]);
-
-  // Poll while a run is active
+  // Poll active backtest run every 1s
   useEffect(() => {
     if (!activeRun) return;
-    const timer = window.setInterval(() => {
+    const timer = setInterval(() => {
       void fetchRuns();
       if (selectedRunId) {
         void fetchRunDetail(selectedRunId, tradesPage);
       }
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => clearInterval(timer);
   }, [activeRun, fetchRuns, fetchRunDetail, selectedRunId, tradesPage]);
 
-  // Render lightweight-charts v5 equity curve for selected run
+  // Poll active exchange-wide dataset sync every 1.5s
   useEffect(() => {
-    const container = chartContainerRef.current;
-    if (!container || !selectedDetail || selectedDetail.equityCurve.length === 0) return;
+    if (!syncing) return;
+    const timer = setInterval(() => {
+      void fetchDatasets();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [syncing, fetchDatasets]);
 
-    const palette = getChartPalette();
-    const chart = createChart(container, {
-      layout: {
-        background: { type: ColorType.Solid, color: palette.surfaceElevated },
-        textColor: palette.textMuted,
-        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-        fontSize: 11,
-      },
-      grid: {
-        vertLines: { color: palette.borderSubtle },
-        horzLines: { color: palette.borderSubtle },
-      },
-      rightPriceScale: { borderColor: palette.borderSubtle },
-      timeScale: { borderColor: palette.borderSubtle, timeVisible: true },
-      width: container.clientWidth,
-      height: 240,
-    });
-
-    const isPositive = (selectedDetail.metrics?.retPct ?? 0) >= 0;
-    const lineColor = isPositive ? palette.semanticGreen : palette.semanticRed;
-    const series = chart.addSeries(AreaSeries, {
-      lineColor,
-      topColor: isPositive ? 'rgba(34, 197, 94, 0.28)' : 'rgba(239, 68, 68, 0.28)',
-      bottomColor: 'rgba(15, 23, 42, 0.02)',
-      lineWidth: 2,
-    });
-
-    // Deduplicate and strictly sort timestamps ascending for lightweight-charts
-    const deduped = new Map<number, number>();
-    for (const pt of selectedDetail.equityCurve) {
-      const sec = Math.floor(pt.timestamp / 1000);
-      deduped.set(sec, pt.equity);
+  useEffect(() => {
+    if (!selectedRunId) {
+      setSelectedDetail(null);
+      return;
     }
-    const data = Array.from(deduped.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([sec, val]) => ({
-        time: sec as UTCTimestamp,
-        value: val,
-      }));
+    void fetchRunDetail(selectedRunId, tradesPage);
+  }, [selectedRunId, tradesPage, fetchRunDetail]);
 
-    if (data.length > 0) {
-      series.setData(data);
-      chart.timeScale().fitContent();
+  useEffect(() => {
+    if (compareIds.length < 2) {
+      setCompareDetails([]);
+      return;
     }
-
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.contentRect.width > 0) {
-          chart.applyOptions({ width: Math.floor(entry.contentRect.width) });
-        }
+    let cancelled = false;
+    void Promise.all(
+      compareIds.map(async (id) => {
+        const res = await fetch(`/api/lab/runs/${encodeURIComponent(id)}?tradesPage=1&tradesPageSize=1`);
+        if (!res.ok) return null;
+        const data = (await res.json()) as { run?: LabRunDetail };
+        return data.run ?? null;
+      })
+    ).then((items) => {
+      if (!cancelled) {
+        setCompareDetails(items.filter((x): x is LabRunDetail => x !== null));
       }
     });
-    observer.observe(container);
-
     return () => {
-      observer.disconnect();
-      chart.remove();
+      cancelled = true;
     };
-  }, [selectedDetail]);
+  }, [compareIds]);
 
-  const toggleSymbolInList = (
-    sym: TradingSymbol,
-    list: TradingSymbol[],
-    setter: React.Dispatch<React.SetStateAction<TradingSymbol[]>>
-  ) => {
-    if (list.includes(sym)) {
-      if (list.length <= 1) return;
-      setter(list.filter((s) => s !== sym));
-    } else {
-      setter(SUPPORTED_TRADING_SYMBOLS.filter((s) => s === sym || list.includes(s)));
-    }
-  };
+  // Strategy Source Handlers (using shared applySpecToSetupDraft)
+  const handleSelectPreset = useCallback((nextPreset: PresetName) => {
+    setActiveCustomSpec(null);
+    setSpecParseError(null);
+    setDraft((prev) => {
+      if (nextPreset === 'D34_ST34_ISO1Pct') {
+        return {
+          ...prev,
+          sourceMode: 'PRESET',
+          preset: nextPreset,
+          symbolMode: 'FIXED',
+          universeMode: 'SELECTED',
+          timeframe: '4H',
+          sizingMode: 'RISK_PCT',
+          riskPerTradePct: 1.0,
+          marginMode: 'ISOLATED',
+          isolatedMarginCapPct: 1.0,
+          maxLeverage: 5,
+          maxGrossLeverageCap: 5,
+          slMode: 'ATR_PCT',
+          slAtrMultiplier: 2.5,
+          slMinDistancePct: 1.5,
+          slMaxDistancePct: 10.0,
+          tpRMultiple: null,
+          useTrailingAtrStop: false,
+          cooldownBars: 6,
+          reentryLockoutAfterStop: true,
+          orderMode: 'POST_ONLY_LIMIT',
+          spotOverlayEnabled: false,
+          runName: 'D34/ST3.4 ISO 1% Sandbox',
+        };
+      }
+      return {
+        ...prev,
+        sourceMode: 'PRESET',
+        preset: nextPreset,
+        symbolMode: 'FIXED',
+        universeMode: 'SELECTED',
+        timeframe: '4H',
+        sizingMode: 'RISK_PCT',
+        riskPerTradePct: 6.0,
+        marginMode: 'CROSS',
+        isolatedMarginCapPct: null,
+        maxLeverage: 5,
+        maxGrossLeverageCap: 5,
+        slMode: 'ATR_PCT',
+        slAtrMultiplier: 2.0,
+        tpRMultiple: 3.0,
+        spotOverlayEnabled: false,
+        runName: `${nextPreset} Lab Run`,
+      };
+    });
+  }, []);
 
-  const handleSyncBybit = async () => {
+  const handleSelectSavedStrategy = useCallback(
+    async (strategyId: string) => {
+      if (!strategyId) {
+        setDraft((prev) => ({ ...prev, strategyId: '' }));
+        setActiveCustomSpec(null);
+        return;
+      }
+      setDraft((prev) => ({ ...prev, sourceMode: 'SAVED_SPEC', strategyId }));
+      setSpecParseError(null);
+      try {
+        const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { spec?: StrategySpec; rawSpecJson?: string };
+        if (data.spec) {
+          setActiveCustomSpec(data.spec);
+          const syncedForSpecTf = summarizeCoverageForTimeframe(
+            coverage,
+            data.spec.universe.timeframe
+          ).symbolsForTimeframe;
+          setDraft((prev) =>
+            applySpecToSetupDraft(prev, data.spec!, {
+              sourceMode: 'SAVED_SPEC',
+              rawJson: data.rawSpecJson,
+              syncedSymbols: syncedForSpecTf,
+            })
+          );
+          setSyncTimeframe(data.spec.universe.timeframe);
+        }
+      } catch {
+        // Ignore
+      }
+    },
+    [coverage]
+  );
+
+  const handleCustomJsonLoaded = useCallback(
+    (rawJson: string, filename?: string) => {
+      setDraft((prev) => ({ ...prev, sourceMode: 'CUSTOM_JSON', inlineSpecJson: rawJson }));
+      const trimmed = rawJson.trim();
+      if (!trimmed) {
+        setActiveCustomSpec(null);
+        setSpecParseError(null);
+        return;
+      }
+      try {
+        const rawObj = JSON.parse(trimmed) as unknown;
+        const validated = parseAndValidateStrategySpec(rawObj);
+        if (!validated.valid || !validated.spec) {
+          setActiveCustomSpec(null);
+          setSpecParseError(
+            validated.errors
+              .slice(0, 3)
+              .map((e) => `${e.path}: ${e.message}`)
+              .join(' | ') || 'Strategy JSON failed apexsleeve.strategy.v1 validation'
+          );
+          return;
+        }
+        const spec = validated.spec;
+        setActiveCustomSpec(spec);
+        setSpecParseError(null);
+        const syncedForSpecTf = summarizeCoverageForTimeframe(
+          coverage,
+          spec.universe.timeframe
+        ).symbolsForTimeframe;
+        setDraft((prev) =>
+          applySpecToSetupDraft(prev, spec, {
+            sourceMode: 'CUSTOM_JSON',
+            rawJson: trimmed,
+            syncedSymbols: syncedForSpecTf,
+          })
+        );
+        setSyncTimeframe(spec.universe.timeframe);
+        setFeedback({
+          type: 'ok',
+          text: `Loaded ${filename ? `"${filename}"` : 'spec'} -> ${spec.name} (${spec.universe.timeframe}, ${spec.universe.symbolMode}${
+            spec.spotCollateralOverlay?.enabled
+              ? `, ${spec.spotCollateralOverlay.rebalanceFreq} Spot BTC overlay`
+              : ''
+          }). All 6 sections auto-populated.`,
+        });
+      } catch (err) {
+        setActiveCustomSpec(null);
+        setSpecParseError(err instanceof Error ? err.message : 'Invalid JSON syntax');
+      }
+    },
+    [coverage]
+  );
+
+  const handleLoadExampleSpec = useCallback(
+    async (template: 'idls-v2' | 'd34') => {
+      try {
+        const res = await fetch(
+          template === 'idls-v2'
+            ? '/api/strategies/example?template=idls-v2'
+            : '/api/strategies/example'
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { spec?: StrategySpec };
+        if (data.spec) {
+          handleCustomJsonLoaded(JSON.stringify(data.spec, null, 2), `${template}.strategy.json`);
+        }
+      } catch (err) {
+        setFeedback({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Failed to load example spec',
+        });
+      }
+    },
+    [handleCustomJsonLoaded]
+  );
+
+  // Dataset Sync Handlers
+  const handleSyncDatasets = async (syncAllActiveLinearPerps: boolean) => {
     const startTs = dateInputToUtcStart(syncStartDate);
     const endTs = dateInputToUtcEnd(syncEndDate);
     if (!startTs || !endTs || endTs <= startTs) {
@@ -447,356 +492,497 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       return;
     }
 
+    const targetSymbols = syncAllActiveLinearPerps
+      ? []
+      : Array.from(new Set([...draft.symbols, draft.benchmarkSymbol]));
+
+    if (!syncAllActiveLinearPerps && targetSymbols.length === 0) {
+      setFeedback({ type: 'err', text: 'Select at least 1 symbol to sync.' });
+      return;
+    }
+
     setSyncing(true);
+    prevSyncingRef.current = true;
     setFeedback(null);
+
     const res = await onLabWriteRequest<{
-      result?: { totalBarsUpserted: number; totalFundingUpserted: number; durationMs: number };
+      async?: boolean;
+      result?: { totalBarsUpserted: number; totalFundingUpserted: number; symbols: unknown[] };
       coverage?: LabDatasetCoverage[];
     }>('/api/lab/datasets/sync', 'POST', {
-      symbols: syncSymbols,
+      symbols: targetSymbols,
+      syncAllActiveLinearPerps,
       timeframe: syncTimeframe,
       startTs,
       endTs,
       includeFunding: syncIncludeFunding,
     });
-    setSyncing(false);
 
-    if (res.ok && res.data) {
-      if (res.data.coverage) setCoverage(res.data.coverage);
-      const bars = res.data.result?.totalBarsUpserted ?? 0;
-      const fund = res.data.result?.totalFundingUpserted ?? 0;
+    if (!res.ok) {
+      setSyncing(false);
+      prevSyncingRef.current = false;
+      setFeedback({ type: 'err', text: res.error ?? 'Public Bybit dataset sync failed' });
+      return;
+    }
+
+    if (res.data?.coverage) setCoverage(res.data.coverage);
+    if (res.data?.async) {
       setFeedback({
         type: 'ok',
-        text: `Bybit public sync complete: ${bars.toLocaleString()} candles and ${fund.toLocaleString()} funding snapshots stored in Strategy Lab.`,
+        text: 'Started exchange-wide Bybit Linear USDT Perps sync in background. Progress updates live below.',
       });
-    } else if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
+    } else {
+      setSyncing(false);
+      prevSyncingRef.current = false;
+      const r = res.data?.result;
+      setFeedback({
+        type: 'ok',
+        text: `Synced ${r?.totalBarsUpserted ?? 0} closed candles and ${r?.totalFundingUpserted ?? 0} funding settlements (${syncTimeframe}).`,
+      });
     }
   };
 
-  const handleCsvFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    setCsvText(text);
-    e.target.value = '';
+  const handleCancelSync = async () => {
+    const res = await onLabWriteRequest('/api/lab/datasets/sync/cancel', 'POST');
+    if (res.ok) {
+      setFeedback({ type: 'ok', text: 'Cancellation signal sent to active dataset sync.' });
+    }
   };
 
+  // Single CSV Import
   const handleImportCsv = async () => {
+    const cleanSym = csvSymbol.trim().toUpperCase();
+    if (!SymbolSchema.safeParse(cleanSym).success) {
+      setFeedback({ type: 'err', text: 'Enter a valid *USDT symbol (e.g. BTCUSDT, WIFUSDT, LUNA2USDT).' });
+      return;
+    }
     if (!csvText.trim()) {
-      setFeedback({ type: 'err', text: 'Paste CSV text or select a .csv file first.' });
+      setFeedback({ type: 'err', text: 'Paste CSV content or upload a .csv file first.' });
       return;
     }
     setCsvImporting(true);
     setFeedback(null);
+    const listingTime = csvListingDate ? dateInputToUtcStart(csvListingDate) : undefined;
     const res = await onLabWriteRequest<{
-      result?: { importedBars: number; importedFundingRates: number };
+      result?: { importedBars: number; importedFundingRates: number; symbol: string; status: string };
       coverage?: LabDatasetCoverage[];
     }>('/api/lab/datasets/import-csv', 'POST', {
-      symbol: csvSymbol,
+      symbol: cleanSym,
       timeframe: csvTimeframe,
       csvText,
+      fundingCsvText: fundingCsvText.trim() ? fundingCsvText : undefined,
+      status: csvStatus,
+      listingTime: listingTime ?? undefined,
     });
     setCsvImporting(false);
+    if (!res.ok) {
+      setFeedback({ type: 'err', text: res.error ?? 'CSV import failed' });
+      return;
+    }
+    if (res.data?.coverage) setCoverage(res.data.coverage);
+    setCsvText('');
+    setFundingCsvText('');
+    setFeedback({
+      type: 'ok',
+      text: `Imported ${res.data?.result?.importedBars ?? 0} bars + ${res.data?.result?.importedFundingRates ?? 0} funding points for ${cleanSym} (${csvTimeframe}, ${res.data?.result?.status ?? csvStatus}).`,
+    });
+  };
 
-    if (res.ok && res.data) {
-      if (res.data.coverage) setCoverage(res.data.coverage);
-      setCsvText('');
-      setCsvPanelOpen(false);
-      setFeedback({
-        type: 'ok',
-        text: `Imported ${res.data.result?.importedBars ?? 0} candles (${csvSymbol} ${csvTimeframe}) into Strategy Lab.`,
+  // Multi-File Bulk Historical Import (OHLCV + optional *_funding.csv pairing)
+  const handleBulkFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = Array.from(e.target.files ?? []);
+    if (fileList.length === 0) return;
+
+    const klineMap = new Map<string, { filename: string; csvText: string }>();
+    const fundingMap = new Map<string, string>();
+
+    for (const file of fileList) {
+      const text = await file.text();
+      const lower = file.name.toLowerCase();
+      const symMatch = file.name.toUpperCase().match(/([A-Z0-9]{2,16}USDT)/);
+      const key = symMatch ? symMatch[1] : file.name;
+      if (lower.includes('funding')) {
+        fundingMap.set(key, text);
+      } else {
+        klineMap.set(key, { filename: file.name, csvText: text });
+      }
+    }
+
+    const assembled: Array<{ filename: string; csvText: string; fundingCsvText?: string }> = [];
+    for (const [key, item] of klineMap.entries()) {
+      assembled.push({
+        filename: item.filename,
+        csvText: item.csvText,
+        fundingCsvText: fundingMap.get(key),
       });
-    } else if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
     }
-  };
-
-  const handleLoadExampleJson = async (template: 'd34' | 'idls-v2' = 'd34') => {
-    try {
-      const res = await fetch(
-        template === 'idls-v2'
-          ? '/api/strategies/example?template=idls-v2'
-          : '/api/strategies/example'
-      );
-      if (!res.ok) return;
-      const data = (await res.json()) as { spec: unknown };
-      setInlineSpecJson(JSON.stringify(data.spec, null, 2));
-      setCustomSourceMode('INLINE');
-      applySpecToComposer(data.spec);
-    } catch {
-      setFeedback({ type: 'err', text: 'Failed to load example strategy spec.' });
-    }
-  };
-
-  const handleJsonFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    setInlineSpecJson(text);
-    setCustomSourceMode('INLINE');
-    try {
-      applySpecToComposer(JSON.parse(text));
-    } catch {
-      // Leave composer values unchanged if uploaded JSON is malformed
-    }
+    setBulkFiles(assembled);
     e.target.value = '';
   };
 
-  const handleRunBacktest = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleRunBulkImport = async () => {
+    if (bulkFiles.length === 0) return;
+    setBulkImporting(true);
+    setFeedback(null);
+    const res = await onLabWriteRequest<{
+      result?: {
+        importedCount: number;
+        failedCount: number;
+        totalBarsImported: number;
+        totalFundingImported: number;
+      };
+      coverage?: LabDatasetCoverage[];
+    }>('/api/lab/datasets/import-bulk', 'POST', {
+      defaultTimeframe: bulkTimeframe,
+      defaultStatus: bulkStatus,
+      files: bulkFiles,
+    });
+    setBulkImporting(false);
+    if (!res.ok) {
+      setFeedback({ type: 'err', text: res.error ?? 'Bulk dataset import failed' });
+      return;
+    }
+    if (res.data?.coverage) setCoverage(res.data.coverage);
+    setBulkFiles([]);
+    const r = res.data?.result;
+    setFeedback({
+      type: r && r.failedCount > 0 ? 'err' : 'ok',
+      text: `Bulk imported ${r?.importedCount ?? 0} file(s) (${r?.totalBarsImported ?? 0} bars, ${r?.totalFundingImported ?? 0} funding pts)${
+        r && r.failedCount > 0 ? ` — ${r.failedCount} failed.` : '.'
+      }`,
+    });
+  };
+
+  // Run Launch / Cancel / Save / Deploy / Delete
+  const handleLaunchRun = async () => {
+    if (draft.sourceMode !== 'PRESET' && specParseError) {
+      setFeedback({ type: 'err', text: `Fix Strategy Spec JSON error first: ${specParseError}` });
+      return;
+    }
     setLaunching(true);
     setFeedback(null);
 
-    const parsedIsoCap =
-      isolatedCapStr.trim() === '' ? null : Number(isolatedCapStr.trim());
-    const parsedTpR =
-      tpRMultipleStr.trim() === '' ? null : Number(tpRMultipleStr.trim());
-
-    const payload: Record<string, unknown> = {
-      name: runName.trim() || 'Strategy Lab Run',
-      sourceType,
-      preset: sourceType === 'PRESET' ? preset : null,
-      strategyId:
-        sourceType === 'CUSTOM_SPEC' && customSourceMode === 'SAVED'
-          ? selectedStrategyId || null
-          : null,
-      inlineSpecJson:
-        sourceType === 'CUSTOM_SPEC' && customSourceMode === 'INLINE'
-          ? inlineSpecJson
-          : null,
-      symbols: runSymbols,
-      benchmarkSymbol,
-      timeframe,
-      startTs: dateInputToUtcStart(runStartDate),
-      endTs: dateInputToUtcEnd(runEndDate),
-      initialEquity,
-      feeBpsTaker,
-      feeBpsMaker,
-      slippageBps,
-      includeFunding,
-      isolatedMarginCapPct:
-        parsedIsoCap !== null && Number.isFinite(parsedIsoCap) ? parsedIsoCap : null,
-      maxConcurrentPositions,
-      cooldownBars,
-      riskPerTradePct,
-      maxLeverage,
-      maxGrossLeverageCap,
-      slAtrMultiplier,
-      slMinDistancePct,
-      slMaxDistancePct,
-      tpRMultiple: parsedTpR !== null && Number.isFinite(parsedTpR) ? parsedTpR : null,
-      useTrailingAtrStop,
-      trailingAtrMultiplier,
-      orderMode,
-    };
-
-    const res = await onLabWriteRequest<{
-      run?: LabRunSummary;
-      activeRun?: ActiveRunInfo | null;
-    }>('/api/lab/runs', 'POST', payload);
+    const payload = draftToLabRunPayload(draft, activeCustomSpec);
+    const res = await onLabWriteRequest<{ run?: LabRunSummary }>('/api/lab/runs', 'POST', payload);
     setLaunching(false);
 
-    if (res.ok && res.data?.run) {
+    if (!res.ok) {
+      setFeedback({ type: 'err', text: res.error ?? 'Failed to start Strategy Lab backtest' });
+      return;
+    }
+    if (res.data?.run) {
       setSelectedRunId(res.data.run.id);
       setTradesPage(1);
-      setActiveRun(res.data.activeRun ?? null);
-      void fetchRuns();
-      setFeedback({ type: 'ok', text: `Started Strategy Lab run "${res.data.run.name}".` });
-    } else if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
     }
+    await fetchRuns();
   };
 
   const handleCancelRun = async () => {
     if (!activeRun) return;
-    const res = await onLabWriteRequest(
-      `/api/lab/runs/${encodeURIComponent(activeRun.runId)}/cancel`,
-      'POST'
-    );
-    if (res.ok) {
-      setFeedback({ type: 'ok', text: 'Cancellation signal sent to active backtest run.' });
-    } else if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    }
-  };
-
-  const handleDeleteRun = async (id: string) => {
-    const res = await onLabWriteRequest(`/api/lab/runs/${encodeURIComponent(id)}`, 'DELETE');
-    if (res.ok) {
-      if (selectedRunId === id) {
-        setSelectedRunId(null);
-      }
-      void fetchRuns();
-      setFeedback({ type: 'ok', text: `Deleted Strategy Lab run ${id}.` });
-    } else if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    }
+    await onLabWriteRequest(`/api/lab/runs/${encodeURIComponent(activeRun.runId)}/cancel`, 'POST');
+    await fetchRuns();
   };
 
   const handleSaveToLibrary = async () => {
     if (!selectedDetail) return;
     setSavingToLib(true);
     setFeedback(null);
-    const res = await onLabWriteRequest<{
-      strategy?: CustomStrategySummary;
-      run?: LabRunSummary;
-    }>(`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/save-to-library`, 'POST', {});
+    const res = await onLabWriteRequest<{ strategy?: { id: string; name: string } }>(
+      `/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/save-to-library`,
+      'POST',
+      {}
+    );
     setSavingToLib(false);
-
-    if (res.ok && res.data?.strategy) {
-      void fetchRuns();
-      void fetchRunDetail(selectedDetail.id, tradesPage);
-      setFeedback({
-        type: 'ok',
-        text: `Saved "${res.data.strategy.name}" (${res.data.strategy.id}) to Strategy Library.`,
-      });
-    } else if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
+    if (!res.ok) {
+      setFeedback({ type: 'err', text: res.error ?? 'Failed to save strategy to library' });
+      return;
     }
+    setFeedback({
+      type: 'ok',
+      text: `Saved "${res.data?.strategy?.name ?? selectedDetail.name}" to Strategy Library (${res.data?.strategy?.id ?? ''}).`,
+    });
+    await fetchRuns();
+    await fetchRunDetail(selectedDetail.id, tradesPage);
   };
 
   const handleConfirmDeploy = async (accountId: string) => {
     if (!selectedDetail) return;
     setDeploying(true);
     setDeployError(null);
-    const res = await onLabWriteRequest<{
-      accountId?: string;
-      mode?: string;
-      notices?: string[];
-    }>(`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/deploy`, 'POST', {
-      accountId,
-    });
+    const res = await onLabWriteRequest<{ accountId?: string; mode?: string }>(
+      `/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/deploy`,
+      'POST',
+      { accountId }
+    );
     setDeploying(false);
-
-    if (res.ok) {
-      setDeployModalOpen(false);
-      void fetchRuns();
-      void fetchRunDetail(selectedDetail.id, tradesPage);
-      const accName = accounts.find((a) => a.id === accountId)?.name ?? accountId;
-      setFeedback({
-        type: 'ok',
-        text: `Deployed "${selectedDetail.name}" to ${accName} (mode preserved: ${res.data?.mode ?? 'PAPER'}).`,
-      });
-    } else {
+    if (!res.ok) {
       setDeployError(res.error ?? 'Failed to deploy strategy to account');
+      return;
     }
+    setDeployModalOpen(false);
+    const accName = accounts.find((a) => a.id === accountId)?.name ?? accountId;
+    setFeedback({
+      type: 'ok',
+      text: `Deployed "${selectedDetail.name}" 1:1 to ${accName} (mode preserved: ${res.data?.mode ?? 'PAPER'}).`,
+    });
+    await fetchRuns();
+    await fetchRunDetail(selectedDetail.id, tradesPage);
+    onDeployedToAccount?.(accountId);
   };
 
-  const totalPages = useMemo(() => {
-    if (!selectedDetail) return 1;
-    return Math.max(1, Math.ceil(selectedDetail.totalTradesCount / selectedDetail.tradesPageSize));
+  const handleDeleteRun = async (runId: string) => {
+    const res = await onLabWriteRequest(`/api/lab/runs/${encodeURIComponent(runId)}`, 'DELETE');
+    if (!res.ok) {
+      setFeedback({ type: 'err', text: res.error ?? 'Failed to delete run' });
+      return;
+    }
+    setCompareIds((prev) => prev.filter((id) => id !== runId));
+    if (selectedRunId === runId) {
+      setSelectedRunId(null);
+      setSelectedDetail(null);
+    }
+    await fetchRuns();
+  };
+
+  const toggleCompare = (runId: string) => {
+    setCompareIds((prev) => {
+      if (prev.includes(runId)) return prev.filter((id) => id !== runId);
+      if (prev.length >= 3) return [...prev.slice(1), runId];
+      return [...prev, runId];
+    });
+  };
+
+  // Equity Curve Chart Rendering
+  const chartSeries = useMemo(() => {
+    if (!selectedDetail?.equityCurve.length) return [];
+    const dedup = new Map<number, number>();
+    for (const pt of selectedDetail.equityCurve) {
+      dedup.set(Math.floor(pt.timestamp / 1000), pt.equity);
+    }
+    return Array.from(dedup.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
   }, [selectedDetail]);
 
-  const yearlyEntries = useMemo(() => {
-    if (!selectedDetail?.metrics?.yearlyRetPct) return [];
-    return Object.entries(selectedDetail.metrics.yearlyRetPct).sort((a, b) =>
-      a[0].localeCompare(b[0])
+  useEffect(() => {
+    const el = chartContainerRef.current;
+    if (!el || chartSeries.length === 0) return;
+
+    const { surfaceElevated, borderSubtle, textMuted, semanticGreen, semanticRed } =
+      getChartPalette();
+    const isPositive = (selectedDetail?.metrics?.retPct ?? 0) >= 0;
+    const lineColor = isPositive ? semanticGreen : semanticRed;
+
+    const chart = createChart(el, {
+      layout: {
+        background: { type: ColorType.Solid, color: surfaceElevated },
+        textColor: textMuted,
+        fontFamily: 'IBM Plex Mono, monospace',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: borderSubtle },
+        horzLines: { color: borderSubtle },
+      },
+      rightPriceScale: { borderColor: borderSubtle },
+      timeScale: { borderColor: borderSubtle, timeVisible: true, secondsVisible: false },
+      autoSize: true,
+    });
+
+    const area = chart.addSeries(AreaSeries, {
+      lineColor,
+      topColor: isPositive ? 'rgba(16, 185, 129, 0.25)' : 'rgba(239, 68, 68, 0.25)',
+      bottomColor: isPositive ? 'rgba(16, 185, 129, 0.02)' : 'rgba(239, 68, 68, 0.02)',
+      lineWidth: 2,
+      priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+    });
+
+    area.setData(chartSeries);
+    chart.timeScale().fitContent();
+
+    const observer = new ResizeObserver(() => {
+      chart.timeScale().fitContent();
+    });
+    observer.observe(el);
+
+    return () => {
+      observer.disconnect();
+      chart.remove();
+    };
+  }, [chartSeries, selectedDetail?.metrics?.retPct]);
+
+  const filteredCoverage = useMemo(() => {
+    const q = coverageSearch.trim().toUpperCase();
+    if (!q) return coverage;
+    return coverage.filter(
+      (row) =>
+        row.symbol.includes(q) ||
+        row.timeframe.includes(q) ||
+        (row.status ?? 'ACTIVE').includes(q)
     );
-  }, [selectedDetail]);
+  }, [coverage, coverageSearch]);
+
+  const visibleCoverage = showAllCoverage ? filteredCoverage : filteredCoverage.slice(0, 20);
+  const coverageSummaryAllTf = useMemo(
+    () => summarizeCoverageForTimeframe(coverage, syncTimeframe),
+    [coverage, syncTimeframe]
+  );
+
+  const metrics = selectedDetail?.metrics ?? null;
+  const totalPages = selectedDetail
+    ? Math.max(1, Math.ceil(selectedDetail.totalTradesCount / selectedDetail.tradesPageSize))
+    : 1;
 
   return (
-    <div className="space-y-5" data-testid="strategy-lab-panel">
+    <div className="space-y-4" data-testid="strategy-lab-panel">
       {/* Header Banner */}
-      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <FlaskConical className="h-4 w-4 text-accent-primary shrink-0" aria-hidden="true" />
-              <h2 className="text-sm font-semibold text-text-primary">
-                Isolated Strategy Lab
-              </h2>
-              <span className="rounded border border-border-strong bg-surface px-1.5 py-0.5 font-mono text-[10px] text-text-secondary">
-                CAUSAL SANDBOX
-              </span>
-            </div>
-            <p className="text-xs text-text-muted mt-1">
-              Multi-year backtesting on isolated SQLite datasets using ApexSleeve&apos;s exact live signal &amp; risk engines. Zero mutation to live positions, orders, or trading mode.
-            </p>
+      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <FlaskConical className="h-4 w-4 text-accent-primary shrink-0" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-text-primary">
+              Strategy Lab — Isolated Sandbox &amp; Full-Universe Replay
+            </h2>
+            <span className="font-mono text-[11px] text-semantic-green">
+              Zero Live Risk · 1:1 Live Setup Parity
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              void fetchDatasets();
-              void fetchRuns();
-            }}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover min-h-[38px] shrink-0"
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Refresh Lab
-          </button>
+          <p className="text-xs text-text-muted mt-1">
+            Sync individual coins, all active Bybit Linear USDT perpetuals, or bulk-import survivorship-free CSVs (including delisted coins). Validated runs deploy 1:1 to Live Sleeves without re-entering settings.
+          </p>
         </div>
 
-        {feedback && (
-          <div
-            role="status"
-            className={`mt-3 rounded-md border px-3 py-2 text-xs ${
-              feedback.type === 'ok'
-                ? 'border-semantic-green/40 bg-semantic-green-muted/20 text-semantic-green'
-                : 'border-semantic-red/40 bg-semantic-red-muted/20 text-semantic-red'
-            }`}
-          >
-            {feedback.text}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {activeRun ? (
+            <button
+              type="button"
+              onClick={() => void handleCancelRun()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-semantic-red bg-semantic-red/15 px-3 py-2 text-xs font-semibold text-semantic-red hover:bg-semantic-red/25 transition-colors whitespace-nowrap min-h-[38px]"
+            >
+              <Square className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Cancel Run ({activeRun.progressPct}%)</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={launching}
+              onClick={() => void handleLaunchRun()}
+              data-testid="lab-run-backtest-btn"
+              className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[38px]"
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{launching ? 'Starting...' : 'Run Lab Backtest'}</span>
+            </button>
+          )}
+        </div>
       </section>
 
-      {/* 1. Dataset Manager */}
-      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-text-primary flex items-center gap-1.5">
-              <Database className="h-3.5 w-3.5 text-accent-primary" aria-hidden="true" />
-              1. Historical Dataset Manager (Isolated Lab Store)
-            </h3>
-            <p className="text-[11px] text-text-muted mt-0.5">
-              Sync confirmed closed klines &amp; 8h funding from Bybit public V5 endpoints or import local OHLCV CSV files (up to 15 MB).
-            </p>
-          </div>
+      {feedback && (
+        <div
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`rounded-md border px-3.5 py-2.5 text-xs ${
+            feedback.type === 'err'
+              ? 'border-semantic-red/40 bg-semantic-red-muted/30 text-semantic-red'
+              : 'border-semantic-green/40 bg-semantic-green-muted/30 text-semantic-green'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* UNIFIED 6-SECTION STRATEGY SETUP FORM (1:1 WITH LIVE SLEEVES)        */}
+      {/* ==================================================================== */}
+      <StrategySetupForm
+        mode="lab"
+        idPrefix="lab"
+        draft={draft}
+        onChange={setDraft}
+        customStrategies={customStrategies}
+        activeCustomSpec={activeCustomSpec}
+        onSelectPreset={handleSelectPreset}
+        onSelectSavedStrategy={(id) => void handleSelectSavedStrategy(id)}
+        onCustomJsonLoaded={handleCustomJsonLoaded}
+        onLoadExampleSpec={(tpl) => void handleLoadExampleSpec(tpl)}
+        coverage={coverage}
+        liveAvailableSymbols={syncedSymbolsForDraftTf}
+        specParseError={specParseError}
+        disabled={Boolean(activeRun) || launching}
+        footerActions={
           <button
             type="button"
-            onClick={() => setCsvPanelOpen((v) => !v)}
-            data-testid="lab-toggle-csv-btn"
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover min-h-[36px] shrink-0"
+            disabled={Boolean(activeRun) || launching}
+            onClick={() => void handleLaunchRun()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[38px]"
           >
-            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            {csvPanelOpen ? 'Hide CSV Importer' : 'Import CSV'}
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{launching ? 'Starting...' : 'Run Lab Backtest'}</span>
           </button>
-        </div>
+        }
+      />
 
-        {/* Bybit Public Sync Controls */}
-        <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-3">
-          <div className="flex flex-wrap gap-1.5">
-            {SUPPORTED_TRADING_SYMBOLS.map((sym) => {
-              const active = syncSymbols.includes(sym);
-              return (
-                <button
-                  key={sym}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => toggleSymbolInList(sym, syncSymbols, setSyncSymbols)}
-                  className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors ${
-                    active
-                      ? 'border-accent-primary bg-accent-primary/15 text-text-primary font-semibold'
-                      : 'border-border-subtle bg-surface-elevated text-text-muted hover:text-text-primary'
-                  }`}
-                >
-                  {sym.replace('USDT', '')}
-                </button>
-              );
-            })}
+      {/* ==================================================================== */}
+      {/* HISTORICAL DATASET MANAGER (PUBLIC BYBIT SYNC + BULK DELISTED IMPORT)*/}
+      {/* ==================================================================== */}
+      <section
+        aria-label="Historical Dataset Manager"
+        className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Database className="h-4 w-4 text-accent-primary shrink-0" aria-hidden="true" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
+              Historical Dataset Store (Isolated SQLite)
+            </h3>
+            <span className="font-mono text-[11px] tabular-nums text-text-muted">
+              {coverage.length} series · {coverageSummaryAllTf.activeSymbols} active +{' '}
+              {coverageSummaryAllTf.delistedOrImportedSymbols} delisted/imported on {syncTimeframe}
+            </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setImportTab((t) => (t === 'single' ? 'none' : 'single'))}
+              data-testid="lab-toggle-csv-btn"
+              className={`inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap min-h-[34px] ${
+                importTab === 'single'
+                  ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                  : 'border-border-strong bg-surface text-text-primary hover:bg-surface-hover'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Import CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setImportTab((t) => (t === 'bulk' ? 'none' : 'bulk'))}
+              data-testid="lab-toggle-bulk-btn"
+              className={`inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap min-h-[34px] ${
+                importTab === 'bulk'
+                  ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                  : 'border-border-strong bg-surface text-text-primary hover:bg-surface-hover'
+              }`}
+            >
+              <FolderUp className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Bulk Import (Delisted / Offline)</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Public Bybit Sync Bar */}
+        <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 items-end">
             <div>
-              <label htmlFor="lab-sync-tf" className="block text-[11px] text-text-muted mb-1">
+              <label htmlFor="sync-tf" className="block text-[11px] text-text-muted mb-1">
                 Timeframe
               </label>
               <select
-                id="lab-sync-tf"
+                id="sync-tf"
                 value={syncTimeframe}
                 onChange={(e) => setSyncTimeframe(e.target.value as Timeframe)}
-                className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
+                className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-xs text-text-primary min-h-[36px]"
               >
                 {TIMEFRAMES.map((tf) => (
                   <option key={tf} value={tf}>
@@ -805,85 +991,132 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
                 ))}
               </select>
             </div>
+
             <div>
-              <label htmlFor="lab-sync-start" className="block text-[11px] text-text-muted mb-1">
-                Start Date (UTC)
+              <label htmlFor="sync-start" className="block text-[11px] text-text-muted mb-1">
+                From (UTC)
               </label>
               <input
-                id="lab-sync-start"
+                id="sync-start"
                 type="date"
                 value={syncStartDate}
                 onChange={(e) => setSyncStartDate(e.target.value)}
-                className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
+                className="w-full rounded-md border border-border-strong bg-surface-elevated px-2 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
               />
             </div>
+
             <div>
-              <label htmlFor="lab-sync-end" className="block text-[11px] text-text-muted mb-1">
-                End Date (UTC)
+              <label htmlFor="sync-end" className="block text-[11px] text-text-muted mb-1">
+                To (UTC)
               </label>
               <input
-                id="lab-sync-end"
+                id="sync-end"
                 type="date"
                 value={syncEndDate}
                 onChange={(e) => setSyncEndDate(e.target.value)}
-                className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
+                className="w-full rounded-md border border-border-strong bg-surface-elevated px-2 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
               />
             </div>
-            <label className="inline-flex items-center gap-2 text-xs text-text-secondary cursor-pointer min-h-[38px]">
-              <input
-                type="checkbox"
-                checked={syncIncludeFunding}
-                onChange={(e) => setSyncIncludeFunding(e.target.checked)}
-                className="h-4 w-4 accent-accent-primary"
-              />
-              <span>Include 8h Funding</span>
-            </label>
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={() => void handleSyncBybit()}
-              data-testid="lab-sync-bybit-btn"
-              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-primary px-3 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[38px]"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              {syncing ? 'Syncing Bybit...' : 'Sync Bybit Data'}
-            </button>
+
+            <div className="flex items-center h-[36px]">
+              <label className="inline-flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={syncIncludeFunding}
+                  onChange={(e) => setSyncIncludeFunding(e.target.checked)}
+                  className="rounded border-border-strong"
+                />
+                <span>Sync Funding</span>
+              </label>
+            </div>
+
+            <div className="col-span-2 flex flex-wrap items-center justify-end gap-2">
+              {syncing ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCancelSync()}
+                  data-testid="lab-cancel-sync-btn"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-semantic-red bg-semantic-red/15 px-3 py-1.5 text-xs font-semibold text-semantic-red hover:bg-semantic-red/25 transition-colors min-h-[36px]"
+                >
+                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Cancel Sync</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncDatasets(false)}
+                    data-testid="lab-sync-selected-btn"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[36px]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-accent-primary" aria-hidden="true" />
+                    <span>Sync Selected ({draft.symbols.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncDatasets(true)}
+                    data-testid="lab-sync-all-perps-btn"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-accent-primary bg-accent-primary/15 px-3 py-1.5 text-xs font-semibold text-accent-primary hover:bg-accent-primary/25 transition-colors whitespace-nowrap min-h-[36px]"
+                  >
+                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Sync All Active Bybit Linear Perps</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
+
+          {syncing && (
+            <div
+              role="status"
+              className="rounded border border-accent-primary/40 bg-accent-primary/10 px-3 py-2 text-xs font-mono text-text-primary flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                {syncProgress?.stage === 'DISCOVERY'
+                  ? 'Discovering active Bybit Linear USDT perpetual instruments...'
+                  : syncProgress
+                    ? `Syncing ${syncProgress.symbol} (${syncProgress.stage}) · ${syncProgress.completedSymbols}/${syncProgress.totalSymbols} symbols · ${syncProgress.fetchedBars} bars, ${syncProgress.fetchedFunding} funding`
+                    : 'Syncing Bybit V5 public market data...'}
+              </span>
+              {syncProgress && syncProgress.totalSymbols > 0 && (
+                <span>
+                  {Math.round((syncProgress.completedSymbols / syncProgress.totalSymbols) * 100)}%
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Collapsible CSV Importer */}
-        {csvPanelOpen && (
-          <div
-            className="rounded-md border border-accent-primary/40 bg-surface p-3 space-y-3"
-            data-testid="lab-csv-importer"
-          >
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+        {/* Single CSV Import Drawer */}
+        {importTab === 'single' && (
+          <div className="rounded-md border border-border-strong bg-surface p-3 space-y-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
               <div>
-                <label htmlFor="lab-csv-symbol" className="block text-[11px] text-text-muted mb-1">
-                  Target Symbol
+                <label htmlFor="csv-symbol" className="block text-[11px] text-text-muted mb-1">
+                  Symbol (*USDT)
                 </label>
-                <select
-                  id="lab-csv-symbol"
+                <input
+                  id="csv-symbol"
+                  data-testid="lab-csv-symbol"
+                  type="text"
                   value={csvSymbol}
-                  onChange={(e) => setCsvSymbol(e.target.value as TradingSymbol)}
-                  className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
-                >
-                  {SUPPORTED_TRADING_SYMBOLS.map((sym) => (
-                    <option key={sym} value={sym}>
-                      {sym}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(e) => setCsvSymbol(e.target.value.toUpperCase())}
+                  placeholder="WIFUSDT or LUNA2USDT"
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-xs font-mono uppercase text-text-primary min-h-[36px]"
+                />
               </div>
+
               <div>
-                <label htmlFor="lab-csv-tf" className="block text-[11px] text-text-muted mb-1">
+                <label htmlFor="csv-tf" className="block text-[11px] text-text-muted mb-1">
                   Timeframe
                 </label>
                 <select
-                  id="lab-csv-tf"
+                  id="csv-tf"
+                  data-testid="lab-csv-tf"
                   value={csvTimeframe}
                   onChange={(e) => setCsvTimeframe(e.target.value as Timeframe)}
-                  className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-xs text-text-primary min-h-[36px]"
                 >
                   {TIMEFRAMES.map((tf) => (
                     <option key={tf} value={tf}>
@@ -892,1107 +1125,671 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
                   ))}
                 </select>
               </div>
+
               <div>
-                <label className="block text-[11px] text-text-muted mb-1">
-                  Load CSV File
+                <label htmlFor="csv-status" className="block text-[11px] text-text-muted mb-1">
+                  Symbol Status
+                </label>
+                <select
+                  id="csv-status"
+                  value={csvStatus}
+                  onChange={(e) => setCsvStatus(e.target.value as LabSymbolStatus)}
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-xs text-text-primary min-h-[36px]"
+                >
+                  <option value="IMPORTED">IMPORTED</option>
+                  <option value="DELISTED">DELISTED (Closed Pair)</option>
+                  <option value="ACTIVE">ACTIVE</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="csv-listing" className="block text-[11px] text-text-muted mb-1">
+                  Listing Date (Optional)
                 </label>
                 <input
-                  type="file"
-                  accept=".csv,text/csv"
-                  onChange={(e) => void handleCsvFileUpload(e)}
-                  className="block w-full text-xs text-text-secondary file:mr-2 file:rounded file:border-0 file:bg-surface-elevated file:px-2.5 file:py-1.5 file:text-xs file:text-text-primary"
+                  id="csv-listing"
+                  type="date"
+                  value={csvListingDate}
+                  onChange={(e) => setCsvListingDate(e.target.value)}
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated px-2 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
+                />
+              </div>
+
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  disabled={csvImporting || !csvText.trim()}
+                  onClick={() => void handleImportCsv()}
+                  data-testid="lab-csv-submit-btn"
+                  className="w-full rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors min-h-[36px]"
+                >
+                  {csvImporting ? 'Importing...' : 'Import CSV'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="csv-ohlcv-text" className="block text-[11px] text-text-muted mb-1">
+                  OHLCV CSV (header: open_time,open,high,low,close,volume[,quote_volume,funding_rate])
+                </label>
+                <textarea
+                  id="csv-ohlcv-text"
+                  data-testid="lab-csv-textarea"
+                  rows={4}
+                  value={csvText}
+                  onChange={(e) => setCsvText(e.target.value)}
+                  placeholder="open_time,open,high,low,close,volume,quote_volume,funding_rate&#10;2024-01-01T00:00:00Z,42000,43000,41500,42800,1200,51360000,0.0001"
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated p-2 font-mono text-[11px] text-text-primary"
+                />
+              </div>
+              <div>
+                <label htmlFor="csv-funding-text" className="block text-[11px] text-text-muted mb-1">
+                  Optional Separate Funding CSV (header: funding_time,funding_rate)
+                </label>
+                <textarea
+                  id="csv-funding-text"
+                  rows={4}
+                  value={fundingCsvText}
+                  onChange={(e) => setFundingCsvText(e.target.value)}
+                  placeholder="funding_time,funding_rate&#10;2024-01-01T00:00:00Z,0.0001"
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated p-2 font-mono text-[11px] text-text-primary"
                 />
               </div>
             </div>
-
-            <div>
-              <label htmlFor="lab-csv-textarea" className="block text-[11px] text-text-muted mb-1">
-                CSV Content (required columns: open_time, open, high, low, close, volume; optional: quote_volume, funding_rate)
-              </label>
-              <textarea
-                id="lab-csv-textarea"
-                rows={4}
-                value={csvText}
-                onChange={(e) => setCsvText(e.target.value)}
-                placeholder="open_time,open,high,low,close,volume&#10;1704067200000,42000,42500,41800,42350,1520.5"
-                className="w-full rounded-md border border-border-strong bg-surface-elevated p-2.5 font-mono text-xs text-text-primary focus:border-accent-primary focus:outline-none"
-              />
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                disabled={csvImporting || !csvText.trim()}
-                onClick={() => void handleImportCsv()}
-                data-testid="lab-import-csv-submit"
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[38px]"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                {csvImporting ? 'Importing...' : `Import CSV into ${csvSymbol} (${csvTimeframe})`}
-              </button>
-            </div>
           </div>
         )}
 
-        {/* Coverage Table */}
-        {coverage.length === 0 ? (
-          <div className="rounded-md border border-dashed border-border-strong bg-surface px-4 py-5 text-center text-xs text-text-muted">
-            No isolated historical datasets loaded yet. Click <span className="text-text-primary font-medium">Sync Bybit Data</span> or <span className="text-text-primary font-medium">Import CSV</span> to populate Strategy Lab.
-          </div>
-        ) : (
-          <div className="overflow-x-auto rounded-md border border-border-subtle bg-surface">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-border-subtle text-[11px] text-text-muted">
-                  <th className="py-2 px-3">Symbol</th>
-                  <th className="py-2 px-3">TF</th>
-                  <th className="py-2 px-3 text-right">Candles</th>
-                  <th className="py-2 px-3">Date Span (UTC)</th>
-                  <th className="py-2 px-3">Source</th>
-                  <th className="py-2 px-3 text-right">8h Funding</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border-subtle/70 font-mono tabular-nums">
-                {coverage.map((c) => (
-                  <tr key={`${c.symbol}:${c.timeframe}`} className="hover:bg-surface-hover/40">
-                    <td className="py-2 px-3 font-semibold text-text-primary">{c.symbol}</td>
-                    <td className="py-2 px-3 text-text-secondary">{c.timeframe}</td>
-                    <td className="py-2 px-3 text-right text-text-primary">
-                      {c.barCount.toLocaleString()}
-                    </td>
-                    <td className="py-2 px-3 text-text-secondary whitespace-nowrap">
-                      {formatDateShort(c.minOpenTime)} → {formatDateShort(c.maxOpenTime)}
-                    </td>
-                    <td className="py-2 px-3 text-[11px] text-text-muted">
-                      {c.sources.join(', ') || '—'}
-                    </td>
-                    <td className="py-2 px-3 text-right text-text-secondary">
-                      {c.fundingCount.toLocaleString()}
-                    </td>
-                  </tr>
+        {/* Multi-File Bulk Historical Import Drawer (Survivorship-Free / Delisted Support) */}
+        {importTab === 'bulk' && (
+          <div className="rounded-md border border-border-strong bg-surface p-3 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <p className="text-xs text-text-secondary">
+                Select multiple <span className="font-mono">.csv</span> files (e.g.{' '}
+                <span className="font-mono">LUNA2USDT_1D.csv</span>,{' '}
+                <span className="font-mono">LUNA2USDT_funding.csv</span>). Symbols are inferred from filenames and paired automatically.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <select
+                  aria-label="Bulk import default timeframe"
+                  value={bulkTimeframe}
+                  onChange={(e) => setBulkTimeframe(e.target.value as Timeframe)}
+                  className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-xs text-text-primary min-h-[34px]"
+                >
+                  {TIMEFRAMES.map((tf) => (
+                    <option key={tf} value={tf}>
+                      {tf}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Bulk import default status"
+                  value={bulkStatus}
+                  onChange={(e) => setBulkStatus(e.target.value as LabSymbolStatus)}
+                  className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-xs text-text-primary min-h-[34px]"
+                >
+                  <option value="DELISTED">Tag as DELISTED</option>
+                  <option value="IMPORTED">Tag as IMPORTED</option>
+                  <option value="ACTIVE">Tag as ACTIVE</option>
+                </select>
+                <input
+                  ref={bulkFileInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  multiple
+                  onChange={(e) => void handleBulkFilesSelected(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => bulkFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[34px]"
+                >
+                  <FolderUp className="h-3.5 w-3.5 text-accent-primary" aria-hidden="true" />
+                  <span>Select CSV Files</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkImporting || bulkFiles.length === 0}
+                  onClick={() => void handleRunBulkImport()}
+                  className="rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[34px]"
+                >
+                  {bulkImporting ? 'Importing...' : `Import ${bulkFiles.length} File(s)`}
+                </button>
+              </div>
+            </div>
+
+            {bulkFiles.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 text-[11px] font-mono text-text-secondary">
+                {bulkFiles.slice(0, 16).map((f) => (
+                  <span
+                    key={f.filename}
+                    className="rounded border border-border-subtle bg-surface-elevated px-2 py-0.5"
+                  >
+                    {f.filename}
+                    {f.fundingCsvText ? ' (+funding)' : ''}
+                  </span>
                 ))}
-              </tbody>
-            </table>
+                {bulkFiles.length > 16 && <span>+{bulkFiles.length - 16} more</span>}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Searchable Dataset Coverage Table */}
+        {coverage.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="relative w-full max-w-xs">
+                <Search
+                  className="h-3.5 w-3.5 text-text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={coverageSearch}
+                  onChange={(e) => setCoverageSearch(e.target.value)}
+                  placeholder={`Search ${coverage.length} cached datasets...`}
+                  aria-label="Search cached datasets"
+                  className="w-full rounded-md border border-border-strong bg-surface pl-8 pr-2.5 py-1 text-xs font-mono text-text-primary placeholder:text-text-muted min-h-[32px]"
+                />
+              </div>
+              {filteredCoverage.length > 20 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllCoverage((v) => !v)}
+                  className="text-xs font-medium text-accent-primary hover:underline whitespace-nowrap"
+                >
+                  {showAllCoverage ? 'Show top 20' : `Show all ${filteredCoverage.length}`}
+                </button>
+              )}
+            </div>
+
+            <div className="overflow-x-auto max-h-60 overflow-y-auto rounded-md border border-border-subtle">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 bg-surface">
+                  <tr className="border-b border-border-subtle text-[11px] text-text-muted">
+                    <th className="py-1.5 px-2.5 font-medium">Symbol</th>
+                    <th className="py-1.5 px-2 font-medium">TF</th>
+                    <th className="py-1.5 px-2 font-medium">Status</th>
+                    <th className="py-1.5 px-2 font-medium text-right">Bars</th>
+                    <th className="py-1.5 px-2 font-medium">Range (UTC)</th>
+                    <th className="py-1.5 px-2 font-medium text-right">Funding Pts</th>
+                    <th className="py-1.5 px-2.5 font-medium text-right">Listing Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle/50 font-mono tabular-nums">
+                  {visibleCoverage.map((row) => (
+                    <tr key={`${row.symbol}-${row.timeframe}`} className="hover:bg-surface-hover/40">
+                      <td className="py-1.5 px-2.5 font-semibold text-text-primary">{row.symbol}</td>
+                      <td className="py-1.5 px-2 text-text-secondary">{row.timeframe}</td>
+                      <td className="py-1.5 px-2">
+                        <span
+                          className={`text-[10px] font-semibold ${
+                            row.status === 'DELISTED'
+                              ? 'text-semantic-amber'
+                              : row.status === 'IMPORTED'
+                                ? 'text-accent-primary'
+                                : 'text-semantic-green'
+                          }`}
+                        >
+                          {row.status ?? 'ACTIVE'}
+                        </span>
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-text-primary">
+                        {row.barCount.toLocaleString()}
+                      </td>
+                      <td className="py-1.5 px-2 text-text-muted">
+                        {formatDateShort(row.minOpenTime)} → {formatDateShort(row.maxOpenTime)}
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-text-secondary">
+                        {row.fundingCount.toLocaleString()}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right text-text-muted">
+                        {formatDateShort(row.listingTime ?? null)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>
 
-      {/* 2. Run Composer */}
-      <form
-        onSubmit={handleRunBacktest}
-        className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-text-primary">
-              2. Backtest Run Composer
+      {/* ==================================================================== */}
+      {/* RUN HISTORY & DETAIL REPORT                                          */}
+      {/* ==================================================================== */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        {/* Saved Lab Runs List */}
+        <section
+          aria-label="Strategy Lab Run History"
+          className="xl:col-span-4 rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
+              Lab Runs ({runs.length})
             </h3>
-            <p className="text-[11px] text-text-muted mt-0.5">
-              Strict causal execution (<code className="font-mono text-text-secondary">close[t-1] → open[t]</code>), stop-first intrabar checks, gap-through fills, 8h funding, and isolated margin liquidation caps.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {activeRun && (
+            {compareIds.length >= 2 && (
               <button
                 type="button"
-                onClick={() => void handleCancelRun()}
-                data-testid="lab-cancel-run-btn"
-                className="inline-flex items-center gap-1.5 rounded-md border border-semantic-red/50 bg-semantic-red-muted/20 px-3 py-2 text-xs font-semibold text-semantic-red hover:bg-semantic-red-muted/40 min-h-[38px]"
+                onClick={() => setCompareIds([])}
+                className="text-[11px] text-accent-primary hover:underline"
               >
-                <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                Cancel Run
+                Clear Compare ({compareIds.length})
               </button>
             )}
-            <button
-              type="submit"
-              disabled={launching || activeRun !== null}
-              data-testid="lab-run-backtest-btn"
-              className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[38px]"
-            >
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              {launching ? 'Starting...' : activeRun ? 'Backtest Running...' : 'Run Backtest'}
-            </button>
-          </div>
-        </div>
-
-        {/* Active Progress Bar */}
-        {activeRun && (
-          <div className="rounded-md border border-accent-primary/40 bg-surface p-3 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-text-primary">{activeRun.stage}</span>
-              <span className="font-mono tabular-nums text-accent-primary">
-                {activeRun.progressPct}%
-              </span>
-            </div>
-            <div className="h-1.5 w-full rounded bg-surface-elevated overflow-hidden">
-              <div
-                className="h-full bg-accent-primary transition-all duration-300"
-                style={{ width: `${Math.max(2, activeRun.progressPct)}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Strategy Source & Run Metadata */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div>
-            <label htmlFor="lab-run-name" className="block text-[11px] text-text-muted mb-1">
-              Run Label
-            </label>
-            <input
-              id="lab-run-name"
-              type="text"
-              value={runName}
-              onChange={(e) => setRunName(e.target.value)}
-              className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-text-primary min-h-[38px]"
-            />
           </div>
 
-          <div>
-            <span className="block text-[11px] text-text-muted mb-1">Strategy Source</span>
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => setSourceType('PRESET')}
-                className={`rounded-md border px-2.5 py-2 text-xs font-medium min-h-[38px] ${
-                  sourceType === 'PRESET'
-                    ? 'border-accent-primary bg-accent-primary/15 text-text-primary'
-                    : 'border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
-                }`}
-              >
-                Built-in Preset
-              </button>
-              <button
-                type="button"
-                onClick={() => setSourceType('CUSTOM_SPEC')}
-                className={`rounded-md border px-2.5 py-2 text-xs font-medium min-h-[38px] ${
-                  sourceType === 'CUSTOM_SPEC'
-                    ? 'border-accent-primary bg-accent-primary/15 text-text-primary'
-                    : 'border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
-                }`}
-              >
-                Custom JSON Spec
-              </button>
-            </div>
-          </div>
-
-          {sourceType === 'PRESET' ? (
-            <div>
-              <label htmlFor="lab-preset-select" className="block text-[11px] text-text-muted mb-1">
-                Built-in Preset
-              </label>
-              <select
-                id="lab-preset-select"
-                value={preset}
-                onChange={(e) => setPreset(e.target.value as PresetName)}
-                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
-              >
-                <option value="D34_ST34_ISO1Pct">D34_ST34_ISO1Pct (Engine C · ISO 1%)</option>
-                <option value="8Sleeve_Dual">8Sleeve_Dual (Keltner + Supertrend)</option>
-                <option value="4Coin_Keltner">4Coin_Keltner (Engine A)</option>
-              </select>
-            </div>
-          ) : (
-            <div>
-              <span className="block text-[11px] text-text-muted mb-1">Custom Spec Input</span>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setCustomSourceMode('SAVED')}
-                  className={`rounded-md border px-2 py-2 text-xs font-medium min-h-[38px] ${
-                    customSourceMode === 'SAVED'
-                      ? 'border-accent-primary bg-accent-primary/15 text-text-primary'
-                      : 'border-border-subtle bg-surface text-text-secondary'
-                  }`}
-                >
-                  Saved Library ({customStrategies.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCustomSourceMode('INLINE')}
-                  className={`rounded-md border px-2 py-2 text-xs font-medium min-h-[38px] ${
-                    customSourceMode === 'INLINE'
-                      ? 'border-accent-primary bg-accent-primary/15 text-text-primary'
-                      : 'border-border-subtle bg-surface text-text-secondary'
-                  }`}
-                >
-                  Paste / Upload JSON
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Custom Strategy Selector or Inline JSON */}
-        {sourceType === 'CUSTOM_SPEC' && customSourceMode === 'SAVED' && (
-          <div>
-            <label htmlFor="lab-saved-spec-select" className="block text-[11px] text-text-muted mb-1">
-              Select Strategy from Library (<code className="font-mono text-text-secondary">custom_strategies</code>)
-            </label>
-            <select
-              id="lab-saved-spec-select"
-              value={selectedStrategyId}
-              onChange={(e) => setSelectedStrategyId(e.target.value)}
-              className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
-            >
-              {customStrategies.length === 0 ? (
-                <option value="">No saved strategies yet — switch to Paste/Upload JSON or save a Lab run</option>
-              ) : (
-                customStrategies.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.id} · {s.timeframe} · {s.symbolMode})
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-        )}
-
-        {sourceType === 'CUSTOM_SPEC' && customSourceMode === 'INLINE' && (
-          <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-text-muted">
-                Paste <code className="font-mono text-text-secondary">apexsleeve.strategy.v1</code> JSON or upload a <code className="font-mono text-text-secondary">.strategy.json</code> file
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleLoadExampleJson('idls-v2')}
-                  className="rounded border border-accent-primary/50 bg-accent-primary/10 px-2.5 py-1 text-[11px] text-text-primary hover:bg-accent-primary/20"
-                >
-                  Load IDLS-v2 Example
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleLoadExampleJson('d34')}
-                  className="rounded border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-secondary hover:text-text-primary"
-                >
-                  Load D34/ST3.4 Example
-                </button>
-                <label className="cursor-pointer rounded border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-secondary hover:text-text-primary">
-                  Upload .json
-                  <input
-                    type="file"
-                    accept=".json,application/json"
-                    onChange={(e) => void handleJsonFileUpload(e)}
-                    className="sr-only"
-                  />
-                </label>
-              </div>
-            </div>
-            <textarea
-              rows={5}
-              value={inlineSpecJson}
-              onChange={(e) => setInlineSpecJson(e.target.value)}
-              placeholder='{"schemaVersion": "apexsleeve.strategy.v1", ...}'
-              className="w-full rounded-md border border-border-strong bg-surface-elevated p-2 font-mono text-xs text-text-primary focus:border-accent-primary focus:outline-none"
-            />
-          </div>
-        )}
-
-        {/* Universe Symbols */}
-        <div className="space-y-1.5">
-          <span className="block text-[11px] text-text-muted">
-            Simulation Universe ({runSymbols.length} selected)
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {SUPPORTED_TRADING_SYMBOLS.map((sym) => {
-              const active = runSymbols.includes(sym);
-              return (
-                <button
-                  key={sym}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => toggleSymbolInList(sym, runSymbols, setRunSymbols)}
-                  className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors ${
-                    active
-                      ? 'border-accent-primary bg-accent-primary/15 text-text-primary font-semibold'
-                      : 'border-border-subtle bg-surface text-text-muted hover:text-text-primary'
-                  }`}
-                >
-                  {sym.replace('USDT', '')}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Simulation & Risk Parameters Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          <div>
-            <label htmlFor="lab-tf" className="block text-[11px] text-text-muted mb-1">
-              Timeframe
-            </label>
-            <select
-              id="lab-tf"
-              value={timeframe}
-              onChange={(e) => setTimeframe(e.target.value as Timeframe)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
-            >
-              {TIMEFRAMES.map((tf) => (
-                <option key={tf} value={tf}>
-                  {tf}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="lab-benchmark" className="block text-[11px] text-text-muted mb-1">
-              Regime Benchmark
-            </label>
-            <select
-              id="lab-benchmark"
-              value={benchmarkSymbol}
-              onChange={(e) => setBenchmarkSymbol(e.target.value as TradingSymbol)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
-            >
-              {SUPPORTED_TRADING_SYMBOLS.map((sym) => (
-                <option key={sym} value={sym}>
-                  {sym}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="lab-start-date" className="block text-[11px] text-text-muted mb-1">
-              Start Date (opt)
-            </label>
-            <input
-              id="lab-start-date"
-              type="date"
-              value={runStartDate}
-              onChange={(e) => setRunStartDate(e.target.value)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-end-date" className="block text-[11px] text-text-muted mb-1">
-              End Date (opt)
-            </label>
-            <input
-              id="lab-end-date"
-              type="date"
-              value={runEndDate}
-              onChange={(e) => setRunEndDate(e.target.value)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-init-eq" className="block text-[11px] text-text-muted mb-1">
-              Initial Equity ($)
-            </label>
-            <input
-              id="lab-init-eq"
-              type="number"
-              min="100"
-              step="any"
-              value={initialEquity}
-              onChange={(e) => setInitialEquity(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-iso-cap" className="block text-[11px] text-text-muted mb-1">
-              Isolated Cap (%)
-            </label>
-            <input
-              id="lab-iso-cap"
-              type="number"
-              step="any"
-              min="0.1"
-              max="100"
-              placeholder="Cross"
-              value={isolatedCapStr}
-              onChange={(e) => setIsolatedCapStr(e.target.value)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="lab-risk-pct" className="block text-[11px] text-text-muted mb-1">
-              Risk / Trade (%)
-            </label>
-            <input
-              id="lab-risk-pct"
-              type="number"
-              step="any"
-              min="0.1"
-              max="25"
-              value={riskPerTradePct}
-              onChange={(e) => setRiskPerTradePct(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-max-lev" className="block text-[11px] text-text-muted mb-1">
-              Max Leverage (x)
-            </label>
-            <input
-              id="lab-max-lev"
-              type="number"
-              step="any"
-              min="1"
-              max="25"
-              value={maxLeverage}
-              onChange={(e) => setMaxLeverage(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-gross-lev" className="block text-[11px] text-text-muted mb-1">
-              Gross Lev Cap (x)
-            </label>
-            <input
-              id="lab-gross-lev"
-              type="number"
-              step="any"
-              min="1"
-              max="25"
-              value={maxGrossLeverageCap}
-              onChange={(e) => setMaxGrossLeverageCap(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-max-pos" className="block text-[11px] text-text-muted mb-1">
-              Max Concurrent
-            </label>
-            <input
-              id="lab-max-pos"
-              type="number"
-              step="1"
-              min="1"
-              max="32"
-              value={maxConcurrentPositions}
-              onChange={(e) => setMaxConcurrentPositions(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-cooldown" className="block text-[11px] text-text-muted mb-1">
-              Cooldown Bars
-            </label>
-            <input
-              id="lab-cooldown"
-              type="number"
-              step="1"
-              min="0"
-              max="100"
-              value={cooldownBars}
-              onChange={(e) => setCooldownBars(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-order-mode" className="block text-[11px] text-text-muted mb-1">
-              Order Mode
-            </label>
-            <select
-              id="lab-order-mode"
-              value={orderMode}
-              onChange={(e) => setOrderMode(e.target.value as OrderMode)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs text-text-primary min-h-[36px]"
-            >
-              <option value="POST_ONLY_LIMIT">Post-Only Limit</option>
-              <option value="POST_ONLY_CHASE">Post-Only Chase</option>
-              <option value="TWAP_SLICE">TWAP Slice</option>
-              <option value="MARKET">Market (Taker)</option>
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="lab-sl-atr" className="block text-[11px] text-text-muted mb-1">
-              SL ATR Mult
-            </label>
-            <input
-              id="lab-sl-atr"
-              type="number"
-              step="any"
-              min="0.25"
-              max="15"
-              value={slAtrMultiplier}
-              onChange={(e) => setSlAtrMultiplier(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-sl-min" className="block text-[11px] text-text-muted mb-1">
-              SL Min / Max (%)
-            </label>
-            <div className="grid grid-cols-2 gap-1">
-              <input
-                id="lab-sl-min"
-                aria-label="SL Min %"
-                type="number"
-                step="any"
-                min="0.1"
-                value={slMinDistancePct}
-                onChange={(e) => setSlMinDistancePct(Number(e.target.value))}
-                className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-              />
-              <input
-                aria-label="SL Max %"
-                type="number"
-                step="any"
-                min="0.5"
-                value={slMaxDistancePct}
-                onChange={(e) => setSlMaxDistancePct(Number(e.target.value))}
-                className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-              />
-            </div>
-          </div>
-          <div>
-            <label htmlFor="lab-tp-r" className="block text-[11px] text-text-muted mb-1">
-              TP R-Mult (blank=none)
-            </label>
-            <input
-              id="lab-tp-r"
-              type="number"
-              step="any"
-              min="0.5"
-              placeholder="Signal exit"
-              value={tpRMultipleStr}
-              onChange={(e) => setTpRMultipleStr(e.target.value)}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="lab-fee-bps" className="block text-[11px] text-text-muted mb-1">
-              Maker / Taker bps
-            </label>
-            <div className="grid grid-cols-2 gap-1">
-              <input
-                id="lab-fee-bps"
-                aria-label="Maker fee bps"
-                type="number"
-                step="any"
-                min="0"
-                value={feeBpsMaker}
-                onChange={(e) => setFeeBpsMaker(Number(e.target.value))}
-                className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-              />
-              <input
-                aria-label="Taker fee bps"
-                type="number"
-                step="any"
-                min="0"
-                value={feeBpsTaker}
-                onChange={(e) => setFeeBpsTaker(Number(e.target.value))}
-                className="w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-              />
-            </div>
-          </div>
-          <div>
-            <label htmlFor="lab-slip-bps" className="block text-[11px] text-text-muted mb-1">
-              Slippage (bps)
-            </label>
-            <input
-              id="lab-slip-bps"
-              type="number"
-              step="any"
-              min="0"
-              value={slippageBps}
-              onChange={(e) => setSlippageBps(Number(e.target.value))}
-              className="w-full rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-text-primary min-h-[36px]"
-            />
-          </div>
-          <div className="flex flex-col justify-center gap-1.5 pt-3">
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-text-secondary cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeFunding}
-                onChange={(e) => setIncludeFunding(e.target.checked)}
-                className="h-3.5 w-3.5 accent-accent-primary"
-              />
-              <span>8h Funding</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-text-secondary cursor-pointer">
-              <input
-                type="checkbox"
-                checked={useTrailingAtrStop}
-                onChange={(e) => setUseTrailingAtrStop(e.target.checked)}
-                className="h-3.5 w-3.5 accent-accent-primary"
-              />
-              <span>Trail ATR ({trailingAtrMultiplier}x)</span>
-            </label>
-          </div>
-        </div>
-      </form>
-
-      {/* 3. Saved Runs Leaderboard */}
-      <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-text-primary">
-              3. Saved Strategy Lab Runs ({runs.length})
-            </h3>
-            <p className="text-[11px] text-text-muted">
-              Select any run to inspect equity curve, yearly returns, trade ledger, export shareable JSON, or deploy to a live/paper account.
+          {runs.length === 0 ? (
+            <p className="text-xs text-text-muted py-6 text-center">
+              No Strategy Lab runs yet. Sync or import data and click Run Lab Backtest above.
             </p>
-          </div>
-        </div>
-
-        {runs.length === 0 ? (
-          <div className="rounded-md border border-dashed border-border-strong bg-surface px-4 py-5 text-center text-xs text-text-muted">
-            No Strategy Lab backtest runs yet. Load historical data above and click <span className="text-text-primary font-medium">Run Backtest</span>.
-          </div>
-        ) : (
-          <div className="overflow-x-auto rounded-md border border-border-subtle bg-surface">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-border-subtle text-[11px] text-text-muted">
-                  <th className="py-2 px-3">Run / Source</th>
-                  <th className="py-2 px-2">Status</th>
-                  <th className="py-2 px-2">TF</th>
-                  <th className="py-2 px-2 text-right">Return</th>
-                  <th className="py-2 px-2 text-right">CAGR</th>
-                  <th className="py-2 px-2 text-right">Sharpe</th>
-                  <th className="py-2 px-2 text-right">Max DD</th>
-                  <th className="py-2 px-2 text-right">PF</th>
-                  <th className="py-2 px-2 text-right">Trades</th>
-                  <th className="py-2 px-2 text-right">Worst Trade</th>
-                  <th className="py-2 px-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border-subtle/70">
-                {runs.map((r) => {
-                  const selected = r.id === selectedRunId;
-                  const m = r.metrics;
-                  const worstPass = m ? m.worstTradePct >= -1.01 : false;
-                  return (
-                    <tr
-                      key={r.id}
-                      onClick={() => {
-                        setSelectedRunId(r.id);
-                        setTradesPage(1);
-                      }}
-                      className={`cursor-pointer transition-colors ${
-                        selected ? 'bg-accent-primary/10' : 'hover:bg-surface-hover/50'
-                      }`}
-                    >
-                      <td className="py-2.5 px-3">
-                        <div className="font-medium text-text-primary flex flex-wrap items-center gap-1.5">
-                          <span>{r.name}</span>
-                          {r.promotedStrategyId && (
-                            <span className="rounded bg-accent-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-accent-primary">
-                              LIBRARY
-                            </span>
-                          )}
-                          {r.deployedAccountId && (
-                            <span className="rounded bg-semantic-green-muted px-1.5 py-0.5 font-mono text-[10px] text-semantic-green">
-                              DEPLOYED
-                            </span>
-                          )}
+          ) : (
+            <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
+              {runs.map((run) => {
+                const isSelected = run.id === selectedRunId;
+                const isCompared = compareIds.includes(run.id);
+                return (
+                  <div
+                    key={run.id}
+                    className={`rounded-md border p-2.5 transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-accent-primary bg-accent-primary/10'
+                        : 'border-border-subtle bg-surface hover:border-border-strong'
+                    }`}
+                    onClick={() => {
+                      setSelectedRunId(run.id);
+                      setTradesPage(1);
+                    }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-text-primary truncate">
+                          {run.name}
                         </div>
-                        <div className="font-mono text-[10px] text-text-muted">
-                          {r.sourceType === 'PRESET' ? r.preset : `CUSTOM (${r.strategyId ?? 'inline'})`} · {formatDateTimeShort(r.createdAt)}
+                        <div className="text-[11px] font-mono text-text-muted mt-0.5">
+                          {run.timeframe} · {run.config.symbols.length} sym · {run.status}
                         </div>
-                      </td>
-                      <td className="py-2.5 px-2 font-mono text-[11px]">
-                        <span
-                          className={
-                            r.status === 'COMPLETED'
-                              ? 'text-semantic-green'
-                              : r.status === 'RUNNING'
-                                ? 'text-accent-primary'
-                                : r.status === 'FAILED'
-                                  ? 'text-semantic-red'
-                                  : 'text-semantic-amber'
-                          }
-                        >
-                          {r.status}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-2 font-mono text-text-secondary">{r.timeframe}</td>
-                      <td
-                        className={`py-2.5 px-2 text-right font-mono tabular-nums ${
-                          !m
-                            ? 'text-text-muted'
-                            : m.retPct >= 0
-                              ? 'text-semantic-green'
-                              : 'text-semantic-red'
-                        }`}
-                      >
-                        {m ? formatPct(m.retPct) : '—'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
-                        {m ? formatPct(m.cagrPct) : '—'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-primary">
-                        {m ? m.sharpe.toFixed(2) : '—'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-semantic-red">
-                        {m ? `-${m.maxDdPct.toFixed(2)}%` : '—'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
-                        {m ? formatPf(m.profitFactor) : '—'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary">
-                        {m ? m.trades : '—'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums">
-                        {m ? (
-                          <span
-                            className={
-                              worstPass ? 'text-semantic-green' : 'text-semantic-amber'
-                            }
-                            title={
-                              worstPass
-                                ? 'Worst trade within -1.00% isolated equity cap'
-                                : 'Worst trade exceeded -1.00% equity'
-                            }
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {run.status === 'COMPLETED' && (
+                          <button
+                            type="button"
+                            title="Compare run"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleCompare(run.id);
+                            }}
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                              isCompared
+                                ? 'border-accent-primary bg-accent-primary/20 text-accent-primary'
+                                : 'border-border-subtle text-text-muted hover:text-text-primary'
+                            }`}
                           >
-                            {m.worstTradePct.toFixed(2)}%
-                          </span>
-                        ) : (
-                          '—'
+                            {isCompared ? 'CMP' : '+Cmp'}
+                          </button>
                         )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right">
                         <button
                           type="button"
-                          aria-label={`Delete run ${r.name}`}
-                          disabled={r.status === 'RUNNING'}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            void handleDeleteRun(r.id);
+                          aria-label={`Delete run ${run.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteRun(run.id);
                           }}
-                          className="rounded p-1.5 text-text-muted hover:text-semantic-red hover:bg-surface-hover disabled:opacity-35"
+                          className="rounded p-1 text-text-muted hover:text-semantic-red"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                      </div>
+                    </div>
 
-      {/* 4. Selected Run Detail View */}
-      {selectedDetail && (
-        <section
-          className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4"
-          data-testid="lab-run-detail"
-        >
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-border-subtle">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-semibold text-text-primary">{selectedDetail.name}</h3>
-                <span className="font-mono text-[11px] text-text-muted">{selectedDetail.id}</span>
-                {selectedDetail.promotedStrategyId && (
-                  <span className="inline-flex items-center gap-1 rounded bg-accent-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-accent-primary">
-                    <Check className="h-3 w-3" aria-hidden="true" />
-                    Library: {selectedDetail.promotedStrategyId}
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-text-muted mt-0.5 font-mono">
-                {selectedDetail.config.symbols.join(', ')} · {selectedDetail.timeframe} · Init{' '}
-                {formatUsdt(selectedDetail.config.initialEquity)} ·{' '}
-                {selectedDetail.config.isolatedMarginCapPct !== null
-                  ? `ISO Cap ${selectedDetail.config.isolatedMarginCapPct}%`
-                  : 'Cross Margin'}
-              </p>
-            </div>
-
-            {selectedDetail.status === 'COMPLETED' && (
-              <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href={`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/export-spec`}
-                  download
-                  data-testid="lab-export-json-btn"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover min-h-[38px]"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export Strategy JSON
-                </a>
-                <button
-                  type="button"
-                  disabled={savingToLib}
-                  onClick={() => void handleSaveToLibrary()}
-                  data-testid="lab-save-library-btn"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-accent-primary/50 bg-accent-primary/15 px-3 py-2 text-xs font-semibold text-accent-primary hover:bg-accent-primary/25 disabled:opacity-50 min-h-[38px]"
-                >
-                  <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                  {savingToLib ? 'Saving...' : 'Save to Library'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDeployError(null);
-                    setDeployModalOpen(true);
-                  }}
-                  data-testid="lab-deploy-bot-btn"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover min-h-[38px]"
-                >
-                  <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
-                  Deploy to Bot
-                </button>
-              </div>
-            )}
-          </div>
-
-          {selectedDetail.errorText && (
-            <div className="rounded-md border border-semantic-red/40 bg-semantic-red-muted/20 px-3 py-2 text-xs text-semantic-red">
-              {selectedDetail.errorText}
-            </div>
-          )}
-
-          {/* KPI Strip */}
-          {selectedDetail.metrics && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="rounded-md border border-border-subtle bg-surface p-3">
-                <div className="text-[11px] text-text-muted">Final Equity / Return</div>
-                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-text-primary">
-                  {formatUsdt(selectedDetail.metrics.finalEquity)}
-                </div>
-                <div
-                  className={`font-mono tabular-nums text-xs ${
-                    selectedDetail.metrics.retPct >= 0
-                      ? 'text-semantic-green'
-                      : 'text-semantic-red'
-                  }`}
-                >
-                  {formatPct(selectedDetail.metrics.retPct)} · CAGR {formatPct(selectedDetail.metrics.cagrPct)}
-                </div>
-              </div>
-
-              <div className="rounded-md border border-border-subtle bg-surface p-3">
-                <div className="text-[11px] text-text-muted">Sharpe / Sortino / Calmar</div>
-                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-text-primary">
-                  {selectedDetail.metrics.sharpe.toFixed(2)} / {selectedDetail.metrics.sortino.toFixed(2)}
-                </div>
-                <div className="font-mono tabular-nums text-xs text-text-muted">
-                  Calmar {selectedDetail.metrics.calmar.toFixed(2)}
-                </div>
-              </div>
-
-              <div className="rounded-md border border-border-subtle bg-surface p-3">
-                <div className="text-[11px] text-text-muted">Max Drawdown / PF</div>
-                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-semantic-red">
-                  -{selectedDetail.metrics.maxDdPct.toFixed(2)}%
-                </div>
-                <div className="font-mono tabular-nums text-xs text-text-secondary">
-                  PF {formatPf(selectedDetail.metrics.profitFactor)} · Win {selectedDetail.metrics.winRate.toFixed(1)}%
-                </div>
-              </div>
-
-              <div className="rounded-md border border-border-subtle bg-surface p-3">
-                <div className="text-[11px] text-text-muted">Tail Risk &amp; Costs</div>
-                <div
-                  className={`mt-1 font-mono tabular-nums text-sm font-semibold ${
-                    selectedDetail.metrics.worstTradePct >= -1.01
-                      ? 'text-semantic-green'
-                      : 'text-semantic-amber'
-                  }`}
-                >
-                  Worst {selectedDetail.metrics.worstTradePct.toFixed(2)}%
-                </div>
-                <div className="font-mono tabular-nums text-[11px] text-text-muted">
-                  &gt;1% Loss: {selectedDetail.metrics.tradesOver1PctLoss} · ISO Liq: {selectedDetail.metrics.isoLiqCount} · Fees {selectedDetail.metrics.feesPaidPct.toFixed(2)}%
-                </div>
-              </div>
-            </div>
-          )}
-
-          {selectedDetail.metrics &&
-            selectedDetail.metrics.spotCollateralRebalances !== undefined && (
-              <div className="rounded-md border border-border-subtle bg-surface p-3 flex flex-wrap items-center gap-x-6 gap-y-1.5 text-xs font-mono tabular-nums">
-                <span className="font-sans text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
-                  Spot BTC Collateral Overlay
-                </span>
-                <span className="text-text-primary">
-                  Final Spot BTC: {(selectedDetail.metrics.spotBtcQtyFinal ?? 0).toFixed(5)} BTC
-                </span>
-                <span className="text-text-secondary">
-                  Rebalances: {selectedDetail.metrics.spotCollateralRebalances}
-                </span>
-                <span className="text-semantic-amber">
-                  USDT Borrow Interest: {formatUsdt(selectedDetail.metrics.usdtBorrowInterestUsdt ?? 0)}
-                </span>
-              </div>
-            )}
-
-          {/* Equity Curve Chart */}
-          {selectedDetail.equityCurve.length > 0 && (
-            <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-text-secondary">
-                  Simulated Equity Curve (Mark-to-Market, Net of Fees &amp; 8h Funding)
-                </span>
-                <span className="font-mono text-[11px] text-text-muted">
-                  {selectedDetail.equityCurve.length} pts
-                </span>
-              </div>
-              <div ref={chartContainerRef} className="w-full h-[240px]" />
-            </div>
-          )}
-
-          {/* Yearly Return Grid */}
-          {yearlyEntries.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium text-text-secondary">Yearly Returns (UTC)</div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2">
-                {yearlyEntries.map(([year, ret]) => (
-                  <div
-                    key={year}
-                    className="rounded-md border border-border-subtle bg-surface px-3 py-2 flex items-center justify-between font-mono text-xs tabular-nums"
-                  >
-                    <span className="text-text-muted">{year}</span>
-                    <span
-                      className={
-                        ret >= 0 ? 'text-semantic-green font-semibold' : 'text-semantic-red font-semibold'
-                      }
-                    >
-                      {formatPct(ret)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Parity Notices */}
-          {detailNotices.length > 0 && (
-            <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-semantic-amber">
-                Live Execution Parity Notes
-              </div>
-              <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-text-secondary">
-                {detailNotices.map((n, idx) => (
-                  <li key={idx}>{n}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {/* Paginated Trades Ledger */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-medium text-text-secondary">
-                Trade Ledger ({selectedDetail.totalTradesCount.toLocaleString()} total trades)
-              </div>
-              <div className="flex items-center gap-2">
-                <a
-                  href={`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/trades.csv`}
-                  download
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export Trades CSV
-                </a>
-                {totalPages > 1 && (
-                  <div className="flex items-center gap-1 text-[11px] font-mono">
-                    <button
-                      type="button"
-                      disabled={tradesPage <= 1}
-                      onClick={() => setTradesPage((p) => Math.max(1, p - 1))}
-                      className="rounded border border-border-strong bg-surface px-2 py-1 text-text-secondary disabled:opacity-40"
-                    >
-                      Prev
-                    </button>
-                    <span className="px-1.5 text-text-muted">
-                      {tradesPage}/{totalPages}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={tradesPage >= totalPages}
-                      onClick={() => setTradesPage((p) => Math.min(totalPages, p + 1))}
-                      className="rounded border border-border-strong bg-surface px-2 py-1 text-text-secondary disabled:opacity-40"
-                    >
-                      Next
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {selectedDetail.trades.length === 0 ? (
-              <div className="rounded-md border border-border-subtle bg-surface px-3 py-4 text-center text-xs text-text-muted">
-                No closed trades recorded for this run.
-              </div>
-            ) : (
-              <div className="overflow-x-auto rounded-md border border-border-subtle bg-surface">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-border-subtle text-[11px] text-text-muted">
-                      <th className="py-2 px-2.5">Symbol</th>
-                      <th className="py-2 px-2">Side</th>
-                      <th className="py-2 px-2">Entry → Exit (UTC)</th>
-                      <th className="py-2 px-2 text-right">Entry</th>
-                      <th className="py-2 px-2 text-right">Exit</th>
-                      <th className="py-2 px-2">Reason</th>
-                      <th className="py-2 px-2 text-right">Fees / Fund</th>
-                      <th className="py-2 px-2 text-right">Net PnL</th>
-                      <th className="py-2 px-2.5 text-right">Eq % / R</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border-subtle/70 font-mono tabular-nums">
-                    {selectedDetail.trades.map((t) => (
-                      <tr key={t.id} className="hover:bg-surface-hover/40">
-                        <td className="py-2 px-2.5 font-semibold text-text-primary">{t.symbol}</td>
-                        <td className="py-2 px-2">
-                          <span
-                            className={
-                              t.side === 'LONG' ? 'text-semantic-green' : 'text-semantic-red'
-                            }
-                          >
-                            {t.side}
-                          </span>
-                        </td>
-                        <td className="py-2 px-2 text-[11px] text-text-muted whitespace-nowrap">
-                          {formatDateTimeShort(t.entryTime)} → {formatDateTimeShort(t.exitTime)}
-                        </td>
-                        <td className="py-2 px-2 text-right text-text-secondary">{t.entryPrice}</td>
-                        <td className="py-2 px-2 text-right text-text-secondary">{t.exitPrice}</td>
-                        <td className="py-2 px-2 text-[11px]">
-                          <span
-                            className={
-                              t.exitReason === 'ISO_LIQ'
-                                ? 'text-semantic-amber font-semibold'
-                                : t.exitReason === 'STOP_LOSS'
-                                  ? 'text-semantic-red'
-                                  : t.exitReason === 'TAKE_PROFIT'
-                                    ? 'text-semantic-green'
-                                    : 'text-text-secondary'
-                            }
-                          >
-                            {t.exitReason}
-                          </span>
-                        </td>
-                        <td className="py-2 px-2 text-right text-[11px] text-text-muted whitespace-nowrap">
-                          -{t.feesUsdt.toFixed(2)} / {t.fundingUsdt >= 0 ? '+' : ''}
-                          {t.fundingUsdt.toFixed(2)}
-                        </td>
-                        <td
-                          className={`py-2 px-2 text-right font-semibold ${
-                            t.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                          }`}
+                    {run.metrics && (
+                      <div className="grid grid-cols-3 gap-1.5 mt-2 pt-1.5 border-t border-border-subtle/50 font-mono text-[11px] tabular-nums">
+                        <span
+                          className={
+                            run.metrics.retPct >= 0 ? 'text-semantic-green font-semibold' : 'text-semantic-red font-semibold'
+                          }
                         >
-                          {t.netPnl >= 0 ? '+' : ''}
-                          {formatUsdt(t.netPnl)}
-                        </td>
-                        <td
-                          className={`py-2 px-2.5 text-right text-[11px] whitespace-nowrap ${
-                            t.pnlPctEquity >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                          }`}
-                        >
-                          {t.pnlPctEquity >= 0 ? '+' : ''}
-                          {t.pnlPctEquity.toFixed(2)}% ({t.rMultiple.toFixed(2)}R)
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                          {formatPct(run.metrics.retPct)}
+                        </span>
+                        <span className="text-text-secondary text-center">
+                          SR {run.metrics.sharpe.toFixed(2)}
+                        </span>
+                        <span className="text-semantic-red text-right">
+                          -{run.metrics.maxDdPct.toFixed(1)}%
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
-      )}
 
+        {/* Selected Run Detail + Equity Curve + Actions */}
+        <section
+          aria-label="Strategy Lab Run Details"
+          className="xl:col-span-8 rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4"
+        >
+          {!selectedDetail ? (
+            <div className="py-12 text-center text-xs text-text-muted">
+              Select a completed Strategy Lab run on the left to inspect its equity curve, UTA collateral stats, parity notes, trades, and 1:1 Deploy action.
+            </div>
+          ) : (
+            <>
+              {/* Detail Header & Promote/Deploy Actions */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-text-primary">{selectedDetail.name}</h3>
+                  <div className="text-[11px] font-mono text-text-muted">
+                    {selectedDetail.id} · {selectedDetail.sourceType} · {selectedDetail.timeframe} ·{' '}
+                    {selectedDetail.config.symbols.length} symbol(s)
+                    {selectedDetail.deployedAccountId && (
+                      <span className="text-semantic-green ml-2">
+                        · Deployed to {selectedDetail.deployedAccountId}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {selectedDetail.status === 'COMPLETED' && (
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={savingToLib}
+                      onClick={() => void handleSaveToLibrary()}
+                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors min-h-[34px]"
+                    >
+                      <BookmarkPlus className="h-3.5 w-3.5 text-accent-primary" aria-hidden="true" />
+                      <span>{savingToLib ? 'Saving...' : 'Save to Library'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeployError(null);
+                        setDeployModalOpen(true);
+                      }}
+                      data-testid="lab-deploy-btn"
+                      className="inline-flex items-center gap-1 rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover transition-colors min-h-[34px]"
+                    >
+                      <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Deploy to Account</span>
+                    </button>
+
+                    <a
+                      href={`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/export-spec`}
+                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[34px]"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Spec</span>
+                    </a>
+
+                    <a
+                      href={`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/export-trades.csv`}
+                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[34px]"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>CSV</span>
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              {selectedDetail.errorText && (
+                <div role="alert" className="rounded border border-semantic-red/40 bg-semantic-red-muted/20 px-3 py-2 text-xs text-semantic-red">
+                  {selectedDetail.errorText}
+                </div>
+              )}
+
+              {metrics && (
+                <>
+                  {/* KPI Grid */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+                      <span className="block text-[11px] text-text-muted">Total Return / CAGR</span>
+                      <span
+                        className={`block font-mono text-sm font-semibold tabular-nums mt-0.5 ${
+                          metrics.retPct >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                        }`}
+                      >
+                        {formatPct(metrics.retPct)} ({formatPct(metrics.cagrPct)}/yr)
+                      </span>
+                      <span className="block font-mono text-[10px] text-text-muted">
+                        Final {formatUsdt(metrics.finalEquity)}
+                      </span>
+                    </div>
+
+                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+                      <span className="block text-[11px] text-text-muted">Sharpe / Sortino / Calmar</span>
+                      <span className="block font-mono text-sm font-semibold tabular-nums text-text-primary mt-0.5">
+                        {metrics.sharpe.toFixed(2)} / {metrics.sortino.toFixed(2)}
+                      </span>
+                      <span className="block font-mono text-[10px] text-text-muted">
+                        Calmar {metrics.calmar.toFixed(2)} · PF {formatPf(metrics.profitFactor)}
+                      </span>
+                    </div>
+
+                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+                      <span className="block text-[11px] text-text-muted">Max DD / Worst Trade</span>
+                      <span className="block font-mono text-sm font-semibold tabular-nums text-semantic-red mt-0.5">
+                        -{metrics.maxDdPct.toFixed(2)}%
+                      </span>
+                      <span className="block font-mono text-[10px] text-text-muted">
+                        Worst {metrics.worstTradePct.toFixed(2)}% · IsoLiq {metrics.isoLiqCount}
+                      </span>
+                    </div>
+
+                    <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+                      <span className="block text-[11px] text-text-muted">Trades / Fees / Funding</span>
+                      <span className="block font-mono text-sm font-semibold tabular-nums text-text-primary mt-0.5">
+                        {metrics.trades} ({metrics.winRate.toFixed(1)}% win)
+                      </span>
+                      <span className="block font-mono text-[10px] text-text-muted">
+                        Fees {metrics.feesPaidPct.toFixed(2)}% · Fund {metrics.fundingPaidPct.toFixed(2)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* UTA Spot Collateral Overlay Telemetry */}
+                  {metrics.spotBtcQtyFinal !== undefined && (
+                    <div className="rounded-md border border-accent-primary/30 bg-surface p-3 grid grid-cols-2 sm:grid-cols-5 gap-2.5 font-mono text-xs tabular-nums">
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">Final Spot BTC</span>
+                        <span className="font-semibold text-text-primary">
+                          {metrics.spotBtcQtyFinal.toFixed(4)} BTC
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">Rebalances</span>
+                        <span className="text-text-primary">{metrics.spotCollateralRebalances ?? 0}</span>
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">USDT Borrow Interest</span>
+                        <span className="text-semantic-amber">
+                          {formatUsdt(metrics.usdtBorrowInterestUsdt ?? 0)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">BTC Haircut</span>
+                        <span className="text-text-primary">
+                          {(metrics.effectiveBtcHaircutPct ?? 5).toFixed(1)}%
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block font-sans text-[10px] text-text-muted">Min Eff. Collateral Ratio</span>
+                        <span className="text-text-primary">
+                          {metrics.minEffectiveCollateralRatio !== null &&
+                          metrics.minEffectiveCollateralRatio !== undefined
+                            ? `${(metrics.minEffectiveCollateralRatio * 100).toFixed(1)}%`
+                            : '—'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Parity & Mechanics Notes */}
+                  {metrics.parityNotes && metrics.parityNotes.length > 0 && (
+                    <div className="rounded-md border border-border-subtle bg-surface px-3 py-2 space-y-1">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-text-secondary">
+                        <AlertTriangle className="h-3.5 w-3.5 text-semantic-amber shrink-0" aria-hidden="true" />
+                        <span>Execution Parity Notes</span>
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-text-muted">
+                        {metrics.parityNotes.map((note, idx) => (
+                          <li key={idx}>{note}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Equity Curve */}
+                  <div
+                    ref={chartContainerRef}
+                    data-testid="lab-equity-chart"
+                    className="w-full h-[220px] rounded-md border border-border-subtle overflow-hidden"
+                  />
+
+                  {/* Run Comparison Table */}
+                  {compareDetails.length >= 2 && (
+                    <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-2">
+                      <div className="text-xs font-semibold text-text-primary">
+                        Side-by-Side Run Comparison
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                          <thead>
+                            <tr className="border-b border-border-subtle text-[11px] font-sans text-text-muted">
+                              <th className="py-1.5 pr-2">Run</th>
+                              <th className="py-1.5 px-2 text-right">Return</th>
+                              <th className="py-1.5 px-2 text-right">CAGR</th>
+                              <th className="py-1.5 px-2 text-right">Sharpe</th>
+                              <th className="py-1.5 px-2 text-right">Max DD</th>
+                              <th className="py-1.5 pl-2 text-right">Trades</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border-subtle/50">
+                            {compareDetails.map((c) => (
+                              <tr key={c.id}>
+                                <td className="py-1.5 pr-2 font-sans text-text-primary">{c.name}</td>
+                                <td className="py-1.5 px-2 text-right">
+                                  {c.metrics ? formatPct(c.metrics.retPct) : '—'}
+                                </td>
+                                <td className="py-1.5 px-2 text-right">
+                                  {c.metrics ? formatPct(c.metrics.cagrPct) : '—'}
+                                </td>
+                                <td className="py-1.5 px-2 text-right">
+                                  {c.metrics ? c.metrics.sharpe.toFixed(2) : '—'}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-semantic-red">
+                                  {c.metrics ? `-${c.metrics.maxDdPct.toFixed(2)}%` : '—'}
+                                </td>
+                                <td className="py-1.5 pl-2 text-right">{c.metrics?.trades ?? 0}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Paginated Trades Ledger */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-text-primary">
+                        Simulated Trades ({selectedDetail.totalTradesCount})
+                      </span>
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <button
+                          type="button"
+                          disabled={tradesPage <= 1}
+                          onClick={() => setTradesPage((p) => Math.max(1, p - 1))}
+                          className="rounded border border-border-strong px-2 py-0.5 disabled:opacity-40"
+                        >
+                          Prev
+                        </button>
+                        <span className="text-text-muted">
+                          Page {tradesPage} / {totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={tradesPage >= totalPages}
+                          onClick={() => setTradesPage((p) => Math.min(totalPages, p + 1))}
+                          className="rounded border border-border-strong px-2 py-0.5 disabled:opacity-40"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+
+                    {selectedDetail.trades.length === 0 ? (
+                      <p className="text-xs text-text-muted py-4 text-center">
+                        No closed trades in this simulation window.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto rounded-md border border-border-subtle">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead className="bg-surface">
+                            <tr className="border-b border-border-subtle text-[11px] text-text-muted">
+                              <th className="py-1.5 px-2">Symbol</th>
+                              <th className="py-1.5 px-2">Side</th>
+                              <th className="py-1.5 px-2">Entry → Exit (UTC)</th>
+                              <th className="py-1.5 px-2">Reason</th>
+                              <th className="py-1.5 px-2 text-right">R</th>
+                              <th className="py-1.5 px-2 text-right">Net PnL</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border-subtle/50 font-mono tabular-nums">
+                            {selectedDetail.trades.map((t) => (
+                              <tr key={t.id} className="hover:bg-surface-hover/40">
+                                <td className="py-1.5 px-2 font-semibold text-text-primary">
+                                  {t.symbol}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 font-semibold ${
+                                    t.side === 'LONG' ? 'text-semantic-green' : 'text-semantic-red'
+                                  }`}
+                                >
+                                  {t.side}
+                                </td>
+                                <td className="py-1.5 px-2 text-[11px] text-text-muted">
+                                  {formatDateTimeShort(t.entryTime)} → {formatDateTimeShort(t.exitTime)}
+                                </td>
+                                <td className="py-1.5 px-2 text-[11px] text-text-secondary">
+                                  {t.exitReason}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 text-right ${
+                                    t.rMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                                  }`}
+                                >
+                                  {t.rMultiple >= 0 ? '+' : ''}
+                                  {t.rMultiple.toFixed(2)}R
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 text-right font-semibold ${
+                                    t.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                                  }`}
+                                >
+                                  {formatUsdt(t.netPnl, true)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+
+      {/* Deploy to Account Confirmation Modal */}
       <StrategyLabDeployModal
         open={deployModalOpen}
         run={selectedDetail}

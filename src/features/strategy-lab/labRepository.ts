@@ -12,6 +12,7 @@ import type {
   LabRunSourceType,
   LabRunStatus,
   LabRunSummary,
+  LabSymbolStatus,
   LabTradeRecord,
   PositionSide,
   PresetName,
@@ -33,6 +34,14 @@ export interface LabFundingRate {
   symbol: TradingSymbol;
   fundingTime: number;
   fundingRate: number;
+}
+
+export interface LabSymbolMetadata {
+  symbol: TradingSymbol;
+  listingTime: number | null;
+  status: LabSymbolStatus;
+  source: LabDataSource;
+  updatedAt: number;
 }
 
 interface LabCandleRow {
@@ -398,16 +407,21 @@ export class LabRepository {
       fundingMap.set(f.symbol, f);
     }
 
+    const metaMap = this.getSymbolMetadataMap();
+
     const symbolOrder = new Map<string, number>(
       SUPPORTED_TRADING_SYMBOLS.map((s, idx) => [s, idx])
     );
 
     const coverage: LabDatasetCoverage[] = candleRows.map((row) => {
       const f = fundingMap.get(row.symbol);
+      const meta = metaMap.get(row.symbol);
       const sources = (row.sources_csv ?? '')
         .split(',')
         .map((s) => s.trim())
         .filter((s): s is LabDataSource => s === 'BYBIT_PUBLIC' || s === 'CSV_IMPORT');
+      const inferredStatus: LabSymbolStatus =
+        meta?.status ?? (sources.includes('CSV_IMPORT') && !sources.includes('BYBIT_PUBLIC') ? 'IMPORTED' : 'ACTIVE');
       return {
         symbol: row.symbol,
         timeframe: row.timeframe,
@@ -418,6 +432,8 @@ export class LabRepository {
         fundingCount: f?.funding_count ?? 0,
         fundingMinTime: f?.min_funding_time ?? null,
         fundingMaxTime: f?.max_funding_time ?? null,
+        status: inferredStatus,
+        listingTime: meta?.listingTime ?? null,
       };
     });
 
@@ -425,10 +441,95 @@ export class LabRepository {
       const orderA = symbolOrder.get(a.symbol) ?? 999;
       const orderB = symbolOrder.get(b.symbol) ?? 999;
       if (orderA !== orderB) return orderA - orderB;
+      const symCmp = a.symbol.localeCompare(b.symbol);
+      if (symCmp !== 0) return symCmp;
       return a.timeframe.localeCompare(b.timeframe);
     });
 
     return coverage;
+  }
+
+  public upsertSymbolMetadataBatch(entries: readonly LabSymbolMetadata[]): number {
+    if (entries.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO lab_symbol_metadata (symbol, listing_time, status, source, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(symbol) DO UPDATE SET
+        listing_time = COALESCE(excluded.listing_time, lab_symbol_metadata.listing_time),
+        status = excluded.status,
+        source = excluded.source,
+        updated_at = excluded.updated_at
+    `);
+    const tx = this.db.transaction(() => {
+      for (const e of entries) {
+        stmt.run(e.symbol, e.listingTime ?? null, e.status, e.source, e.updatedAt);
+      }
+    });
+    tx();
+    return entries.length;
+  }
+
+  public getSymbolMetadataMap(): Map<TradingSymbol, LabSymbolMetadata> {
+    const map = new Map<TradingSymbol, LabSymbolMetadata>();
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT symbol, listing_time, status, source, updated_at
+           FROM lab_symbol_metadata`
+        )
+        .all() as Array<{
+        symbol: TradingSymbol;
+        listing_time: number | null;
+        status: LabSymbolStatus;
+        source: LabDataSource;
+        updated_at: number;
+      }>;
+      for (const r of rows) {
+        map.set(r.symbol, {
+          symbol: r.symbol,
+          listingTime: r.listing_time,
+          status: r.status,
+          source: r.source,
+          updatedAt: r.updated_at,
+        });
+      }
+    } catch {
+      // Safe fallback if table not yet migrated in isolated unit test DBs
+    }
+    return map;
+  }
+
+  public listAllSyncedSymbols(timeframe?: Timeframe, limit: number = 1500): TradingSymbol[] {
+    const rows = timeframe
+      ? (this.db
+          .prepare(
+            `SELECT DISTINCT symbol
+             FROM lab_candles
+             WHERE timeframe = ?
+             ORDER BY symbol ASC
+             LIMIT ?`
+          )
+          .all(timeframe, limit) as Array<{ symbol: TradingSymbol }>)
+      : (this.db
+          .prepare(
+            `SELECT DISTINCT symbol
+             FROM lab_candles
+             ORDER BY symbol ASC
+             LIMIT ?`
+          )
+          .all(limit) as Array<{ symbol: TradingSymbol }>);
+
+    const symbolOrder = new Map<string, number>(
+      SUPPORTED_TRADING_SYMBOLS.map((s, idx) => [s, idx])
+    );
+    return rows
+      .map((r) => r.symbol)
+      .sort((a, b) => {
+        const orderA = symbolOrder.get(a) ?? 999;
+        const orderB = symbolOrder.get(b) ?? 999;
+        if (orderA !== orderB) return orderA - orderB;
+        return a.localeCompare(b);
+      });
   }
 
   public createRun(input: {

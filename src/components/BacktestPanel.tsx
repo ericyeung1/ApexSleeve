@@ -35,6 +35,8 @@ interface BacktestPanelProps {
   draftParams: Omit<BacktestRequest, 'accountId' | 'initialEquity'>;
   defaultEquity: number;
   accountLabel: string;
+  isCustomStrategy?: boolean;
+  onOpenStrategyLab?: () => void;
   onApplyOptimized?: (params: AppliedOptimizationParams) => void;
 }
 
@@ -42,6 +44,8 @@ export const BacktestPanel: React.FC<BacktestPanelProps> = ({
   draftParams,
   defaultEquity,
   accountLabel,
+  isCustomStrategy = false,
+  onOpenStrategyLab,
   onApplyOptimized,
 }) => {
   const [mode, setMode] = useState<'single' | 'optimizer'>('single');
@@ -224,14 +228,17 @@ export const BacktestPanel: React.FC<BacktestPanelProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <FlaskConical className="h-4 w-4 text-accent-primary shrink-0" aria-hidden="true" />
             <h2 className="text-sm font-semibold text-text-primary">
-              Historical Strategy Backtester &amp; Optimizer
+              Quick Backtest &amp; Optimizer (Built-In Presets Only)
             </h2>
             <span className="font-mono text-[11px] text-text-muted">
               {activeSymbolsCount} pair{activeSymbolsCount === 1 ? '' : 's'}
             </span>
           </div>
           <p className="text-xs text-text-muted mt-0.5">
-            Simulate single setups or sweep stop-loss &amp; take-profit grids across stored closed candles before saving to {accountLabel}.
+            Fast simulator for built-in presets (<span className="font-mono">D34_ST34_ISO1Pct</span>,{' '}
+            <span className="font-mono">8Sleeve_Dual</span>, <span className="font-mono">4Coin_Keltner</span>) on{' '}
+            {accountLabel}. For custom <span className="font-mono">apexsleeve.strategy.v1</span> specs,{' '}
+            <span className="font-mono">DYNAMIC_TOP_N</span>, or Spot BTC Collateral overlays, use Strategy Lab.
           </p>
         </div>
 
@@ -297,6 +304,28 @@ export const BacktestPanel: React.FC<BacktestPanelProps> = ({
           )}
         </div>
       </div>
+
+      {isCustomStrategy && (
+        <div
+          role="status"
+          data-testid="quick-backtest-custom-notice"
+          className="rounded-md border border-accent-primary/40 bg-accent-primary/10 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+        >
+          <p className="text-text-secondary">
+            <span className="font-semibold text-text-primary">Custom Spec Active:</span> Quick Backtest only simulates built-in presets. Run multi-year, exchange-wide, funding-aware, and Spot BTC UTA collateral backtests in{' '}
+            <span className="font-semibold text-text-primary">Strategy Lab</span>.
+          </p>
+          {onOpenStrategyLab && (
+            <button
+              type="button"
+              onClick={onOpenStrategyLab}
+              className="rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
+            >
+              Open Strategy Lab
+            </button>
+          )}
+        </div>
+      )}
 
       {/* SINGLE BACKTEST MODE */}
       {mode === 'single' && (

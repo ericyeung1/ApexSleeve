@@ -8,12 +8,12 @@ import {
 } from 'lightweight-charts';
 import {
   DEFAULT_TRADING_SYMBOLS,
-  SUPPORTED_TRADING_SYMBOLS,
   type DashboardState,
   type OrderMode,
   type PositionSide,
   type TradingSymbol,
 } from '../../shared/schemas/trading';
+import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
 import { downloadCsv } from '../utils/csvExport';
 import {
   formatDateTime,
@@ -104,13 +104,25 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
   const ddContainerRef = useRef<HTMLDivElement | null>(null);
 
   const activeSymbols = useMemo<TradingSymbol[]>(() => {
-    const set = new Set<TradingSymbol>(state.config.tradingSymbols ?? DEFAULT_TRADING_SYMBOLS);
-    for (const s of state.sleeves) set.add(s.symbol);
-    for (const p of state.positions) set.add(p.symbol);
-    for (const t of recentTrades) set.add(t.symbol);
-    for (const o of recentOrders) set.add(o.symbol);
-    return SUPPORTED_TRADING_SYMBOLS.filter((sym) => set.has(sym));
-  }, [state.config.tradingSymbols, state.sleeves, state.positions, recentTrades, recentOrders]);
+    const collected = collectStrategyDrivenSymbols(
+      state.config.tradingSymbols,
+      state.sleeves.map((s) => s.symbol),
+      state.positions.map((p) => p.symbol),
+      recentTrades.map((t) => t.symbol),
+      recentOrders.map((o) => o.symbol),
+      recentFills.map((f) => f.symbol),
+      fundingEvents.map((f) => f.symbol)
+    );
+    return collected.length > 0 ? collected : [...DEFAULT_TRADING_SYMBOLS];
+  }, [
+    state.config.tradingSymbols,
+    state.sleeves,
+    state.positions,
+    recentTrades,
+    recentOrders,
+    recentFills,
+    fundingEvents,
+  ]);
 
   useEffect(() => {
     if (!isConsolidated) {

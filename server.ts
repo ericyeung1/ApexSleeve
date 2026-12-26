@@ -162,10 +162,14 @@ async function startServer(): Promise<void> {
 
   const app = express();
   app.set('trust proxy', 1);
-  // Allow up to 16 MB JSON payload strictly for Strategy Lab CSV imports; enforce 256 KB everywhere else
+  // Allow up to 16 MB JSON payload for single CSV import and 32 MB for bulk CSV import; enforce 256 KB everywhere else
   app.use('/api/lab/datasets/import-csv', express.json({ limit: '16mb' }));
+  app.use('/api/lab/datasets/import-bulk', express.json({ limit: '32mb' }));
   app.use((req, res, next) => {
-    if (req.path === '/api/lab/datasets/import-csv') {
+    if (
+      req.path === '/api/lab/datasets/import-csv' ||
+      req.path === '/api/lab/datasets/import-bulk'
+    ) {
       next();
       return;
     }

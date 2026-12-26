@@ -38,10 +38,12 @@ export function collectPhase2Notices(spec: StrategySpec): {
   supportedSymbols: TradingSymbol[];
   unsupportedSymbols: string[];
   notices: string[];
+  previewNote: string | null;
 } {
   const notices: string[] = [];
   let supportedSymbols: TradingSymbol[] = [];
   const unsupportedSymbols: string[] = [];
+  let previewNote: string | null = null;
 
   if (spec.universe.symbolMode === 'FIXED') {
     for (const sym of spec.universe.symbols) {
@@ -57,11 +59,13 @@ export function collectPhase2Notices(spec: StrategySpec): {
       );
     }
   } else {
-    const cap = Math.min(spec.universe.topN ?? 10, SUPPORTED_TRADING_SYMBOLS.length);
-    supportedSymbols = SUPPORTED_TRADING_SYMBOLS.slice(0, cap) as TradingSymbol[];
-    notices.push(
-      `DYNAMIC_TOP_N (rankBy=${spec.universe.rankBy}, topN=${spec.universe.topN ?? 10}): validate/preview seeds the ${supportedSymbols.length} default tracked pairs before the exchange-wide Bybit scanner refreshes on activation and benchmark close.`
-    );
+    const cap = Math.max(1, spec.universe.topN ?? 10);
+    const seedFromSpec = spec.universe.symbols.filter((sym) => SymbolSchema.safeParse(sym).success) as TradingSymbol[];
+    supportedSymbols =
+      seedFromSpec.length > 0
+        ? seedFromSpec.slice(0, cap)
+        : (SUPPORTED_TRADING_SYMBOLS.slice(0, Math.min(cap, SUPPORTED_TRADING_SYMBOLS.length)) as TradingSymbol[]);
+    previewNote = `DYNAMIC_TOP_N (rankBy=${spec.universe.rankBy}, topN=${cap}): dry-run preview evaluates ${supportedSymbols.length} seed pairs; live & Strategy Lab scan all active/synced linear USDT perpetuals.`;
   }
 
   if (spec.risk.pyramiding.enabled) {
@@ -70,7 +74,7 @@ export function collectPhase2Notices(spec: StrategySpec): {
     );
   }
 
-  return { supportedSymbols, unsupportedSymbols, notices };
+  return { supportedSymbols, unsupportedSymbols, notices, previewNote };
 }
 
 export function createStrategyRoutes(deps: {

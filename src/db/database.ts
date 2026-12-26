@@ -572,6 +572,20 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE account_wallet_snapshots ADD COLUMN estimated_borrow_apr_pct REAL;
     `,
   },
+  {
+    id: 9,
+    name: 'v9_lab_symbol_metadata',
+    sql: `
+      CREATE TABLE IF NOT EXISTS lab_symbol_metadata (
+        symbol TEXT PRIMARY KEY,
+        listing_time INTEGER,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        source TEXT NOT NULL DEFAULT 'BYBIT_PUBLIC',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_lab_symbol_meta_status ON lab_symbol_metadata(status);
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {
