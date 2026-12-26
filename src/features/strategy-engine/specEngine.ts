@@ -52,6 +52,7 @@ export interface SpecEvaluationResult {
   indicators: Record<string, number | null>;
   rawSignal: SignalDirection;
   action: 'OPEN_LONG' | 'OPEN_SHORT' | 'EXIT_TO_FLAT' | 'HOLD';
+  exitReason?: 'SIGNAL_EXIT' | 'TIME_STOP' | 'FUNDING_EXIT' | null;
   reason: string;
   slPct: number | null;
   score: number;
@@ -67,8 +68,12 @@ export interface EvaluateSpecParams {
   lockoutDirection: PositionSide | null;
   barIndex?: number;
   barsSinceStop?: number | null;
+  barsHeld?: number | null;
   fundingRate8h?: number | null;
   fundingSeries8h?: readonly number[];
+  sumFunding24h?: number | null;
+  fundingIntervalHour?: number | null;
+  cumPositionFundingPct?: number | null;
 }
 
 function isCompiled(spec: StrategySpec | CompiledStrategySpec): spec is CompiledStrategySpec {
@@ -593,7 +598,9 @@ function computeRankingScore(
   atrPct: number | null
 ): number {
   const c = selfCandles[idx];
-  if (!c || !isFinitePositive(c.close)) return 0;
+  if (!c || !isFinitePositive(c.close)) {
+    return spec.universe.rankBy === 'LOSER_RET_24H' ? -1e9 : 0;
+  }
 
   const qv = Math.max(0, c.volume * c.close);
   switch (spec.universe.rankBy) {
@@ -628,6 +635,24 @@ function computeRankingScore(
       const volDenom = atrPct !== null && atrPct > 0.05 ? atrPct / 100 : 0.02;
       return (selfRet - btcRet) / volDenom;
     }
+    case 'LOSER_RET_24H': {
+      const barsPer24h =
+        spec.universe.timeframe === '1D'
+          ? 1
+          : spec.universe.timeframe === '12H'
+            ? 2
+            : spec.universe.timeframe === '4H'
+              ? 6
+              : spec.universe.timeframe === '2H'
+                ? 12
+                : 24;
+      if (idx < barsPer24h) return -1e9;
+      const prevClose = selfCandles[idx - barsPer24h]?.close;
+      if (!isFinitePositive(prevClose)) return -1e9;
+      const ret24h = (c.close - prevClose) / prevClose;
+      // Negate 24h return so descending sort by score ranks the worst 24h loser first
+      return Number.isFinite(ret24h) ? -ret24h : -1e9;
+    }
   }
 }
 
@@ -645,7 +670,11 @@ export interface CausalSpecBarState {
   currentSide: PositionSide | null;
   lockoutDirection: PositionSide | null;
   barsSinceStop?: number | null;
+  barsHeld?: number | null;
   fundingRate8h?: number | null;
+  sumFunding24h?: number | null;
+  fundingIntervalHour?: number | null;
+  cumPositionFundingPct?: number | null;
 }
 
 export interface CausalSpecSeriesEvaluator {
@@ -815,55 +844,108 @@ function evaluatePreparedBar(
     warnings,
   };
 
-  if (state.currentSide === 'LONG') {
-    if (exitLong === true) {
-      return {
-        indicators: latestIndicators,
-        rawSignal,
-        action: 'EXIT_TO_FLAT',
-        reason: `${spec.name} Long exit rule triggered`,
-        slPct,
-        score,
-        nextLockoutDirection: nextLockout,
-        diagnostics: baseDiag,
-      };
-    }
-    return {
-      indicators: latestIndicators,
-      rawSignal,
-      action: 'HOLD',
-      reason:
-        exitLong === null
-          ? `${spec.name} holding Long (exit rule warming up)`
-          : `${spec.name} holding Long`,
-      slPct,
-      score,
-      nextLockoutDirection: nextLockout,
-      diagnostics: baseDiag,
-    };
-  }
+  const filters = spec.rules.filters;
 
-  if (state.currentSide === 'SHORT') {
-    if (exitShort === true) {
+  if (state.currentSide === 'LONG' || state.currentSide === 'SHORT') {
+    const sideLabel = state.currentSide === 'LONG' ? 'Long' : 'Short';
+    const exitTriggered = state.currentSide === 'LONG' ? exitLong : exitShort;
+
+    // 1. Signed trailing-24h funding force exit (e.g. sumFunding24h < -0.0050 => -0.50%/d)
+    if (
+      filters.minFunding24hForceExit !== undefined &&
+      filters.minFunding24hForceExit !== null &&
+      state.sumFunding24h !== undefined &&
+      state.sumFunding24h !== null &&
+      Number.isFinite(state.sumFunding24h) &&
+      state.sumFunding24h < filters.minFunding24hForceExit
+    ) {
       return {
         indicators: latestIndicators,
         rawSignal,
         action: 'EXIT_TO_FLAT',
-        reason: `${spec.name} Short exit rule triggered`,
+        exitReason: 'FUNDING_EXIT',
+        reason: `${spec.name} ${sideLabel} forced FUNDING_EXIT (sumFunding24h ${(state.sumFunding24h * 100).toFixed(3)}% < ${(filters.minFunding24hForceExit * 100).toFixed(3)}%)`,
         slPct,
         score,
         nextLockoutDirection: nextLockout,
         diagnostics: baseDiag,
       };
     }
+
+    // 2. 1h funding interval cumulative bleed protection (e.g. fundingIntervalHour == 1 & bleed <= -2.0%)
+    if (
+      filters.funding1hBleedExitPct !== undefined &&
+      filters.funding1hBleedExitPct !== null &&
+      state.fundingIntervalHour === 1 &&
+      state.cumPositionFundingPct !== undefined &&
+      state.cumPositionFundingPct !== null &&
+      Number.isFinite(state.cumPositionFundingPct) &&
+      state.cumPositionFundingPct <= filters.funding1hBleedExitPct
+    ) {
+      return {
+        indicators: latestIndicators,
+        rawSignal,
+        action: 'EXIT_TO_FLAT',
+        exitReason: 'FUNDING_EXIT',
+        reason: `${spec.name} ${sideLabel} 1h-interval funding bleed exit (${state.cumPositionFundingPct.toFixed(2)}% <= ${filters.funding1hBleedExitPct.toFixed(2)}%)`,
+        slPct,
+        score,
+        nextLockoutDirection: nextLockout,
+        diagnostics: {
+          ...baseDiag,
+          warnings: [
+            ...baseDiag.warnings,
+            `1h funding interval cumulative bleed ${state.cumPositionFundingPct.toFixed(2)}% triggered FUNDING_EXIT`,
+          ],
+        },
+      };
+    }
+
+    // 3. Time-based exit (maxHoldBars: closes at bar maxHoldBars-1 close / next bar open)
+    if (
+      spec.risk.maxHoldBars !== undefined &&
+      spec.risk.maxHoldBars !== null &&
+      state.barsHeld !== undefined &&
+      state.barsHeld !== null &&
+      state.barsHeld >= spec.risk.maxHoldBars
+    ) {
+      return {
+        indicators: latestIndicators,
+        rawSignal,
+        action: 'EXIT_TO_FLAT',
+        exitReason: 'TIME_STOP',
+        reason: `${spec.name} ${sideLabel} TIME_STOP reached (${state.barsHeld}/${spec.risk.maxHoldBars} bars)`,
+        slPct,
+        score,
+        nextLockoutDirection: nextLockout,
+        diagnostics: baseDiag,
+      };
+    }
+
+    // 4. Declarative signal exit
+    if (exitTriggered === true) {
+      return {
+        indicators: latestIndicators,
+        rawSignal,
+        action: 'EXIT_TO_FLAT',
+        exitReason: 'SIGNAL_EXIT',
+        reason: `${spec.name} ${sideLabel} exit rule triggered`,
+        slPct,
+        score,
+        nextLockoutDirection: nextLockout,
+        diagnostics: baseDiag,
+      };
+    }
+
     return {
       indicators: latestIndicators,
       rawSignal,
       action: 'HOLD',
+      exitReason: null,
       reason:
-        exitShort === null
-          ? `${spec.name} holding Short (exit rule warming up)`
-          : `${spec.name} holding Short`,
+        exitTriggered === null
+          ? `${spec.name} holding ${sideLabel} (exit rule warming up)`
+          : `${spec.name} holding ${sideLabel}`,
       slPct,
       score,
       nextLockoutDirection: nextLockout,
@@ -889,7 +971,6 @@ function evaluatePreparedBar(
     }
   }
 
-  const filters = spec.rules.filters;
   if (
     filters.maxAtrPct !== undefined &&
     filters.maxAtrPct !== null &&
@@ -917,6 +998,27 @@ function evaluatePreparedBar(
     Math.abs(state.fundingRate8h) > filters.fundingCap8h
   ) {
     const filterMsg = `fundingCap8h (|${state.fundingRate8h.toFixed(4)}%| > ${filters.fundingCap8h.toFixed(4)}%)`;
+    return {
+      indicators: latestIndicators,
+      rawSignal,
+      action: 'HOLD',
+      reason: `Blocked by filter: ${filterMsg}`,
+      slPct,
+      score,
+      nextLockoutDirection: nextLockout,
+      diagnostics: { ...baseDiag, blockedByFilter: filterMsg },
+    };
+  }
+
+  if (
+    filters.minFunding24hSkipEntry !== undefined &&
+    filters.minFunding24hSkipEntry !== null &&
+    state.sumFunding24h !== undefined &&
+    state.sumFunding24h !== null &&
+    Number.isFinite(state.sumFunding24h) &&
+    state.sumFunding24h < filters.minFunding24hSkipEntry
+  ) {
+    const filterMsg = `minFunding24hSkipEntry (${(state.sumFunding24h * 100).toFixed(3)}% < ${(filters.minFunding24hSkipEntry * 100).toFixed(3)}%)`;
     return {
       indicators: latestIndicators,
       rawSignal,
@@ -1134,7 +1236,11 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     currentSide: params.currentSide,
     lockoutDirection: params.lockoutDirection,
     barsSinceStop: params.barsSinceStop,
+    barsHeld: params.barsHeld,
     fundingRate8h: params.fundingRate8h,
+    sumFunding24h: params.sumFunding24h,
+    fundingIntervalHour: params.fundingIntervalHour,
+    cumPositionFundingPct: params.cumPositionFundingPct,
   });
 }
 

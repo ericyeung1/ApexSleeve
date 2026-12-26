@@ -708,6 +708,30 @@ export class AccountManager {
 
     const wallets = runtimes.map((rt) => rt.executionService.getWalletSnapshot());
     const anyLiveWallet = wallets.some((w) => w.source === 'BYBIT_UNIFIED');
+    const btcSpotQtySum = wallets.reduce((s, w) => s + (w.btcSpotQty ?? 0), 0);
+    const btcSpotValSum = wallets.reduce((s, w) => s + (w.btcSpotValueUsdt ?? 0), 0);
+    const usdtWalletSum = wallets.reduce((s, w) => s + (w.usdtWalletBalance ?? 0), 0);
+    const usdtBorrowSum = wallets.reduce((s, w) => s + (w.usdtBorrowBalance ?? 0), 0);
+    const ratioSamples = wallets.filter((w) => typeof w.collateralValueRatio === 'number');
+    const avgCollateralRatio =
+      ratioSamples.length > 0
+        ? Number(
+            (
+              ratioSamples.reduce((s, w) => s + (w.collateralValueRatio ?? 0), 0) /
+              ratioSamples.length
+            ).toFixed(4)
+          )
+        : undefined;
+    const aprSamples = wallets
+      .map((w) => w.estimatedBorrowAprPct)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const maxBorrowApr = aprSamples.length > 0 ? Math.max(...aprSamples) : undefined;
+    const anyCollateralTelemetry = wallets.some(
+      (w) =>
+        w.btcSpotQty !== undefined ||
+        w.usdtBorrowBalance !== undefined ||
+        w.collateralValueRatio !== undefined
+    );
     const consolidatedWallet: WalletSnapshot = {
       source: anyLiveWallet ? 'BYBIT_UNIFIED' : 'PAPER_LEDGER',
       totalEquityUsdt: Number(wallets.reduce((s, w) => s + w.totalEquityUsdt, 0).toFixed(2)),
@@ -720,6 +744,16 @@ export class AccountManager {
       cumulativeFundingUsdt: Number(
         wallets.reduce((s, w) => s + w.cumulativeFundingUsdt, 0).toFixed(4)
       ),
+      ...(anyCollateralTelemetry
+        ? {
+            btcSpotQty: Number(btcSpotQtySum.toFixed(6)),
+            btcSpotValueUsdt: Number(btcSpotValSum.toFixed(2)),
+            collateralValueRatio: avgCollateralRatio,
+            usdtWalletBalance: Number(usdtWalletSum.toFixed(2)),
+            usdtBorrowBalance: Number(usdtBorrowSum.toFixed(2)),
+            estimatedBorrowAprPct: maxBorrowApr,
+          }
+        : {}),
       updatedAt: Date.now(),
     };
 

@@ -33,6 +33,8 @@ export interface PositionSizingParams {
   riskPerTradePct: number;
   maxLeverage: number;
   instrument: InstrumentInfo;
+  sizingMode?: 'RISK_PCT' | 'FIXED_NOTIONAL_PCT';
+  slotNotionalPct?: number | null;
   isolatedMarginCapPct?: number | null;
   combinedPlannedSlCapPct?: number | null;
   totalAccountEquity?: number;
@@ -206,13 +208,80 @@ export function updateTrailingAtrStop(
  * Floors qty strictly to Bybit's `qtyStep` and enforces `minOrderQty`.
  */
 export function calculatePositionSize(params: PositionSizingParams): PositionSizingResult {
-  if (params.sleeveEquity <= 0 || params.entryPrice <= 0 || params.slDistance <= 0) {
+  const equityBasis =
+    params.totalAccountEquity !== undefined && params.totalAccountEquity > 0
+      ? params.totalAccountEquity
+      : params.sleeveEquity;
+
+  if (equityBasis <= 0 || params.entryPrice <= 0 || params.slDistance <= 0) {
     return {
       effectiveLeverage: 0,
       notionalUsdt: 0,
       marginUsdt: 0,
       qty: 0,
       rejectedReason: 'Invalid equity, entry price, or SL distance',
+    };
+  }
+
+  const cappedMaxLev = Math.min(params.maxLeverage, params.instrument.maxLeverage);
+
+  if (
+    params.sizingMode === 'FIXED_NOTIONAL_PCT' &&
+    params.slotNotionalPct !== undefined &&
+    params.slotNotionalPct !== null &&
+    params.slotNotionalPct > 0
+  ) {
+    // Size strictly from total account equity (never totalEquity / numSymbols)
+    let targetNotional = equityBasis * (params.slotNotionalPct / 100);
+    const maxAllowedNotional = equityBasis * cappedMaxLev;
+    if (targetNotional > maxAllowedNotional) {
+      targetNotional = maxAllowedNotional;
+    }
+
+    if (
+      params.isolatedMarginCapPct !== undefined &&
+      params.isolatedMarginCapPct !== null &&
+      params.isolatedMarginCapPct > 0
+    ) {
+      const maxNotionalByIsolatedCap =
+        equityBasis * (params.isolatedMarginCapPct / 100) * cappedMaxLev;
+      if (targetNotional > maxNotionalByIsolatedCap) {
+        targetNotional = maxNotionalByIsolatedCap;
+      }
+    }
+
+    const rawQty = targetNotional / params.entryPrice;
+    const qty = floorToQtyStep(rawQty, params.instrument.qtyStep);
+    if (qty < params.instrument.minOrderQty) {
+      return {
+        effectiveLeverage: Number((targetNotional / equityBasis).toFixed(4)),
+        notionalUsdt: 0,
+        marginUsdt: 0,
+        qty: 0,
+        rejectedReason: `Rounded qty ${qty} is below Bybit minOrderQty ${params.instrument.minOrderQty}`,
+      };
+    }
+
+    const actualNotional = qty * params.entryPrice;
+    const effectiveLeverage = actualNotional / equityBasis;
+    const marginUsdt = actualNotional / Math.max(1, cappedMaxLev);
+
+    return {
+      effectiveLeverage: Number(effectiveLeverage.toFixed(4)),
+      notionalUsdt: Number(actualNotional.toFixed(2)),
+      marginUsdt: Number(marginUsdt.toFixed(2)),
+      qty,
+      rejectedReason: null,
+    };
+  }
+
+  if (params.sleeveEquity <= 0) {
+    return {
+      effectiveLeverage: 0,
+      notionalUsdt: 0,
+      marginUsdt: 0,
+      qty: 0,
+      rejectedReason: 'Invalid sleeve equity',
     };
   }
 
@@ -224,7 +293,6 @@ export function calculatePositionSize(params: PositionSizingParams): PositionSiz
       : params.riskPerTradePct;
 
   const riskFraction = effectiveRiskPct / 100;
-  const cappedMaxLev = Math.min(params.maxLeverage, params.instrument.maxLeverage);
   let effectiveLeverage = Math.min(cappedMaxLev, riskFraction / params.slDistance);
 
   let targetNotional = params.sleeveEquity * effectiveLeverage;
@@ -235,10 +303,6 @@ export function calculatePositionSize(params: PositionSizingParams): PositionSiz
     params.isolatedMarginCapPct !== null &&
     params.isolatedMarginCapPct > 0
   ) {
-    const equityBasis =
-      params.totalAccountEquity && params.totalAccountEquity > 0
-        ? params.totalAccountEquity
-        : params.sleeveEquity;
     const maxIsolatedMarginUsdt = equityBasis * (params.isolatedMarginCapPct / 100);
     const maxNotionalByIsolatedCap = maxIsolatedMarginUsdt * cappedMaxLev;
     if (targetNotional > maxNotionalByIsolatedCap) {
@@ -368,5 +432,148 @@ export async function executeKillSwitchSequence(
     cancelledOrders,
     closedPositions,
     pausedSleeves,
+  };
+}
+
+export interface SpotCollateralRebalanceInput {
+  spotBtcQty: number;
+  btcPrice: number;
+  usdtCashBalance: number;
+  unrealizedPerpPnlUsdt?: number;
+  targetWeight: number;
+  spotFeeBps?: number;
+  minTradeUsdt?: number;
+  qtyStep?: number;
+}
+
+export interface SpotCollateralRebalanceResult {
+  action: 'BUY_BTC' | 'SELL_BTC' | 'HOLD';
+  tradeBtcQty: number;
+  tradeNotionalUsdt: number;
+  feeUsdt: number;
+  newSpotBtcQty: number;
+  newUsdtCashBalance: number;
+  totalEquityUsdt: number;
+}
+
+/**
+ * Checks whether a UTC month or quarter boundary has been crossed for Spot collateral rebalancing.
+ */
+export function isSpotRebalanceDue(
+  prevTimestampMs: number,
+  currTimestampMs: number,
+  freq: 'MONTHLY' | 'QUARTERLY' | 'NONE'
+): boolean {
+  if (freq === 'NONE' || prevTimestampMs <= 0 || currTimestampMs <= prevTimestampMs) {
+    return false;
+  }
+  const prev = new Date(prevTimestampMs);
+  const curr = new Date(currTimestampMs);
+  if (freq === 'MONTHLY') {
+    return (
+      prev.getUTCFullYear() !== curr.getUTCFullYear() ||
+      prev.getUTCMonth() !== curr.getUTCMonth()
+    );
+  }
+  const prevQuarter = Math.floor(prev.getUTCMonth() / 3);
+  const currQuarter = Math.floor(curr.getUTCMonth() / 3);
+  return prev.getUTCFullYear() !== curr.getUTCFullYear() || prevQuarter !== currQuarter;
+}
+
+/**
+ * Pure Spot BTC collateral overlay rebalance math shared 1:1 between live execution and Strategy Lab.
+ * - Positive USDT profit -> buys Spot BTC up to targetWeight * totalEquity.
+ * - Negative USDT debt/borrow -> sells Spot BTC to clear negative USDT debt (and align targetWeight).
+ */
+export function computeSpotCollateralRebalance(
+  input: SpotCollateralRebalanceInput
+): SpotCollateralRebalanceResult {
+  const btcPrice = input.btcPrice;
+  const spotBtcQty = Math.max(0, input.spotBtcQty);
+  const usdtCash = input.usdtCashBalance;
+  const unrealized = input.unrealizedPerpPnlUsdt ?? 0;
+  const feeRate = Math.max(0, (input.spotFeeBps ?? 10) / 10_000);
+  const minTradeUsdt = Math.max(1, input.minTradeUsdt ?? 25);
+  const qtyStep = input.qtyStep ?? 0.00001;
+  const targetWeight = Math.max(0, Math.min(1, input.targetWeight));
+
+  const currentBtcValue = spotBtcQty * btcPrice;
+  const baseEquity = currentBtcValue + usdtCash + unrealized;
+
+  if (!Number.isFinite(btcPrice) || btcPrice <= 0) {
+    return {
+      action: 'HOLD',
+      tradeBtcQty: 0,
+      tradeNotionalUsdt: 0,
+      feeUsdt: 0,
+      newSpotBtcQty: spotBtcQty,
+      newUsdtCashBalance: usdtCash,
+      totalEquityUsdt: Number(baseEquity.toFixed(2)),
+    };
+  }
+
+  // Case 1: Negative USDT debt -> sell Spot BTC to clear negative USDT balance
+  if (usdtCash < -minTradeUsdt && spotBtcQty > 0) {
+    const targetBtcValue = Math.max(0, baseEquity * targetWeight);
+    const weightSellUsdt = Math.max(0, currentBtcValue - targetBtcValue);
+    const debtClearGrossUsdt = Math.abs(usdtCash) / Math.max(0.0001, 1 - feeRate);
+    const desiredGrossSellUsdt = Math.max(debtClearGrossUsdt, weightSellUsdt);
+    const maxSellableUsdt = spotBtcQty * btcPrice;
+    const grossSellUsdt = Math.min(maxSellableUsdt, desiredGrossSellUsdt);
+    const sellQty = floorToQtyStep(grossSellUsdt / btcPrice, qtyStep);
+
+    if (sellQty > 0 && sellQty * btcPrice >= minTradeUsdt) {
+      const actualGrossUsdt = sellQty * btcPrice;
+      const feeUsdt = actualGrossUsdt * feeRate;
+      const netProceeds = actualGrossUsdt - feeUsdt;
+      const newSpotBtcQty = Math.max(0, spotBtcQty - sellQty);
+      const newUsdtCashBalance = usdtCash + netProceeds;
+      const totalEquityUsdt = newSpotBtcQty * btcPrice + newUsdtCashBalance + unrealized;
+      return {
+        action: 'SELL_BTC',
+        tradeBtcQty: sellQty,
+        tradeNotionalUsdt: Number(actualGrossUsdt.toFixed(2)),
+        feeUsdt: Number(feeUsdt.toFixed(4)),
+        newSpotBtcQty: Number(newSpotBtcQty.toFixed(8)),
+        newUsdtCashBalance: Number(newUsdtCashBalance.toFixed(2)),
+        totalEquityUsdt: Number(totalEquityUsdt.toFixed(2)),
+      };
+    }
+  }
+
+  // Case 2: Positive USDT surplus -> buy Spot BTC up to targetWeight
+  if (usdtCash > minTradeUsdt && targetWeight > 0) {
+    const targetBtcValue = Math.max(0, (currentBtcValue + usdtCash) * targetWeight);
+    const desiredBuyUsdt = Math.min(usdtCash, Math.max(0, targetBtcValue - currentBtcValue));
+    if (desiredBuyUsdt >= minTradeUsdt) {
+      const grossNotionalUsdt = desiredBuyUsdt / (1 + feeRate);
+      const buyQty = floorToQtyStep(grossNotionalUsdt / btcPrice, qtyStep);
+      if (buyQty > 0 && buyQty * btcPrice >= minTradeUsdt) {
+        const actualNotional = buyQty * btcPrice;
+        const feeUsdt = actualNotional * feeRate;
+        const newSpotBtcQty = spotBtcQty + buyQty;
+        const newUsdtCashBalance = usdtCash - actualNotional - feeUsdt;
+        const totalEquityUsdt = newSpotBtcQty * btcPrice + newUsdtCashBalance + unrealized;
+        return {
+          action: 'BUY_BTC',
+          tradeBtcQty: buyQty,
+          tradeNotionalUsdt: Number(actualNotional.toFixed(2)),
+          feeUsdt: Number(feeUsdt.toFixed(4)),
+          newSpotBtcQty: Number(newSpotBtcQty.toFixed(8)),
+          newUsdtCashBalance: Number(newUsdtCashBalance.toFixed(2)),
+          totalEquityUsdt: Number(totalEquityUsdt.toFixed(2)),
+        };
+      }
+    }
+  }
+
+  return {
+    action: 'HOLD',
+    tradeBtcQty: 0,
+    tradeNotionalUsdt: 0,
+    feeUsdt: 0,
+    newSpotBtcQty: Number(spotBtcQty.toFixed(8)),
+    newUsdtCashBalance: Number(usdtCash.toFixed(2)),
+    totalEquityUsdt: Number(baseEquity.toFixed(2)),
   };
 }

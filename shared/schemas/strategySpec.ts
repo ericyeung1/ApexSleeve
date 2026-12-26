@@ -5,7 +5,7 @@ export const STRATEGY_SPEC_SCHEMA_VERSION = 'apexsleeve.strategy.v1' as const;
 export const MAX_AST_DEPTH = 10;
 export const MAX_AST_NODES = 128;
 export const MAX_INDICATORS = 32;
-export const MAX_SYMBOLS = 32;
+export const MAX_SYMBOLS = 200;
 
 export const StrategyTimeframeSchema = z.enum(['1H', '2H', '4H', '12H', '1D']);
 export type StrategyTimeframe = z.infer<typeof StrategyTimeframeSchema>;
@@ -19,6 +19,7 @@ export const StrategyRankBySchema = z.enum([
   'QV_LOW_ATR',
   'RS_ATR',
   'MOMENTUM',
+  'LOSER_RET_24H',
 ]);
 export type StrategyRankBy = z.infer<typeof StrategyRankBySchema>;
 
@@ -72,10 +73,13 @@ export const StrategyUniverseSchema = z
       .trim()
       .regex(/^[A-Z0-9]{2,20}USDT$/, 'Benchmark symbol must be an uppercase USDT pair')
       .default('BTCUSDT'),
-    topN: z.number().int().min(1).max(50).nullable().optional(),
+    topN: z.number().int().min(1).max(200).nullable().optional(),
     minDailyQuoteVolumeUsdt: z.number().finite().min(0).max(1e12).nullable().optional(),
+    minListingAgeDays: z.number().int().min(0).max(3650).nullable().optional(),
+    maxSpreadBps: z.number().finite().min(0.1).max(500).nullable().optional(),
+    excludeTradFi: z.boolean().optional(),
     minHistoryBars: z.number().int().min(10).max(2000).default(200),
-    maxConcurrentPositions: z.number().int().min(1).max(32).default(4),
+    maxConcurrentPositions: z.number().int().min(1).max(50).default(4),
     rankBy: StrategyRankBySchema.default('NONE'),
   })
   .strict();
@@ -304,6 +308,12 @@ export const StrategyFiltersSchema = z
     maxAtrPct: z.number().finite().min(0.1).max(100).nullable().optional(),
     fundingCap8h: z.number().finite().min(0).max(5).nullable().optional(),
     cooldownBarsAfterStop: z.number().int().min(0).max(100).default(0),
+    /** Signed trailing-24h summed funding threshold (decimal fraction, e.g. -0.0025 = -0.25%/d) below which new entries are skipped */
+    minFunding24hSkipEntry: z.number().finite().min(-0.5).max(0.5).nullable().optional(),
+    /** Signed trailing-24h summed funding threshold (decimal fraction, e.g. -0.0050 = -0.50%/d) below which open positions force-exit */
+    minFunding24hForceExit: z.number().finite().min(-0.5).max(0.5).nullable().optional(),
+    /** Cumulative position funding bleed % threshold (e.g. -2.0 for -2.0%) that triggers auto-exit when fundingIntervalHour == 1 */
+    funding1hBleedExitPct: z.number().finite().min(-50).max(0).nullable().optional(),
   })
   .strict();
 export type StrategyFilters = z.infer<typeof StrategyFiltersSchema>;
@@ -330,8 +340,30 @@ export const PyramidingConfigSchema = z
   .strict();
 export type PyramidingConfig = z.infer<typeof PyramidingConfigSchema>;
 
+export const StrategySizingModeSchema = z.enum(['RISK_PCT', 'FIXED_NOTIONAL_PCT']);
+export type StrategySizingMode = z.infer<typeof StrategySizingModeSchema>;
+
+export const SpotCollateralRebalanceFreqSchema = z.enum(['MONTHLY', 'QUARTERLY', 'NONE']);
+export type SpotCollateralRebalanceFreq = z.infer<typeof SpotCollateralRebalanceFreqSchema>;
+
+export const SpotCollateralOverlaySchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    symbol: z
+      .string()
+      .trim()
+      .regex(/^[A-Z0-9]{2,20}USDT$/, 'Spot collateral symbol must be an uppercase USDT pair (e.g. BTCUSDT)')
+      .default('BTCUSDT'),
+    targetWeight: z.number().finite().min(0).max(1).default(1.0),
+    rebalanceFreq: SpotCollateralRebalanceFreqSchema.default('MONTHLY'),
+  })
+  .strict();
+export type SpotCollateralOverlay = z.infer<typeof SpotCollateralOverlaySchema>;
+
 export const StrategyRiskSchema = z
   .object({
+    sizingMode: StrategySizingModeSchema.default('RISK_PCT'),
+    slotNotionalPct: z.number().finite().min(0.5).max(100).nullable().optional(),
     riskPerTradePct: z.number().finite().min(0.1).max(25),
     maxLeverage: z.number().finite().min(1).max(25),
     maxGrossLeverageCap: z.number().finite().min(1).max(25),
@@ -342,6 +374,7 @@ export const StrategyRiskSchema = z
     slMaxPct: z.number().finite().min(0.5).max(60),
     tpRMultiple: z.number().finite().min(0.5).max(50).nullable(),
     trailingStop: z.enum(['NONE', 'ATR', 'SUPERTREND']),
+    maxHoldBars: z.number().int().min(1).max(365).nullable().optional(),
     pyramiding: PyramidingConfigSchema.default({
       enabled: false,
       maxUnits: 1,
@@ -353,6 +386,8 @@ export const StrategyRiskSchema = z
     marginMode: z.enum(['CROSS', 'ISOLATED']),
     isolatedMarginCapPct: z.number().finite().min(0.5).max(100).nullable(),
     orderMode: StrategyOrderModeSchema.default('POST_ONLY_LIMIT'),
+    maxDailyDrawdownPct: z.number().finite().min(1).max(50).nullable().optional(),
+    disableDrawdownAutoFlatten: z.boolean().optional(),
   })
   .strict();
 export type StrategyRisk = z.infer<typeof StrategyRiskSchema>;
@@ -374,6 +409,7 @@ export const StrategySpecSchema = z
     indicators: z.record(IndicatorNameKeySchema, IndicatorDefinitionSchema),
     rules: StrategyRulesSchema,
     risk: StrategyRiskSchema,
+    spotCollateralOverlay: SpotCollateralOverlaySchema.optional(),
   })
   .strict();
 export type StrategySpec = z.infer<typeof StrategySpecSchema>;
@@ -548,10 +584,38 @@ export function validateStrategySpecSemantics(spec: StrategySpec): StrategySeman
     }
   }
 
-  if (spec.risk.maxGrossLeverageCap < spec.risk.maxLeverage) {
+  if (spec.risk.sizingMode === 'FIXED_NOTIONAL_PCT') {
+    if (spec.risk.slotNotionalPct === null || spec.risk.slotNotionalPct === undefined) {
+      issues.push({
+        path: 'risk.slotNotionalPct',
+        message: 'slotNotionalPct is required when sizingMode is FIXED_NOTIONAL_PCT',
+      });
+    }
+  }
+
+  if (
+    spec.risk.sizingMode !== 'FIXED_NOTIONAL_PCT' &&
+    spec.risk.marginMode !== 'CROSS' &&
+    spec.risk.maxGrossLeverageCap < spec.risk.maxLeverage
+  ) {
     issues.push({
       path: 'risk.maxGrossLeverageCap',
       message: `maxGrossLeverageCap (${spec.risk.maxGrossLeverageCap}) cannot be lower than maxLeverage (${spec.risk.maxLeverage})`,
+    });
+  }
+
+  const skipFunding = spec.rules.filters.minFunding24hSkipEntry;
+  const forceFunding = spec.rules.filters.minFunding24hForceExit;
+  if (
+    skipFunding !== null &&
+    skipFunding !== undefined &&
+    forceFunding !== null &&
+    forceFunding !== undefined &&
+    forceFunding > skipFunding
+  ) {
+    issues.push({
+      path: 'rules.filters.minFunding24hForceExit',
+      message: `minFunding24hForceExit (${forceFunding}) must be <= minFunding24hSkipEntry (${skipFunding})`,
     });
   }
 
@@ -738,6 +802,8 @@ export function buildD34St34Iso1PctExampleSpec(): StrategySpec {
       },
     },
     risk: {
+      sizingMode: 'RISK_PCT',
+      slotNotionalPct: null,
       riskPerTradePct: 1.0,
       maxLeverage: 5,
       maxGrossLeverageCap: 5,
@@ -748,6 +814,7 @@ export function buildD34St34Iso1PctExampleSpec(): StrategySpec {
       slMaxPct: 10.0,
       tpRMultiple: null,
       trailingStop: 'SUPERTREND',
+      maxHoldBars: null,
       pyramiding: {
         enabled: false,
         maxUnits: 1,
@@ -759,6 +826,109 @@ export function buildD34St34Iso1PctExampleSpec(): StrategySpec {
       marginMode: 'ISOLATED',
       isolatedMarginCapPct: 12.5,
       orderMode: 'POST_ONLY_LIMIT',
+    },
+  };
+}
+
+/**
+ * Generates the IDLS-v2 + 1xL BTC Spot Full Neutral declarative StrategySpec.
+ * Short-only daily cross-sectional loser basket (top 10 worst 24h losers, EMA20 < EMA50,
+ * BTC 24h return >= 0%), equal 10% fixed-notional slots sized from total account equity,
+ * +20% Mark Price SL, -25% resting reduce-only limit TP (1.25R), 14-day TIME_STOP,
+ * signed trailing-24h funding skip/exit rules, and optional 1xL Spot BTC collateral overlay.
+ */
+export function buildIdlsV2FullNeutralExampleSpec(): StrategySpec {
+  return {
+    schemaVersion: STRATEGY_SPEC_SCHEMA_VERSION,
+    id: 'idls-v2-1xl-btc-neutral-v1',
+    name: 'IDLS-v2 + 1xL BTC Spot Full Neutral',
+    description:
+      'Exchange-wide 1D UTC short-only cross-sectional loser strategy (top 10 worst 24h losers, EMA20 < EMA50, BTC 24h return >= 0%) with 10% equal fixed-notional slots, +20% Mark SL, -25% limit TP, 14-day time stop, signed trailing-24h funding protection, and 1xL Spot BTC collateral overlay.',
+    author: 'ApexSleeve Quant',
+    createdAt: '2026-03-01T00:00:00.000Z',
+    tags: ['idls-v2', 'short-only', 'cross-sectional', 'btc-collateral', '1D'],
+    universe: {
+      timeframe: '1D',
+      symbolMode: 'DYNAMIC_TOP_N',
+      symbols: [],
+      benchmarkSymbol: 'BTCUSDT',
+      topN: 10,
+      minDailyQuoteVolumeUsdt: 10_000_000,
+      minListingAgeDays: 5,
+      maxSpreadBps: 10,
+      excludeTradFi: true,
+      minHistoryBars: 60,
+      maxConcurrentPositions: 10,
+      rankBy: 'LOSER_RET_24H',
+    },
+    indicators: {
+      ema20: { type: 'EMA', period: 20, source: 'self', field: 'close' },
+      ema50: { type: 'EMA', period: 50, source: 'self', field: 'close' },
+      btcRet24h: { type: 'ROC', period: 1, source: 'btc' },
+    },
+    rules: {
+      regimeGate: {
+        long: null,
+        short: {
+          op: 'gte',
+          left: { kind: 'indicator', name: 'btcRet24h' },
+          right: { kind: 'const', value: 0 },
+        },
+      },
+      entry: {
+        long: null,
+        short: {
+          op: 'lt',
+          left: { kind: 'indicator', name: 'ema20' },
+          right: { kind: 'indicator', name: 'ema50' },
+        },
+      },
+      exit: {
+        long: null,
+        short: null,
+      },
+      filters: {
+        maxAtrPct: null,
+        fundingCap8h: null,
+        cooldownBarsAfterStop: 0,
+        minFunding24hSkipEntry: -0.0025,
+        minFunding24hForceExit: -0.005,
+        funding1hBleedExitPct: -2.0,
+      },
+    },
+    risk: {
+      sizingMode: 'FIXED_NOTIONAL_PCT',
+      slotNotionalPct: 10,
+      riskPerTradePct: 2.0,
+      maxLeverage: 5,
+      maxGrossLeverageCap: 2,
+      slMode: 'FIXED_PCT',
+      slFixedPct: 20,
+      slAtrMultiplier: 2.0,
+      slMinPct: 1.5,
+      slMaxPct: 30,
+      tpRMultiple: 1.25,
+      trailingStop: 'NONE',
+      maxHoldBars: 14,
+      pyramiding: {
+        enabled: false,
+        maxUnits: 1,
+        stepR: 1.0,
+        unitRiskSchedulePct: [],
+        ratchetToPrevUnitEntry: false,
+        combinedPlannedSlCapPct: null,
+      },
+      marginMode: 'CROSS',
+      isolatedMarginCapPct: null,
+      orderMode: 'MARKET',
+      maxDailyDrawdownPct: 40,
+      disableDrawdownAutoFlatten: true,
+    },
+    spotCollateralOverlay: {
+      enabled: true,
+      symbol: 'BTCUSDT',
+      targetWeight: 1.0,
+      rebalanceFreq: 'MONTHLY',
     },
   };
 }
@@ -820,11 +990,14 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
             items: { type: 'string', pattern: '^[A-Z0-9]{2,20}USDT$' },
           },
           benchmarkSymbol: { type: 'string', pattern: '^[A-Z0-9]{2,20}USDT$' },
-          topN: { type: ['integer', 'null'], minimum: 1, maximum: 50 },
+          topN: { type: ['integer', 'null'], minimum: 1, maximum: 200 },
           minDailyQuoteVolumeUsdt: { type: ['number', 'null'], minimum: 0 },
+          minListingAgeDays: { type: ['integer', 'null'], minimum: 0, maximum: 3650 },
+          maxSpreadBps: { type: ['number', 'null'], minimum: 0.1, maximum: 500 },
+          excludeTradFi: { type: 'boolean' },
           minHistoryBars: { type: 'integer', minimum: 10, maximum: 2000 },
-          maxConcurrentPositions: { type: 'integer', minimum: 1, maximum: 32 },
-          rankBy: { enum: ['NONE', 'QUOTE_VOL', 'QV_LOW_ATR', 'RS_ATR', 'MOMENTUM'] },
+          maxConcurrentPositions: { type: 'integer', minimum: 1, maximum: 50 },
+          rankBy: { enum: ['NONE', 'QUOTE_VOL', 'QV_LOW_ATR', 'RS_ATR', 'MOMENTUM', 'LOSER_RET_24H'] },
         },
       },
       indicators: {
@@ -876,6 +1049,9 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
               maxAtrPct: { type: ['number', 'null'], minimum: 0.1, maximum: 100 },
               fundingCap8h: { type: ['number', 'null'], minimum: 0, maximum: 5 },
               cooldownBarsAfterStop: { type: 'integer', minimum: 0, maximum: 100 },
+              minFunding24hSkipEntry: { type: ['number', 'null'], minimum: -0.5, maximum: 0.5 },
+              minFunding24hForceExit: { type: ['number', 'null'], minimum: -0.5, maximum: 0.5 },
+              funding1hBleedExitPct: { type: ['number', 'null'], minimum: -50, maximum: 0 },
             },
           },
         },
@@ -897,6 +1073,8 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
           'isolatedMarginCapPct',
         ],
         properties: {
+          sizingMode: { enum: ['RISK_PCT', 'FIXED_NOTIONAL_PCT'] },
+          slotNotionalPct: { type: ['number', 'null'], minimum: 0.5, maximum: 100 },
           riskPerTradePct: { type: 'number', minimum: 0.1, maximum: 25 },
           maxLeverage: { type: 'number', minimum: 1, maximum: 25 },
           maxGrossLeverageCap: { type: 'number', minimum: 1, maximum: 25 },
@@ -907,6 +1085,7 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
           slMaxPct: { type: 'number', minimum: 0.5, maximum: 60 },
           tpRMultiple: { type: ['number', 'null'], minimum: 0.5, maximum: 50 },
           trailingStop: { enum: ['NONE', 'ATR', 'SUPERTREND'] },
+          maxHoldBars: { type: ['integer', 'null'], minimum: 1, maximum: 365 },
           pyramiding: {
             type: 'object',
             additionalProperties: false,
@@ -926,6 +1105,18 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
           marginMode: { enum: ['CROSS', 'ISOLATED'] },
           isolatedMarginCapPct: { type: ['number', 'null'], minimum: 0.5, maximum: 100 },
           orderMode: { enum: ['MARKET', 'POST_ONLY_LIMIT', 'POST_ONLY_CHASE', 'TWAP_SLICE'] },
+          maxDailyDrawdownPct: { type: ['number', 'null'], minimum: 1, maximum: 50 },
+          disableDrawdownAutoFlatten: { type: 'boolean' },
+        },
+      },
+      spotCollateralOverlay: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          enabled: { type: 'boolean' },
+          symbol: { type: 'string', pattern: '^[A-Z0-9]{2,20}USDT$' },
+          targetWeight: { type: 'number', minimum: 0, maximum: 1 },
+          rebalanceFreq: { enum: ['MONTHLY', 'QUARTERLY', 'NONE'] },
         },
       },
     },

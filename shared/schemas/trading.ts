@@ -23,7 +23,10 @@ export const SUPPORTED_TRADING_SYMBOLS = [
   'OPUSDT',
 ] as const;
 
-export const SymbolSchema = z.enum(SUPPORTED_TRADING_SYMBOLS);
+export const SymbolSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Z0-9]{2,20}USDT$/, 'Symbol must be an uppercase USDT pair (e.g. BTCUSDT)');
 export type TradingSymbol = z.infer<typeof SymbolSchema>;
 
 export const TimeframeSchema = z.enum(['1H', '2H', '4H', '12H', '1D']);
@@ -70,6 +73,8 @@ export const ExitReasonSchema = z.enum([
   'STOP_LOSS',
   'TAKE_PROFIT',
   'TRAILING_STOP',
+  'TIME_STOP',
+  'FUNDING_EXIT',
   'KILL_SWITCH',
   'MANUAL_CLOSE',
   'RECONCILE',
@@ -123,12 +128,12 @@ export const BotConfigSchema = z.object({
   mode: TradingModeSchema,
   preset: PresetNameSchema,
   riskProfile: z.enum(['BALANCED', 'AGGRESSIVE', 'CUSTOM']),
-  riskPerTradePct: z.number().min(0.5).max(25),
+  riskPerTradePct: z.number().min(0.1).max(25),
   maxLeverage: z.number().min(1).max(25),
-  slAtrMultiplier: z.number().min(0.5).max(6),
-  slMinDistancePct: z.number().min(0.5).max(10),
-  slMaxDistancePct: z.number().min(2).max(25),
-  tpRMultiple: z.number().min(1).max(10),
+  slAtrMultiplier: z.number().min(0.25).max(15),
+  slMinDistancePct: z.number().min(0.1).max(50),
+  slMaxDistancePct: z.number().min(0.5).max(60),
+  tpRMultiple: z.number().min(0.5).max(50),
   useTrailingAtrStop: z.boolean(),
   trailingAtrMultiplier: z.number().min(1).max(6),
   orderMode: OrderModeSchema,
@@ -141,6 +146,7 @@ export const BotConfigSchema = z.object({
   twapIntervalSec: z.number().int().min(5).max(60).default(15),
   btcTimeframeOverride: TimeframeSchema,
   maxDailyDrawdownPct: z.number().min(1).max(50),
+  disableDrawdownAutoFlatten: z.boolean().default(false),
   maxGrossLeverageCap: z.number().min(1).max(25),
   botPaused: z.boolean(),
   dailyDrawdownTripped: z.boolean(),
@@ -150,7 +156,7 @@ export const BotConfigSchema = z.object({
   tradingSymbols: z
     .array(SymbolSchema)
     .min(1)
-    .max(12)
+    .max(200)
     .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
   activeCustomStrategyId: z.string().nullable().optional(),
 });
@@ -163,8 +169,9 @@ export const UpdateBotConfigInputSchema = BotConfigSchema.partial()
     lastRebalanceAt: true,
   })
   .extend({
-    tradingSymbols: z.array(SymbolSchema).min(1).max(12).optional(),
+    tradingSymbols: z.array(SymbolSchema).min(1).max(200).optional(),
     activeCustomStrategyId: z.string().nullable().optional(),
+    disableDrawdownAutoFlatten: z.boolean().optional(),
   });
 export type UpdateBotConfigInput = z.infer<typeof UpdateBotConfigInputSchema>;
 
@@ -227,6 +234,9 @@ export const PositionSchema = z.object({
   slDistancePct: z.number(),
   exchangeOrderId: z.string(),
   openedAt: z.number().int(),
+  barsHeld: z.number().int().min(0).optional(),
+  cumulativeFundingUsdt: z.number().optional(),
+  fundingIntervalHour: z.number().int().positive().optional(),
 });
 export type Position = z.infer<typeof PositionSchema>;
 
@@ -484,6 +494,12 @@ export const WalletSnapshotSchema = z.object({
   availableBalanceUsdt: z.number(),
   totalMarginBalanceUsdt: z.number(),
   cumulativeFundingUsdt: z.number(),
+  btcSpotQty: z.number().nonnegative().optional(),
+  btcSpotValueUsdt: z.number().nonnegative().optional(),
+  collateralValueRatio: z.number().min(0).max(1).nullable().optional(),
+  usdtWalletBalance: z.number().optional(),
+  usdtBorrowBalance: z.number().nonnegative().optional(),
+  estimatedBorrowAprPct: z.number().nonnegative().nullable().optional(),
   updatedAt: z.number().int(),
 });
 export type WalletSnapshot = z.infer<typeof WalletSnapshotSchema>;
@@ -967,6 +983,8 @@ export const LabExitReasonSchema = z.enum([
   'ISO_LIQ',
   'TAKE_PROFIT',
   'TRAILING_STOP',
+  'TIME_STOP',
+  'FUNDING_EXIT',
   'SIGNAL_EXIT',
   'END_OF_TEST',
 ]);
@@ -981,7 +999,7 @@ export const LabRunConfigSchema = z.object({
   symbols: z
     .array(SymbolSchema)
     .min(1)
-    .max(12)
+    .max(200)
     .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
   benchmarkSymbol: SymbolSchema.default('BTCUSDT'),
   timeframe: TimeframeSchema.default('4H'),
@@ -993,7 +1011,7 @@ export const LabRunConfigSchema = z.object({
   slippageBps: z.coerce.number().min(0).max(100).default(2.0),
   includeFunding: z.boolean().default(true),
   isolatedMarginCapPct: z.coerce.number().min(0.1).max(100).nullable().default(1.0),
-  maxConcurrentPositions: z.coerce.number().int().min(1).max(32).default(4),
+  maxConcurrentPositions: z.coerce.number().int().min(1).max(50).default(4),
   cooldownBars: z.coerce.number().int().min(0).max(100).default(6),
   riskPerTradePct: z.coerce.number().min(0.1).max(25).default(1.0),
   maxLeverage: z.coerce.number().min(1).max(25).default(5),
@@ -1027,6 +1045,9 @@ export const LabRunMetricsSchema = z.object({
   isoLiqCount: z.number().int(),
   feesPaidPct: z.number(),
   fundingPaidPct: z.number(),
+  spotCollateralRebalances: z.number().int().optional(),
+  spotBtcQtyFinal: z.number().nonnegative().optional(),
+  usdtBorrowInterestUsdt: z.number().nonnegative().optional(),
   yearlyRetPct: z.record(z.string(), z.number()),
 });
 export type LabRunMetrics = z.infer<typeof LabRunMetricsSchema>;
@@ -1100,7 +1121,7 @@ export const LabSyncDatasetsInputSchema = z.object({
   symbols: z
     .array(SymbolSchema)
     .min(1)
-    .max(12)
+    .max(200)
     .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
   timeframe: TimeframeSchema.default('4H'),
   startTs: z.coerce.number().int().positive(),

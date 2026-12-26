@@ -557,6 +557,21 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_lab_trades_run_exit ON lab_trades(run_id, exit_time DESC);
     `,
   },
+  {
+    id: 8,
+    name: 'v8_idls_v2_collateral_and_funding',
+    sql: `
+      ALTER TABLE positions ADD COLUMN cumulative_funding_usdt REAL NOT NULL DEFAULT 0;
+      ALTER TABLE positions ADD COLUMN funding_interval_hour INTEGER NOT NULL DEFAULT 8;
+
+      ALTER TABLE account_wallet_snapshots ADD COLUMN btc_spot_qty REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN btc_spot_value_usdt REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN collateral_value_ratio REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN usdt_wallet_balance REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN usdt_borrow_balance REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN estimated_borrow_apr_pct REAL;
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

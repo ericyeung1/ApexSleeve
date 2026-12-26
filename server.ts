@@ -99,7 +99,13 @@ async function startServer(): Promise<void> {
     env.BYBIT_RECV_WINDOW,
     {
       onTicker: (ticker) => {
-        marketData?.handleIncomingTicker(ticker.symbol, ticker.lastPrice, ticker.price24hPcnt);
+        marketData?.handleIncomingTicker(
+          ticker.symbol,
+          ticker.lastPrice,
+          ticker.price24hPcnt,
+          ticker.fundingRate,
+          ticker.fundingIntervalHour
+        );
       },
       onOrderbook: (quote) => {
         marketData?.handleIncomingOrderbook(quote);

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   buildD34St34Iso1PctExampleSpec,
+  buildIdlsV2FullNeutralExampleSpec,
   getStrategySpecJsonSchema,
   parseAndValidateStrategySpec,
   STRATEGY_SPEC_SCHEMA_VERSION,
@@ -8,14 +9,13 @@ import {
 } from '../../../shared/schemas/strategySpec';
 import {
   SUPPORTED_TRADING_SYMBOLS,
+  SymbolSchema,
   type TradingSymbol,
 } from '../../../shared/schemas/trading';
 import type { AccountManager } from '../accounts/accountManager';
 import type { AuthService } from '../../middleware/auth';
 import type { MarketDataService } from '../market-data/marketDataService';
 import { compileStrategySpec, evaluateCustomStrategySpec } from './specEngine';
-
-const SUPPORTED_SYMBOL_SET = new Set<string>(SUPPORTED_TRADING_SYMBOLS);
 
 function extractRawSpecPayload(body: unknown): unknown {
   if (!body || typeof body !== 'object') {
@@ -45,7 +45,7 @@ export function collectPhase2Notices(spec: StrategySpec): {
 
   if (spec.universe.symbolMode === 'FIXED') {
     for (const sym of spec.universe.symbols) {
-      if (SUPPORTED_SYMBOL_SET.has(sym)) {
+      if (SymbolSchema.safeParse(sym).success) {
         supportedSymbols.push(sym as TradingSymbol);
       } else {
         unsupportedSymbols.push(sym);
@@ -53,42 +53,17 @@ export function collectPhase2Notices(spec: StrategySpec): {
     }
     if (unsupportedSymbols.length > 0) {
       notices.push(
-        `Unsupported symbols (${unsupportedSymbols.join(', ')}) are not in ApexSleeve's tracked market-data universe (${SUPPORTED_TRADING_SYMBOLS.length} USDT pairs) and will be skipped.`
+        `Unsupported symbols (${unsupportedSymbols.join(', ')}) are not valid USDT linear pairs and will be skipped.`
       );
     }
   } else {
-    const cap = Math.min(spec.universe.topN ?? 4, SUPPORTED_TRADING_SYMBOLS.length);
+    const cap = Math.min(spec.universe.topN ?? 10, SUPPORTED_TRADING_SYMBOLS.length);
     supportedSymbols = SUPPORTED_TRADING_SYMBOLS.slice(0, cap) as TradingSymbol[];
-    if ((spec.universe.topN ?? 4) > SUPPORTED_TRADING_SYMBOLS.length) {
-      notices.push(
-        `DYNAMIC_TOP_N requested topN=${spec.universe.topN}, running in tracked-universe fallback mode (capped to ${SUPPORTED_TRADING_SYMBOLS.length} tracked pairs).`
-      );
-    } else {
-      notices.push(
-        `DYNAMIC_TOP_N scanning runs across ApexSleeve's ${SUPPORTED_TRADING_SYMBOLS.length} tracked USDT pairs ranked by ${spec.universe.rankBy} (full exchange-wide scanner is Phase-2).`
-      );
-    }
-  }
-
-  if (spec.risk.marginMode === 'ISOLATED') {
-    notices.push(
-      `ISOLATED margin hard-cap (${spec.risk.isolatedMarginCapPct ?? 'unbounded'}% equity) is enforced in risk sizing; Bybit v5 live switchIsolated API call runs in paper/fallback mode until Phase-2.`
-    );
   }
 
   if (spec.risk.pyramiding.enabled) {
     notices.push(
       `Pyramiding combinedPlannedSlCapPct (${spec.risk.pyramiding.combinedPlannedSlCapPct ?? 'none'}%) is enforced in risk sizing; automated multi-unit scale-in entries are Phase-2.`
-    );
-  }
-
-  const usesFunding =
-    spec.rules.filters.fundingCap8h !== undefined && spec.rules.filters.fundingCap8h !== null
-      ? true
-      : Object.values(spec.indicators).some((i) => i.type === 'FUNDING_AVG');
-  if (usesFunding) {
-    notices.push(
-      '8h funding rate filter/indicator uses 0.0% fallback in paper/preview mode (live Bybit 8h funding rate feed integration is Phase-2).'
     );
   }
 
@@ -111,10 +86,15 @@ export function createStrategyRoutes(deps: {
     });
   });
 
-  router.get('/strategies/example', (_req, res) => {
+  router.get('/strategies/example', (req, res) => {
+    const template = String(req.query.template ?? '').trim().toLowerCase();
+    const spec =
+      template === 'idls-v2' || template === 'idls_v2' || template === 'idls'
+        ? buildIdlsV2FullNeutralExampleSpec()
+        : buildD34St34Iso1PctExampleSpec();
     res.json({
       version: STRATEGY_SPEC_SCHEMA_VERSION,
-      spec: buildD34St34Iso1PctExampleSpec(),
+      spec,
     });
   });
 
@@ -196,7 +176,7 @@ export function createStrategyRoutes(deps: {
 
     const symbolsToEnsure: TradingSymbol[] = [...supportedSymbols];
     if (
-      SUPPORTED_SYMBOL_SET.has(spec.universe.benchmarkSymbol) &&
+      SymbolSchema.safeParse(spec.universe.benchmarkSymbol).success &&
       !symbolsToEnsure.includes(spec.universe.benchmarkSymbol as TradingSymbol)
     ) {
       symbolsToEnsure.push(spec.universe.benchmarkSymbol as TradingSymbol);
@@ -205,7 +185,7 @@ export function createStrategyRoutes(deps: {
       marketData.ensureSymbolsLoaded(symbolsToEnsure, spec.universe.timeframe);
     }
 
-    const benchmarkSymbol = SUPPORTED_SYMBOL_SET.has(spec.universe.benchmarkSymbol)
+    const benchmarkSymbol = SymbolSchema.safeParse(spec.universe.benchmarkSymbol).success
       ? (spec.universe.benchmarkSymbol as TradingSymbol)
       : 'BTCUSDT';
     const benchmarkCandles = marketData.getCandles(
@@ -220,12 +200,16 @@ export function createStrategyRoutes(deps: {
         spec.universe.timeframe,
         Math.max(300, spec.universe.minHistoryBars + 40)
       );
+      const fundingSnap = marketData.getFundingSnapshot(symbol);
       const evaluation = evaluateCustomStrategySpec({
         spec: compiled,
         candles,
         benchmarkCandles,
         currentSide: null,
         lockoutDirection: null,
+        fundingRate8h: fundingSnap ? fundingSnap.latestRate * 100 : null,
+        sumFunding24h: fundingSnap?.sumFunding24h ?? null,
+        fundingIntervalHour: fundingSnap?.fundingIntervalHour ?? null,
       });
 
       return {
@@ -255,12 +239,16 @@ export function createStrategyRoutes(deps: {
         unsupportedSymbols,
         maxConcurrentPositions: spec.universe.maxConcurrentPositions,
         rankBy: spec.universe.rankBy,
+        sizingMode: spec.risk.sizingMode,
+        slotNotionalPct: spec.risk.slotNotionalPct ?? null,
+        maxHoldBars: spec.risk.maxHoldBars ?? null,
         riskPerTradePct: spec.risk.riskPerTradePct,
         maxLeverage: spec.risk.maxLeverage,
         maxGrossLeverageCap: spec.risk.maxGrossLeverageCap,
         slMode: spec.risk.slMode,
         marginMode: spec.risk.marginMode,
         isolatedMarginCapPct: spec.risk.isolatedMarginCapPct,
+        spotCollateralOverlay: spec.spotCollateralOverlay ?? null,
         indicatorCount: Object.keys(spec.indicators).length,
         phase2Notices: notices,
       },

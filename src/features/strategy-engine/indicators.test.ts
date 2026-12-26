@@ -139,3 +139,21 @@ test('Engine B Supertrend(14, 4.0) + EMA(200) enters only when both trend and EM
   assert.equal(evaluateEngineB(crashLatest, 'LONG', null).action, 'EXIT_TO_FLAT');
   assert.equal(evaluateEngineB(crashLatest, null, null).action, 'OPEN_SHORT');
 });
+
+test('calculateEMA handles EMA20/EMA50 warmup bounds and non-finite values safely', () => {
+  const values = Array.from({ length: 60 }, (_, i) => 100 + i);
+  const ema20 = calculateEMA(values, 20);
+  const ema50 = calculateEMA(values, 50);
+
+  // Warmup bounds
+  assert.equal(ema20[18], null);
+  assert.ok(ema20[19] !== null && Number.isFinite(ema20[19]));
+  assert.equal(ema50[48], null);
+  assert.ok(ema50[49] !== null && Number.isFinite(ema50[49]));
+  assert.ok((ema20[59] as number) > (ema50[59] as number));
+
+  // Shorter series than period returns all nulls
+  const tooShort = calculateEMA([10, 20, 30], 20);
+  assert.deepEqual(tooShort, [null, null, null]);
+});
+

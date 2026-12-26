@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildD34St34Iso1PctExampleSpec,
+  buildIdlsV2FullNeutralExampleSpec,
   getStrategySpecJsonSchema,
   parseAndValidateStrategySpec,
   STRATEGY_SPEC_SCHEMA_VERSION,
@@ -13,6 +14,7 @@ import { calculatePositionSize } from '../risk/riskMath';
 import { computeSeriesIndicators, evaluateEngineC } from './indicators';
 import { compileStrategySpec, evaluateCustomStrategySpec } from './specEngine';
 import { StrategyRepository } from './strategyRepository';
+import { collectPhase2Notices } from './strategyRoutes';
 
 function makeSyntheticCandles(
   symbol: Candle['symbol'],
@@ -439,3 +441,205 @@ test('StrategyRepository CRUD blocks deleting active strategy until deactivated'
 
   db.close();
 });
+
+function makeDailyCandles(
+  symbol: Candle['symbol'],
+  closes: number[],
+  startMs: number = Date.UTC(2025, 0, 1, 0, 0, 0)
+): Candle[] {
+  const dayMs = 24 * 3600 * 1000;
+  return closes.map((close, idx) => {
+    const open = idx === 0 ? close : closes[idx - 1];
+    return {
+      symbol,
+      timeframe: '1D',
+      openTime: startMs + idx * dayMs,
+      closeTime: startMs + (idx + 1) * dayMs - 1,
+      open,
+      high: Math.max(open, close) * 1.01,
+      low: Math.min(open, close) * 0.99,
+      close,
+      volume: 1_000_000,
+      confirmed: true,
+    };
+  });
+}
+
+test('IDLS-v2 + 1xL BTC Spot example spec validates cleanly with zero Phase-2 notices and rejects bad semantics', () => {
+  const example = buildIdlsV2FullNeutralExampleSpec();
+  const parsed = parseAndValidateStrategySpec(example);
+  assert.equal(parsed.valid, true, `Expected valid IDLS-v2 spec, got: ${JSON.stringify(parsed.errors)}`);
+  assert.ok(parsed.spec);
+  assert.equal(parsed.spec.universe.symbolMode, 'DYNAMIC_TOP_N');
+  assert.equal(parsed.spec.universe.rankBy, 'LOSER_RET_24H');
+  assert.equal(parsed.spec.universe.topN, 10);
+  assert.equal(parsed.spec.universe.maxConcurrentPositions, 10);
+  assert.equal(parsed.spec.risk.sizingMode, 'FIXED_NOTIONAL_PCT');
+  assert.equal(parsed.spec.risk.slotNotionalPct, 10);
+  assert.equal(parsed.spec.risk.maxHoldBars, 14);
+  assert.equal(parsed.spec.spotCollateralOverlay?.enabled, true);
+  assert.equal(parsed.spec.spotCollateralOverlay?.symbol, 'BTCUSDT');
+
+  // Implemented IDLS-v2 features must not emit obsolete Phase-2 notices
+  const phase2 = collectPhase2Notices(parsed.spec);
+  assert.equal(phase2.notices.length, 0, `Expected 0 Phase-2 notices, got: ${phase2.notices.join('; ')}`);
+
+  // Semantic check: FIXED_NOTIONAL_PCT requires slotNotionalPct
+  const missingSlot = structuredClone(example);
+  delete (missingSlot.risk as { slotNotionalPct?: number }).slotNotionalPct;
+  const badSlotRes = parseAndValidateStrategySpec(missingSlot);
+  assert.equal(badSlotRes.valid, false);
+  assert.ok(badSlotRes.errors.some((e) => e.path.includes('slotNotionalPct')));
+
+  // Semantic check: minFunding24hForceExit must be <= minFunding24hSkipEntry
+  const badFunding = structuredClone(example);
+  badFunding.rules.filters.minFunding24hSkipEntry = -0.005;
+  badFunding.rules.filters.minFunding24hForceExit = -0.001;
+  const badFundingRes = parseAndValidateStrategySpec(badFunding);
+  assert.equal(badFundingRes.valid, false);
+  assert.ok(badFundingRes.errors.some((e) => e.path.includes('minFunding24hForceExit')));
+});
+
+test('LOSER_RET_24H ranks worst 24h loser highest and returns -1e9 during warmup or NaN', () => {
+  const compiled = compileStrategySpec(buildIdlsV2FullNeutralExampleSpec());
+
+  // 70 daily bars: BTC rising steadily (+1%/d), ALT_WORST drops -12% on last bar, ALT_MILD drops -3%
+  const btcCloses = Array.from({ length: 70 }, (_, i) => 50000 * Math.pow(1.005, i));
+  const altBase = Array.from({ length: 69 }, (_, i) => 100 * Math.pow(0.992, i));
+  const altWorstCloses = [...altBase, altBase[altBase.length - 1] * 0.88];
+  const altMildCloses = [...altBase, altBase[altBase.length - 1] * 0.97];
+
+  const btcCandles = makeDailyCandles('BTCUSDT', btcCloses);
+  const worstCandles = makeDailyCandles('WIFUSDT', altWorstCloses);
+  const mildCandles = makeDailyCandles('SOLUSDT', altMildCloses);
+
+  const worstRes = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: worstCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 69,
+    sumFunding24h: 0.0003,
+  });
+  const mildRes = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: mildCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 69,
+    sumFunding24h: 0.0003,
+  });
+
+  assert.equal(worstRes.action, 'OPEN_SHORT');
+  assert.equal(mildRes.action, 'OPEN_SHORT');
+  assert.ok(
+    worstRes.score > mildRes.score,
+    `Expected worst loser score (${worstRes.score}) > mild loser score (${mildRes.score})`
+  );
+  assert.ok(Math.abs(worstRes.score - 0.12) < 1e-4);
+
+  // Warmup / barIndex 0 has no prior 24h bar -> -1e9 sentinel
+  const warmupRes = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: worstCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 0,
+  });
+  assert.equal(warmupRes.score, -1e9);
+
+  // NaN close on bar 69 -> -1e9 sentinel and HOLD
+  const nanCandles = worstCandles.map((c, idx) => (idx === 69 ? { ...c, close: Number.NaN } : c));
+  const nanRes = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: nanCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 69,
+  });
+  assert.equal(nanRes.score, -1e9);
+  assert.equal(nanRes.action, 'HOLD');
+});
+
+test('IDLS-v2 enforces TIME_STOP at maxHoldBars and signed FUNDING_EXIT rules', () => {
+  const compiled = compileStrategySpec(buildIdlsV2FullNeutralExampleSpec());
+  const btcCloses = Array.from({ length: 70 }, (_, i) => 50000 * Math.pow(1.005, i));
+  const altCloses = Array.from({ length: 70 }, (_, i) => 100 * Math.pow(0.99, i));
+  const btcCandles = makeDailyCandles('BTCUSDT', btcCloses);
+  const altCandles = makeDailyCandles('WIFUSDT', altCloses);
+
+  // 1) Entry skipped when trailing 24h funding < -0.0025 (-0.25%/d)
+  const skippedEntry = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 69,
+    sumFunding24h: -0.003,
+  });
+  assert.equal(skippedEntry.action, 'HOLD');
+  assert.match(skippedEntry.reason, /funding/i);
+
+  // 2) Holding SHORT with barsHeld = 13 (< 14) -> HOLD
+  const holdBar13 = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: 'SHORT',
+    lockoutDirection: null,
+    barIndex: 69,
+    barsHeld: 13,
+    sumFunding24h: 0.0001,
+  });
+  assert.equal(holdBar13.action, 'HOLD');
+
+  // 3) Holding SHORT with barsHeld = 14 (>= maxHoldBars) -> EXIT_TO_FLAT with TIME_STOP
+  const timeStop = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: 'SHORT',
+    lockoutDirection: null,
+    barIndex: 69,
+    barsHeld: 14,
+    sumFunding24h: 0.0001,
+  });
+  assert.equal(timeStop.action, 'EXIT_TO_FLAT');
+  assert.equal(timeStop.exitReason, 'TIME_STOP');
+
+  // 4) Holding SHORT with sumFunding24h < -0.0050 -> EXIT_TO_FLAT with FUNDING_EXIT
+  const fundingExit24h = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: 'SHORT',
+    lockoutDirection: null,
+    barIndex: 69,
+    barsHeld: 3,
+    sumFunding24h: -0.006,
+  });
+  assert.equal(fundingExit24h.action, 'EXIT_TO_FLAT');
+  assert.equal(fundingExit24h.exitReason, 'FUNDING_EXIT');
+
+  // 5) Holding SHORT with 1h funding interval & cumulative bleed <= -2.0% -> EXIT_TO_FLAT with FUNDING_EXIT
+  const fundingExit1h = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: 'SHORT',
+    lockoutDirection: null,
+    barIndex: 69,
+    barsHeld: 3,
+    sumFunding24h: -0.001,
+    fundingIntervalHour: 1,
+    cumPositionFundingPct: -2.1,
+  });
+  assert.equal(fundingExit1h.action, 'EXIT_TO_FLAT');
+  assert.equal(fundingExit1h.exitReason, 'FUNDING_EXIT');
+});
+

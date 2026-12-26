@@ -73,7 +73,15 @@ export class MarketDataRepository {
       .get(symbol) as InstrumentRow | undefined;
 
     if (!row) {
-      return DEFAULT_BYBIT_INSTRUMENTS[symbol];
+      return (
+        DEFAULT_BYBIT_INSTRUMENTS[symbol] ?? {
+          symbol,
+          qtyStep: 0.1,
+          minOrderQty: 0.1,
+          tickSize: 0.0001,
+          maxLeverage: 20,
+        }
+      );
     }
     return {
       symbol: row.symbol,

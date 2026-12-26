@@ -32,6 +32,7 @@ function makeConfig(overrides: Partial<BotConfig> = {}): BotConfig {
     twapIntervalSec: 15,
     btcTimeframeOverride: '4H',
     maxDailyDrawdownPct: 10,
+    disableDrawdownAutoFlatten: false,
     maxGrossLeverageCap: 6,
     botPaused: false,
     dailyDrawdownTripped: false,

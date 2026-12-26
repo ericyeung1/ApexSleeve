@@ -44,6 +44,15 @@ export interface StrategyValidationResponse {
     unsupportedSymbols: string[];
     maxConcurrentPositions: number;
     rankBy: string;
+    sizingMode?: string;
+    slotNotionalPct?: number | null;
+    maxHoldBars?: number | null;
+    spotCollateralOverlay?: {
+      enabled: boolean;
+      symbol: string;
+      targetWeight: number;
+      rebalanceFreq: string;
+    } | null;
     riskPerTradePct: number;
     maxLeverage: number;
     maxGrossLeverageCap: number;
@@ -139,10 +148,14 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
     }
   };
 
-  const handleDownloadExample = async () => {
+  const handleDownloadExample = async (template: 'd34' | 'idls-v2' = 'd34') => {
     setFeedback(null);
     try {
-      const res = await fetch('/api/strategies/example');
+      const urlPath =
+        template === 'idls-v2'
+          ? '/api/strategies/example?template=idls-v2'
+          : '/api/strategies/example';
+      const res = await fetch(urlPath);
       if (!res.ok) throw new Error(`Failed to fetch example (${res.status})`);
       const data = (await res.json()) as { spec: Record<string, unknown> };
       const pretty = JSON.stringify(data.spec, null, 2);
@@ -154,7 +167,10 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'd34-st34-iso-1pct-v1.strategy.json';
+      a.download =
+        template === 'idls-v2'
+          ? 'idls-v2-btc-spot-full-neutral.strategy.json'
+          : 'd34-st34-iso-1pct-v1.strategy.json';
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -162,7 +178,10 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
 
       setFeedback({
         type: 'ok',
-        text: 'Downloaded D34/ST3.4 ISO 1% example JSON and loaded it into the editor.',
+        text:
+          template === 'idls-v2'
+            ? 'Loaded IDLS-v2 + 1xL BTC Spot Full Neutral example JSON into the editor.'
+            : 'Downloaded D34/ST3.4 ISO 1% example JSON and loaded it into the editor.',
       });
     } catch (err) {
       setFeedback({
@@ -388,7 +407,17 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
         <div className="flex flex-wrap xl:flex-nowrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void handleDownloadExample()}
+            onClick={() => void handleDownloadExample('idls-v2')}
+            data-testid="load-idls-v2-example-btn"
+            className="inline-flex items-center gap-1.5 rounded-md border border-accent-primary/50 bg-accent-primary/10 px-3 py-2 text-xs font-medium text-text-primary hover:bg-accent-primary/20 transition-colors whitespace-nowrap min-h-[38px]"
+          >
+            <Download className="h-3.5 w-3.5 text-accent-primary shrink-0" aria-hidden="true" />
+            <span>Example (IDLS-v2 + 1xL BTC)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleDownloadExample('d34')}
             className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[38px]"
           >
             <Download className="h-3.5 w-3.5 text-accent-primary shrink-0" aria-hidden="true" />
@@ -613,7 +642,11 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-text-secondary">
               <span>TF {validation.resolved.timeframe}</span>
               <span>·</span>
-              <span>Risk {validation.resolved.riskPerTradePct}%</span>
+              <span>
+                {validation.resolved.sizingMode === 'FIXED_NOTIONAL_PCT'
+                  ? `Slot ${validation.resolved.slotNotionalPct ?? 10}%`
+                  : `Risk ${validation.resolved.riskPerTradePct}%`}
+              </span>
               <span>·</span>
               <span>MaxLev {validation.resolved.maxLeverage}x</span>
               <span>·</span>
@@ -623,6 +656,20 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
                   ? ` (Cap ${validation.resolved.isolatedMarginCapPct}%)`
                   : ''}
               </span>
+              {validation.resolved.maxHoldBars && (
+                <>
+                  <span>·</span>
+                  <span>TimeStop {validation.resolved.maxHoldBars}d</span>
+                </>
+              )}
+              {validation.resolved.spotCollateralOverlay?.enabled && (
+                <>
+                  <span>·</span>
+                  <span className="text-accent-primary">
+                    1xL {validation.resolved.spotCollateralOverlay.symbol} ({validation.resolved.spotCollateralOverlay.rebalanceFreq})
+                  </span>
+                </>
+              )}
               <span>·</span>
               <span>{validation.resolved.indicatorCount} indicators</span>
             </div>

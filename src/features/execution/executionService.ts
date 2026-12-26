@@ -15,6 +15,10 @@ import type {
   TradingSymbol,
   WalletSnapshot,
 } from '../../../shared/schemas/trading';
+import type {
+  SpotCollateralOverlay,
+  StrategySizingMode,
+} from '../../../shared/schemas/strategySpec';
 import type { AlertService } from '../alerts/alertService';
 import type {
   BybitPositionSnapshot,
@@ -28,6 +32,7 @@ import {
   calculatePositionSize,
   calculateStopsAndTargets,
   checkGrossLeverageCap,
+  computeSpotCollateralRebalance,
   executeKillSwitchSequence,
   roundToTickSize,
   shouldTriggerLockout,
@@ -128,6 +133,14 @@ export class ExecutionService {
   private readonly pendingPostOnly = new Map<string, PendingPostOnlyContext>();
   private readonly activeTwapSessions = new Map<string, ActiveTwapSession>();
   private readonly lastTrailPushAt = new Map<string, number>();
+  private paperSpotOverlay: {
+    enabled: boolean;
+    symbol: TradingSymbol;
+    btcQty: number;
+    usdtCash: number;
+    targetWeight: number;
+    lastRebalanceAt: number;
+  } | null = null;
   private onStateChanged?: () => void;
 
   constructor(
@@ -183,6 +196,141 @@ export class ExecutionService {
     });
   }
 
+  public initPaperSpotCollateral(
+    totalEquityUsdt: number,
+    overlay: SpotCollateralOverlay,
+    btcPriceOverride?: number
+  ): void {
+    if (!overlay.enabled) {
+      this.paperSpotOverlay = null;
+      return;
+    }
+    const btcPrice = btcPriceOverride ?? this.marketData.getPrice(overlay.symbol);
+    const safePrice = btcPrice > 0 ? btcPrice : 60_000;
+    const targetBtcUsd = totalEquityUsdt * overlay.targetWeight;
+    const btcQty = Number((targetBtcUsd / safePrice).toFixed(6));
+    const usdtCash = Number((totalEquityUsdt - btcQty * safePrice).toFixed(2));
+    this.paperSpotOverlay = {
+      enabled: true,
+      symbol: overlay.symbol,
+      btcQty,
+      usdtCash,
+      targetWeight: overlay.targetWeight,
+      lastRebalanceAt: Date.now(),
+    };
+    this.execRepo.saveWalletSnapshot(this.getWalletSnapshot());
+  }
+
+  public clearPaperSpotCollateral(): void {
+    this.paperSpotOverlay = null;
+  }
+
+  public getPaperSpotOverlayState() {
+    return this.paperSpotOverlay ? { ...this.paperSpotOverlay } : null;
+  }
+
+  public async rebalanceSpotCollateral(
+    overlay: SpotCollateralOverlay,
+    btcPriceOverride?: number
+  ): Promise<{
+    action: 'BUY_BTC' | 'SELL_BTC' | 'HOLD';
+    tradeUsdt: number;
+    tradeBtcQty: number;
+    newTotalEquityUsdt: number;
+    reason: string;
+  }> {
+    const config = this.getConfig();
+    const btcPrice = btcPriceOverride ?? this.marketData.getPrice(overlay.symbol);
+    if (!overlay.enabled || !Number.isFinite(btcPrice) || btcPrice <= 0) {
+      return {
+        action: 'HOLD',
+        tradeUsdt: 0,
+        tradeBtcQty: 0,
+        newTotalEquityUsdt: this.getTotalEquity(),
+        reason: 'Spot collateral overlay inactive or invalid BTC price',
+      };
+    }
+
+    if (config.mode !== 'PAPER') {
+      const wallet = await this.bybit.fetchWalletBalance();
+      const spotBtcQty = wallet.btcSpotQty ?? 0;
+      const usdtCashBalance = (wallet.usdtWalletBalance ?? 0) - (wallet.usdtBorrowBalance ?? 0);
+      const plan = computeSpotCollateralRebalance({
+        spotBtcQty,
+        btcPrice,
+        usdtCashBalance,
+        targetWeight: overlay.targetWeight,
+      });
+
+      const orderLinkId = `spot-rebal-${Date.now().toString(36)}`;
+      if (plan.action === 'BUY_BTC' && plan.tradeNotionalUsdt > 0) {
+        await this.bybit.placeSpotMarketOrder({
+          symbol: overlay.symbol,
+          side: 'Buy',
+          qty: plan.tradeNotionalUsdt,
+          marketUnit: 'quoteCoin',
+          orderLinkId,
+        });
+      } else if (plan.action === 'SELL_BTC' && plan.tradeBtcQty > 0) {
+        await this.bybit.placeSpotMarketOrder({
+          symbol: overlay.symbol,
+          side: 'Sell',
+          qty: plan.tradeBtcQty,
+          marketUnit: 'baseCoin',
+          orderLinkId,
+        });
+      }
+
+      const summary =
+        plan.action === 'HOLD'
+          ? 'No rebalance needed (within threshold)'
+          : `${plan.action} ${plan.tradeBtcQty} BTC (~$${plan.tradeNotionalUsdt.toFixed(2)})`;
+
+      if (plan.action !== 'HOLD') {
+        const refreshed = await this.bybit.fetchWalletBalance();
+        this.handlePrivateWallet(refreshed);
+        this.log('TRADE', 'SpotCollateral', `${overlay.symbol} rebalance (${plan.action}): ${summary}`);
+      }
+      return {
+        action: plan.action,
+        tradeUsdt: plan.tradeNotionalUsdt,
+        tradeBtcQty: plan.tradeBtcQty,
+        newTotalEquityUsdt: plan.totalEquityUsdt,
+        reason: summary,
+      };
+    }
+
+    if (!this.paperSpotOverlay) {
+      this.initPaperSpotCollateral(this.getTotalEquity(), overlay, btcPrice);
+    }
+    const ledger = this.paperSpotOverlay!;
+    const plan = computeSpotCollateralRebalance({
+      spotBtcQty: ledger.btcQty,
+      btcPrice,
+      usdtCashBalance: ledger.usdtCash,
+      targetWeight: overlay.targetWeight,
+    });
+    const summary =
+      plan.action === 'HOLD'
+        ? 'No rebalance needed (within threshold)'
+        : `${plan.action} ${plan.tradeBtcQty} BTC (~$${plan.tradeNotionalUsdt.toFixed(2)})`;
+    if (plan.action !== 'HOLD') {
+      ledger.btcQty = plan.newSpotBtcQty;
+      ledger.usdtCash = plan.newUsdtCashBalance;
+      ledger.lastRebalanceAt = Date.now();
+      this.execRepo.saveWalletSnapshot(this.getWalletSnapshot());
+      this.log('TRADE', 'SpotCollateral', `[PAPER] ${overlay.symbol} rebalance (${plan.action}): ${summary}`);
+      this.onStateChanged?.();
+    }
+    return {
+      action: plan.action,
+      tradeUsdt: plan.tradeNotionalUsdt,
+      tradeBtcQty: plan.tradeBtcQty,
+      newTotalEquityUsdt: plan.totalEquityUsdt,
+      reason: summary,
+    };
+  }
+
   public getWalletSnapshot(): WalletSnapshot {
     const config = this.getConfig();
     const cumulativeFunding = this.execRepo.getCumulativeFundingUsdt();
@@ -199,6 +347,31 @@ export class ExecutionService {
     const positions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
     const totalEquity = this.getTotalEquity();
     const usedMargin = positions.reduce((sum, p) => sum + p.marginUsdt, 0);
+    if (this.paperSpotOverlay?.enabled) {
+      const btcPrice = this.marketData.getPrice(this.paperSpotOverlay.symbol);
+      const btcValueUsdt = Number((this.paperSpotOverlay.btcQty * btcPrice).toFixed(2));
+      const unrealized = positions.reduce((s, p) => s + p.unrealizedPnl, 0);
+      const overlayEquity = Number(
+        (btcValueUsdt + this.paperSpotOverlay.usdtCash + unrealized).toFixed(2)
+      );
+      const usdtBorrow = Number(Math.max(0, -this.paperSpotOverlay.usdtCash).toFixed(2));
+      const usdtWallet = Number(Math.max(0, this.paperSpotOverlay.usdtCash).toFixed(2));
+      return {
+        source: 'PAPER_LEDGER',
+        totalEquityUsdt: overlayEquity,
+        availableBalanceUsdt: Number(Math.max(0, overlayEquity * 0.95 - usedMargin).toFixed(2)),
+        totalMarginBalanceUsdt: Number((btcValueUsdt * 0.95 + this.paperSpotOverlay.usdtCash + unrealized).toFixed(2)),
+        cumulativeFundingUsdt: cumulativeFunding,
+        btcSpotQty: this.paperSpotOverlay.btcQty,
+        btcSpotValueUsdt: btcValueUsdt,
+        collateralValueRatio: 0.95,
+        usdtWalletBalance: usdtWallet,
+        usdtBorrowBalance: usdtBorrow,
+        estimatedBorrowAprPct: usdtBorrow > 0 ? 8.0 : 0,
+        updatedAt: Date.now(),
+      };
+    }
+
     return {
       source: 'PAPER_LEDGER',
       totalEquityUsdt: totalEquity,
@@ -221,6 +394,10 @@ export class ExecutionService {
     isolatedMarginCapPct?: number | null;
     combinedPlannedSlCapPct?: number | null;
     marginMode?: 'CROSS' | 'ISOLATED';
+    sizingMode?: StrategySizingMode;
+    slotNotionalPct?: number | null;
+    slTriggerBy?: 'MarkPrice' | 'LastPrice' | 'IndexPrice';
+    tpOrderType?: 'Market' | 'Limit';
   }): Promise<Position | null> {
     const config = this.getConfig();
     const {
@@ -235,23 +412,21 @@ export class ExecutionService {
       isolatedMarginCapPct,
       combinedPlannedSlCapPct,
       marginMode,
+      sizingMode = 'RISK_PCT',
+      slotNotionalPct = null,
+      slTriggerBy = 'MarkPrice',
+      tpOrderType,
     } = params;
 
     if (!isReplay && (config.botPaused || config.dailyDrawdownTripped || !sleeve.enabled)) {
       return null;
     }
 
-    if (!isReplay && marginMode === 'ISOLATED' && config.mode !== 'PAPER') {
-      this.log(
-        'WARN',
-        'Execution',
-        `${sleeve.symbol}: ISOLATED margin hard-cap (${isolatedMarginCapPct ?? 'unbounded'}%) enforced in sizing; Bybit v5 switchIsolated API call runs in fallback mode (Phase-2).`
-      );
-    }
-
     const instrument = this.marketData.getInstrument(sleeve.symbol);
     const effectiveTpR =
       tpRMultipleOverride !== undefined ? tpRMultipleOverride : config.tpRMultiple;
+    const effectiveTpOrderType: 'Market' | 'Limit' =
+      tpOrderType ?? (sizingMode === 'FIXED_NOTIONAL_PCT' || marginMode === 'CROSS' ? 'Limit' : 'Market');
 
     const stops = calculateStopsAndTargets({
       side,
@@ -267,6 +442,7 @@ export class ExecutionService {
       tickSize: instrument.tickSize,
     });
 
+    const totalAccountEquity = this.getTotalEquity();
     const sizing = calculatePositionSize({
       sleeveEquity: sleeve.allocatedEquity,
       entryPrice,
@@ -276,7 +452,9 @@ export class ExecutionService {
       instrument,
       isolatedMarginCapPct,
       combinedPlannedSlCapPct,
-      totalAccountEquity: this.getTotalEquity(),
+      totalAccountEquity,
+      sizingMode,
+      slotNotionalPct,
     });
 
     if (sizing.rejectedReason || sizing.qty <= 0) {
@@ -337,9 +515,10 @@ export class ExecutionService {
       }
 
       try {
-        await this.bybit.ensureIsolatedMarginAndLeverage(
+        await this.bybit.ensureMarginModeAndLeverage(
           sleeve.symbol,
-          Math.max(1, Math.ceil(sizing.effectiveLeverage))
+          Math.max(1, Math.ceil(sizing.effectiveLeverage)),
+          marginMode ?? 'ISOLATED'
         );
 
         // TWAP SLICED EXECUTION (Live Testnet/Mainnet)
@@ -397,6 +576,12 @@ export class ExecutionService {
             price: limitPrice,
             stopLoss: netPlan.attachPartialTpsl ? stops.stopLoss : undefined,
             takeProfit: netPlan.attachPartialTpsl ? stops.takeProfit : undefined,
+            slTriggerBy,
+            tpOrderType: effectiveTpOrderType,
+            tpLimitPrice:
+              netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
+                ? stops.takeProfit
+                : undefined,
             tpslMode: 'Partial',
             reduceOnly: netPlan.reduceOnly,
             postOnly: true,
@@ -464,6 +649,12 @@ export class ExecutionService {
           qty: netPlan.orderQty,
           stopLoss: netPlan.attachPartialTpsl ? stops.stopLoss : undefined,
           takeProfit: netPlan.attachPartialTpsl ? stops.takeProfit : undefined,
+          slTriggerBy,
+          tpOrderType: effectiveTpOrderType,
+          tpLimitPrice:
+            netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
+              ? stops.takeProfit
+              : undefined,
           tpslMode: 'Partial',
           reduceOnly: netPlan.reduceOnly,
           orderLinkId,
@@ -1420,6 +1611,11 @@ export class ExecutionService {
       });
     }
 
+    if (config.mode === 'PAPER' && this.paperSpotOverlay?.enabled) {
+      this.paperSpotOverlay.usdtCash = Number((this.paperSpotOverlay.usdtCash + netPnl).toFixed(2));
+      this.execRepo.saveWalletSnapshot(this.getWalletSnapshot());
+    }
+
     if (!isReplay && !skipExchangeOrder && config.mode !== 'PAPER' && closePlan.needsNetStopResync) {
       await this.resyncSymbolPartialStops(position.symbol);
     }
@@ -1556,7 +1752,14 @@ export class ExecutionService {
 
       const inserted = this.execRepo.recordFundingEvent(fundingEvent);
       if (inserted) {
+        const fundingSnap = this.marketData.getFundingSnapshot(ev.symbol);
+        const intervalHr = fundingSnap?.fundingIntervalHour ?? 8;
         for (const alloc of allocations) {
+          this.execRepo.incrementPositionFunding(
+            alloc.sleeveId,
+            alloc.feeUsdt,
+            intervalHr
+          );
           const sleeve = this.execRepo.getSleeveById(alloc.sleeveId);
           if (sleeve) {
             this.execRepo.updateSleeve({
@@ -1569,7 +1772,7 @@ export class ExecutionService {
         this.log(
           'INFO',
           'Funding',
-          `${ev.symbol} 8H funding settled: ${signedFundingUsdt >= 0 ? '+' : ''}$${signedFundingUsdt.toFixed(4)} across ${allocations.length} sleeve(s)`
+          `${ev.symbol} ${intervalHr}H funding settled: ${signedFundingUsdt >= 0 ? '+' : ''}$${signedFundingUsdt.toFixed(4)} across ${allocations.length} sleeve(s)`
         );
         this.onStateChanged?.();
       }
@@ -1720,6 +1923,12 @@ export class ExecutionService {
       availableBalanceUsdt: wallet.availableBalanceUsdt,
       totalMarginBalanceUsdt: wallet.totalMarginBalanceUsdt,
       cumulativeFundingUsdt: this.execRepo.getCumulativeFundingUsdt(),
+      btcSpotQty: wallet.btcSpotQty,
+      btcSpotValueUsdt: wallet.btcSpotValueUsdt,
+      collateralValueRatio: wallet.collateralValueRatio,
+      usdtWalletBalance: wallet.usdtWalletBalance,
+      usdtBorrowBalance: wallet.usdtBorrowBalance,
+      estimatedBorrowAprPct: wallet.estimatedBorrowAprPct,
       updatedAt: wallet.timestamp,
     });
     this.onStateChanged?.();
@@ -1860,7 +2069,13 @@ export class ExecutionService {
 
     let walletSynced = false;
     try {
-      const wallet = await this.bybit.fetchWalletBalance();
+      const [wallet, btcCollateral] = await Promise.all([
+        this.bybit.fetchWalletBalance(),
+        this.bybit.fetchSpotCollateralInfo('BTC').catch(() => null),
+      ]);
+      if (btcCollateral && wallet.collateralValueRatio === undefined) {
+        wallet.collateralValueRatio = btcCollateral.collateralRatio;
+      }
       this.handlePrivateWallet(wallet);
       walletSynced = true;
     } catch (err) {

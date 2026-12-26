@@ -294,6 +294,77 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </section>
 
+      {/* Spot BTC Collateral & Unified Margin Health Strip (shown when collateral telemetry is present) */}
+      {(wallet.btcSpotQty !== undefined ||
+        wallet.usdtBorrowBalance !== undefined ||
+        wallet.collateralValueRatio !== undefined) && (
+        <section
+          aria-label="Spot BTC collateral and USDT borrow telemetry"
+          data-testid="spot-collateral-strip"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
+              Spot BTC Collateral &amp; Unified Margin
+            </h2>
+            <span className="font-mono text-[11px] text-text-muted">
+              {wallet.source === 'BYBIT_UNIFIED' ? 'Bybit Unified Account' : 'Paper Collateral Ledger'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+              <span className="block text-[11px] text-text-muted">Spot BTC Collateral</span>
+              <span className="mt-0.5 block font-mono font-semibold text-text-primary tabular-nums">
+                {wallet.btcSpotQty !== undefined ? `${wallet.btcSpotQty.toFixed(5)} BTC` : '—'}
+              </span>
+              <span className="block text-[11px] font-mono text-text-muted tabular-nums">
+                {wallet.btcSpotValueUsdt !== undefined ? formatUsdt(wallet.btcSpotValueUsdt) : '—'}
+              </span>
+            </div>
+
+            <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+              <span className="block text-[11px] text-text-muted">Collateral Value Ratio</span>
+              <span className="mt-0.5 block font-mono font-semibold text-text-primary tabular-nums">
+                {wallet.collateralValueRatio != null
+                  ? `${(wallet.collateralValueRatio * 100).toFixed(1)}%`
+                  : '—'}
+              </span>
+              <span className="block text-[11px] text-text-muted">UTA haircut factor</span>
+            </div>
+
+            <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+              <span className="block text-[11px] text-text-muted">USDT Wallet / Borrow</span>
+              <span
+                className={`mt-0.5 block font-mono font-semibold tabular-nums ${
+                  (wallet.usdtBorrowBalance ?? 0) > 0 ? 'text-semantic-amber' : 'text-semantic-green'
+                }`}
+              >
+                {(wallet.usdtBorrowBalance ?? 0) > 0
+                  ? `-${formatUsdt(wallet.usdtBorrowBalance ?? 0)}`
+                  : formatUsdt(wallet.usdtWalletBalance ?? 0)}
+              </span>
+              <span className="block text-[11px] text-text-muted">
+                {(wallet.usdtBorrowBalance ?? 0) > 0 ? 'Negative USDT debt' : 'Positive USDT cash'}
+              </span>
+            </div>
+
+            <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+              <span className="block text-[11px] text-text-muted">Estimated Borrow APR</span>
+              <span
+                className={`mt-0.5 block font-mono font-semibold tabular-nums ${
+                  (wallet.estimatedBorrowAprPct ?? 0) > 0 ? 'text-semantic-amber' : 'text-text-primary'
+                }`}
+              >
+                {wallet.estimatedBorrowAprPct != null
+                  ? `${wallet.estimatedBorrowAprPct.toFixed(2)}%`
+                  : '0.00%'}
+              </span>
+              <span className="block text-[11px] text-text-muted">Auto-cleared on rebalance</span>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Equity Curve */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -539,7 +610,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       <td className="py-2.5 pr-2 truncate">
                         <div className="font-semibold text-text-primary truncate">{pos.symbol}</div>
                         <div className="text-[11px] text-text-muted truncate">
-                          {pos.engine === 'KELTNER_BREAKOUT' ? 'Keltner L/S' : 'Supertrend'}
+                          {pos.engine === 'KELTNER_BREAKOUT'
+                            ? 'Keltner L/S'
+                            : pos.engine === 'CUSTOM_SPEC'
+                              ? 'Custom Spec'
+                              : pos.engine === 'DONCHIAN_SUPERTREND'
+                                ? 'D34/ST3.4'
+                                : 'Supertrend'}
                           {isConsolidated && pos.accountName ? ` · ${pos.accountName}` : ''}
                         </div>
                       </td>
@@ -873,7 +950,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <span className="text-[11px] text-text-muted">· {s.timeframe}</span>
                 </div>
                 <p className="text-[11px] text-text-muted truncate mt-0.5">
-                  {s.engine === 'KELTNER_BREAKOUT' ? 'Keltner L/S' : 'Supertrend + EMA200'}
+                  {s.engine === 'KELTNER_BREAKOUT'
+                    ? 'Keltner L/S'
+                    : s.engine === 'CUSTOM_SPEC'
+                      ? 'Custom Spec'
+                      : s.engine === 'DONCHIAN_SUPERTREND'
+                        ? 'D34/ST3.4'
+                        : 'Supertrend + EMA200'}
                   {isConsolidated && s.accountName ? ` · ${s.accountName}` : ''}
                 </p>
               </div>

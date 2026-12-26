@@ -7,9 +7,11 @@ import {
   calculateStopsAndTargets,
   checkDailyDrawdownBreaker,
   checkGrossLeverageCap,
+  computeSpotCollateralRebalance,
   evaluateReEntryLockout,
   executeKillSwitchSequence,
   floorToQtyStep,
+  isSpotRebalanceDue,
   roundToTickSize,
   shouldTriggerLockout,
   updateTrailingAtrStop,
@@ -193,3 +195,85 @@ test('circuit breakers and kill-switch execute in strict safety order', async ()
   assert.equal(report.closedPositions, 2);
   assert.equal(report.pausedSleeves, 8);
 });
+
+test('FIXED_NOTIONAL_PCT sizes strictly from totalAccountEquity independent of sleeveEquity', () => {
+  // Total equity = $100,000, sleeveEquity = $10,000 (1/10th), slotNotionalPct = 10%
+  // Must size $10,000 notional (10% of $100k), NOT $1,000 (10% of $10k sleeve)
+  const sized = calculatePositionSize({
+    sleeveEquity: 10000,
+    totalAccountEquity: 100000,
+    entryPrice: 50000,
+    slDistance: 0.2,
+    riskPerTradePct: 2,
+    maxLeverage: 5,
+    sizingMode: 'FIXED_NOTIONAL_PCT',
+    slotNotionalPct: 10,
+    instrument: BTC_INSTRUMENT,
+  });
+
+  assert.equal(sized.rejectedReason, null);
+  assert.equal(sized.qty, 0.2); // $10,000 / $50,000 = 0.2 BTC
+  assert.equal(sized.notionalUsdt, 10000);
+  assert.equal(sized.effectiveLeverage, 0.1);
+});
+
+test('computeSpotCollateralRebalance buys Spot BTC on positive USDT profit and sells BTC to clear negative USDT debt', () => {
+  // Positive USDT profit -> BUY_BTC (with 0 bps fee for exact arithmetic check)
+  const buyRes = computeSpotCollateralRebalance({
+    spotBtcQty: 1.0,
+    btcPrice: 50000,
+    usdtCashBalance: 5000,
+    targetWeight: 1.0,
+    spotFeeBps: 0,
+    minTradeUsdt: 25,
+    qtyStep: 0.0001,
+  });
+  assert.equal(buyRes.action, 'BUY_BTC');
+  assert.equal(buyRes.tradeBtcQty, 0.1);
+  assert.equal(buyRes.tradeNotionalUsdt, 5000);
+  assert.equal(buyRes.newSpotBtcQty, 1.1);
+  assert.equal(buyRes.newUsdtCashBalance, 0);
+  assert.equal(buyRes.totalEquityUsdt, 55000);
+
+  // Negative USDT debt -> SELL_BTC to clear negative USDT balance
+  const sellRes = computeSpotCollateralRebalance({
+    spotBtcQty: 1.0,
+    btcPrice: 50000,
+    usdtCashBalance: -5000,
+    targetWeight: 1.0,
+    spotFeeBps: 0,
+    minTradeUsdt: 25,
+    qtyStep: 0.0001,
+  });
+  assert.equal(sellRes.action, 'SELL_BTC');
+  assert.equal(sellRes.tradeBtcQty, 0.1);
+  assert.equal(sellRes.tradeNotionalUsdt, 5000);
+  assert.equal(sellRes.newSpotBtcQty, 0.9);
+  assert.equal(sellRes.newUsdtCashBalance, 0);
+  assert.equal(sellRes.totalEquityUsdt, 45000);
+
+  // Small dust below minTradeUsdt -> HOLD
+  const holdRes = computeSpotCollateralRebalance({
+    spotBtcQty: 1.0,
+    btcPrice: 50000,
+    usdtCashBalance: 10,
+    targetWeight: 1.0,
+    spotFeeBps: 10,
+    minTradeUsdt: 25,
+  });
+  assert.equal(holdRes.action, 'HOLD');
+  assert.equal(holdRes.tradeBtcQty, 0);
+});
+
+test('isSpotRebalanceDue detects UTC monthly and quarterly boundaries and ignores NONE', () => {
+  const jan31 = Date.UTC(2025, 0, 31, 0, 0, 0);
+  const feb01 = Date.UTC(2025, 1, 1, 0, 0, 0);
+  const mar31 = Date.UTC(2025, 2, 31, 0, 0, 0);
+  const apr01 = Date.UTC(2025, 3, 1, 0, 0, 0);
+
+  assert.equal(isSpotRebalanceDue(jan31, feb01, 'MONTHLY'), true);
+  assert.equal(isSpotRebalanceDue(jan31, feb01, 'QUARTERLY'), false);
+  assert.equal(isSpotRebalanceDue(mar31, apr01, 'QUARTERLY'), true);
+  assert.equal(isSpotRebalanceDue(mar31, apr01, 'NONE'), false);
+});
+

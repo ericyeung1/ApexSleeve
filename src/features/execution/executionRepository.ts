@@ -59,6 +59,8 @@ interface PositionRow {
   sl_distance_pct: number;
   exchange_order_id: string;
   opened_at: number;
+  cumulative_funding_usdt?: number;
+  funding_interval_hour?: number;
 }
 
 interface OrderRow {
@@ -131,6 +133,12 @@ interface WalletSnapshotRow {
   available_balance_usdt: number;
   total_margin_balance_usdt: number;
   cumulative_funding_usdt: number;
+  btc_spot_qty?: number | null;
+  btc_spot_value_usdt?: number | null;
+  collateral_value_ratio?: number | null;
+  usdt_wallet_balance?: number | null;
+  usdt_borrow_balance?: number | null;
+  estimated_borrow_apr_pct?: number | null;
   updated_at: number;
 }
 
@@ -343,6 +351,8 @@ export class ExecutionRepository {
       slDistancePct: row.sl_distance_pct,
       exchangeOrderId: row.exchange_order_id,
       openedAt: row.opened_at,
+      cumulativeFundingUsdt: row.cumulative_funding_usdt ?? 0,
+      fundingIntervalHour: row.funding_interval_hour ?? 8,
     };
   }
 
@@ -369,8 +379,9 @@ export class ExecutionRepository {
         INSERT INTO positions (
           id, account_id, sleeve_id, symbol, engine, side, qty, entry_price, mark_price,
           stop_loss, take_profit, trailing_stop_price, leverage, notional_usdt,
-          margin_usdt, sl_distance_pct, exchange_order_id, opened_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          margin_usdt, sl_distance_pct, exchange_order_id, opened_at,
+          cumulative_funding_usdt, funding_interval_hour
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, sleeve_id) DO UPDATE SET
           qty = excluded.qty,
           entry_price = excluded.entry_price,
@@ -381,7 +392,9 @@ export class ExecutionRepository {
           leverage = excluded.leverage,
           notional_usdt = excluded.notional_usdt,
           margin_usdt = excluded.margin_usdt,
-          exchange_order_id = excluded.exchange_order_id
+          exchange_order_id = excluded.exchange_order_id,
+          cumulative_funding_usdt = excluded.cumulative_funding_usdt,
+          funding_interval_hour = excluded.funding_interval_hour
       `)
       .run(
         pos.id,
@@ -401,8 +414,26 @@ export class ExecutionRepository {
         pos.marginUsdt,
         pos.slDistancePct,
         pos.exchangeOrderId,
-        pos.openedAt
+        pos.openedAt,
+        pos.cumulativeFundingUsdt ?? 0,
+        pos.fundingIntervalHour ?? 8
       );
+  }
+
+  public incrementPositionFunding(sleeveId: string, deltaUsdt: number, fundingIntervalHour?: number): void {
+    if (fundingIntervalHour !== undefined) {
+      this.db
+        .prepare(
+          'UPDATE positions SET cumulative_funding_usdt = cumulative_funding_usdt + ?, funding_interval_hour = ? WHERE account_id = ? AND sleeve_id = ?'
+        )
+        .run(deltaUsdt, fundingIntervalHour, this.accountId, sleeveId);
+    } else {
+      this.db
+        .prepare(
+          'UPDATE positions SET cumulative_funding_usdt = cumulative_funding_usdt + ? WHERE account_id = ? AND sleeve_id = ?'
+        )
+        .run(deltaUsdt, this.accountId, sleeveId);
+    }
   }
 
   public deletePositionBySleeveId(sleeveId: string): void {
@@ -765,14 +796,22 @@ export class ExecutionRepository {
     this.db
       .prepare(`
         INSERT INTO account_wallet_snapshots (
-          account_id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt, cumulative_funding_usdt, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          account_id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt,
+          cumulative_funding_usdt, btc_spot_qty, btc_spot_value_usdt, collateral_value_ratio,
+          usdt_wallet_balance, usdt_borrow_balance, estimated_borrow_apr_pct, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id) DO UPDATE SET
           source = excluded.source,
           total_equity_usdt = excluded.total_equity_usdt,
           available_balance_usdt = excluded.available_balance_usdt,
           total_margin_balance_usdt = excluded.total_margin_balance_usdt,
           cumulative_funding_usdt = excluded.cumulative_funding_usdt,
+          btc_spot_qty = excluded.btc_spot_qty,
+          btc_spot_value_usdt = excluded.btc_spot_value_usdt,
+          collateral_value_ratio = excluded.collateral_value_ratio,
+          usdt_wallet_balance = excluded.usdt_wallet_balance,
+          usdt_borrow_balance = excluded.usdt_borrow_balance,
+          estimated_borrow_apr_pct = excluded.estimated_borrow_apr_pct,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -782,6 +821,12 @@ export class ExecutionRepository {
         snapshot.availableBalanceUsdt,
         snapshot.totalMarginBalanceUsdt,
         snapshot.cumulativeFundingUsdt,
+        snapshot.btcSpotQty ?? null,
+        snapshot.btcSpotValueUsdt ?? null,
+        snapshot.collateralValueRatio ?? null,
+        snapshot.usdtWalletBalance ?? null,
+        snapshot.usdtBorrowBalance ?? null,
+        snapshot.estimatedBorrowAprPct ?? null,
         snapshot.updatedAt
       );
   }
@@ -797,6 +842,12 @@ export class ExecutionRepository {
       availableBalanceUsdt: row.available_balance_usdt,
       totalMarginBalanceUsdt: row.total_margin_balance_usdt,
       cumulativeFundingUsdt: row.cumulative_funding_usdt,
+      btcSpotQty: row.btc_spot_qty ?? undefined,
+      btcSpotValueUsdt: row.btc_spot_value_usdt ?? undefined,
+      collateralValueRatio: row.collateral_value_ratio ?? undefined,
+      usdtWalletBalance: row.usdt_wallet_balance ?? undefined,
+      usdtBorrowBalance: row.usdt_borrow_balance ?? undefined,
+      estimatedBorrowAprPct: row.estimated_borrow_apr_pct ?? undefined,
       updatedAt: row.updated_at,
     };
   }
@@ -896,7 +947,7 @@ export class ExecutionRepository {
       this.db.prepare('DELETE FROM fills WHERE account_id = ?').run(this.accountId);
       this.db.prepare('DELETE FROM trades WHERE account_id = ?').run(this.accountId);
       this.db.prepare('DELETE FROM funding_events WHERE account_id = ?').run(this.accountId);
-      this.db.prepare('DELETE FROM wallet_snapshots WHERE account_id = ?').run(this.accountId);
+      this.db.prepare('DELETE FROM account_wallet_snapshots WHERE account_id = ?').run(this.accountId);
     });
     tx();
   }

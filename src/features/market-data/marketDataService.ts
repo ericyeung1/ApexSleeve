@@ -10,12 +10,39 @@ import {
   type TradingSymbol,
   type WsHealth,
 } from '../../../shared/schemas/trading';
-import { BybitV5Client, type BybitOrderbookL1Event } from './bybitClient';
+import type { StrategyRankBy } from '../../../shared/schemas/strategySpec';
+import {
+  BybitV5Client,
+  type BybitFundingHistoryPoint,
+  type BybitOrderbookL1Event,
+} from './bybitClient';
 import { DEFAULT_BYBIT_INSTRUMENTS, MarketDataRepository } from './marketDataRepository';
 
 export const TRACKED_SYMBOLS: readonly TradingSymbol[] = DEFAULT_TRADING_SYMBOLS;
 
-const BASE_FALLBACK_PRICES: Record<TradingSymbol, { price: number; vol: number; change24h: number }> = {
+export interface SymbolFundingSnapshot {
+  symbol: TradingSymbol;
+  latestRate: number;
+  fundingIntervalHour: number;
+  sumFunding24h: number;
+  history: BybitFundingHistoryPoint[];
+  updatedAt: number;
+}
+
+export interface DynamicScanCandidate {
+  symbol: TradingSymbol;
+  lastPrice: number;
+  ret24h: number;
+  price24hPct: number;
+  turnover24h: number;
+  spreadBps: number;
+  listingAgeDays: number;
+  fundingRate: number;
+  fundingIntervalHour: number;
+  instrument: InstrumentInfo;
+}
+
+const BASE_FALLBACK_PRICES: Record<string, { price: number; vol: number; change24h: number }> = {
   BTCUSDT: { price: 94250, vol: 0.0115, change24h: 1.42 },
   ETHUSDT: { price: 3340, vol: 0.0145, change24h: 2.18 },
   SOLUSDT: { price: 214.5, vol: 0.021, change24h: 3.64 },
@@ -29,6 +56,15 @@ const BASE_FALLBACK_PRICES: Record<TradingSymbol, { price: number; vol: number; 
   ARBUSDT: { price: 0.89, vol: 0.024, change24h: -1.14 },
   OPUSDT: { price: 2.14, vol: 0.023, change24h: 1.28 },
 };
+
+function getFallbackPriceConfig(symbol: TradingSymbol): { price: number; vol: number; change24h: number } {
+  const known = BASE_FALLBACK_PRICES[symbol];
+  if (known) return known;
+  const hash = symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 11);
+  const price = Number((0.5 + (Math.abs(hash) % 4500) / 100).toFixed(4));
+  const change24h = Number((((Math.abs(hash) % 1600) - 800) / 100).toFixed(2));
+  return { price, vol: 0.025, change24h };
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -83,7 +119,7 @@ function generateDeterministicCandles(
     symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17) +
     timeframeSeedOffset(timeframe);
   const rand = mulberry32(seedBase);
-  const cfg = BASE_FALLBACK_PRICES[symbol];
+  const cfg = getFallbackPriceConfig(symbol);
 
   // Build trend waves + pullbacks so both Keltner breakouts and Supertrend regimes appear cleanly
   const prices: number[] = new Array(count);
@@ -198,6 +234,7 @@ export class MarketDataService {
   private readonly tickers: Record<TradingSymbol, TickerPrice>;
   private readonly orderbooks: Record<TradingSymbol, OrderbookQuote>;
   private readonly lastLiveOrderbookAt = new Map<TradingSymbol, number>();
+  private readonly fundingSnapshots = new Map<TradingSymbol, SymbolFundingSnapshot>();
   private readonly wsHealth: WsHealth;
   private fallbackTimer: NodeJS.Timeout | null = null;
   private readonly lastClosedOpenTime = new Map<string, number>();
@@ -253,11 +290,218 @@ export class MarketDataService {
   }
 
   public getOrderbook(symbol: TradingSymbol): OrderbookQuote {
-    return this.orderbooks[symbol];
+    const existing = this.orderbooks[symbol];
+    if (existing) return existing;
+    const price = this.getPrice(symbol);
+    const inst = this.repo.getInstrument(symbol);
+    const quote = buildSyntheticQuote(symbol, price, inst.tickSize, Date.now(), 0);
+    this.orderbooks[symbol] = quote;
+    return quote;
   }
 
   public getPrice(symbol: TradingSymbol): number {
-    return this.tickers[symbol].price;
+    const existing = this.tickers[symbol];
+    if (existing) return existing.price;
+    const cfg = getFallbackPriceConfig(symbol);
+    this.tickers[symbol] = {
+      symbol,
+      price: cfg.price,
+      change24hPct: cfg.change24h,
+      updatedAt: Date.now(),
+    };
+    return cfg.price;
+  }
+
+  public getFundingSnapshot(symbol: TradingSymbol): SymbolFundingSnapshot | null {
+    return this.fundingSnapshots.get(symbol) ?? null;
+  }
+
+  public getFundingHistory(symbol: TradingSymbol): BybitFundingHistoryPoint[] {
+    return this.fundingSnapshots.get(symbol)?.history ?? [];
+  }
+
+  public getTrailing24hFundingSum(symbol: TradingSymbol): number | null {
+    const snap = this.fundingSnapshots.get(symbol);
+    return snap ? snap.sumFunding24h : null;
+  }
+
+  public updateFundingFromTicker(
+    symbol: TradingSymbol,
+    fundingRate?: number,
+    fundingIntervalHour?: number
+  ): void {
+    if (fundingRate === undefined || !Number.isFinite(fundingRate)) return;
+    const prev = this.fundingSnapshots.get(symbol);
+    const interval = fundingIntervalHour ?? prev?.fundingIntervalHour ?? 8;
+    const settlementsPer24h = Math.max(1, Math.round(24 / Math.max(1, interval)));
+    const sumFunding24h =
+      prev && prev.history.length > 0
+        ? prev.sumFunding24h
+        : fundingRate * settlementsPer24h;
+    this.fundingSnapshots.set(symbol, {
+      symbol,
+      latestRate: fundingRate,
+      fundingIntervalHour: interval,
+      sumFunding24h,
+      history: prev?.history ?? [],
+      updatedAt: Date.now(),
+    });
+  }
+
+  public async refreshFundingSnapshot(
+    symbol: TradingSymbol,
+    knownIntervalHour?: number
+  ): Promise<SymbolFundingSnapshot | null> {
+    try {
+      const history = await this.bybit.fetchFundingHistory(symbol, 30);
+      const now = Date.now();
+      const cutoff24h = now - 24 * 3600 * 1000;
+      const recent24h = history.filter((p) => p.fundingTime > cutoff24h && p.fundingTime <= now);
+      let inferredInterval = knownIntervalHour ?? this.fundingSnapshots.get(symbol)?.fundingIntervalHour ?? 8;
+      if (!knownIntervalHour && history.length >= 2) {
+        const dtHours =
+          (history[history.length - 1].fundingTime - history[history.length - 2].fundingTime) /
+          (3600 * 1000);
+        if (dtHours > 0.5 && dtHours <= 1.5) inferredInterval = 1;
+        else if (dtHours > 1.5 && dtHours <= 5) inferredInterval = 4;
+        else if (dtHours > 5) inferredInterval = 8;
+      }
+      const latestRate = history.at(-1)?.fundingRate ?? this.fundingSnapshots.get(symbol)?.latestRate ?? 0;
+      const settlementsPer24h = Math.max(1, Math.round(24 / Math.max(1, inferredInterval)));
+      const sumFunding24h =
+        recent24h.length > 0
+          ? recent24h.reduce((acc, p) => acc + p.fundingRate, 0)
+          : latestRate * settlementsPer24h;
+      const snap: SymbolFundingSnapshot = {
+        symbol,
+        latestRate,
+        fundingIntervalHour: inferredInterval,
+        sumFunding24h,
+        history,
+        updatedAt: now,
+      };
+      this.fundingSnapshots.set(symbol, snap);
+      return snap;
+    } catch {
+      return this.fundingSnapshots.get(symbol) ?? null;
+    }
+  }
+
+  /**
+   * Exchange-wide linear perpetual scanner for DYNAMIC_TOP_N strategies (e.g. IDLS-v2).
+   * Queries Bybit v5 instruments-info + tickers, filters by listing age, 24h quote turnover,
+   * and top-of-book spread bps, caches instrument metadata in SQLite, and ranks candidates.
+   */
+  public async scanDynamicUniverse(opts: {
+    topN?: number;
+    minListingAgeDays?: number;
+    minDailyQuoteVolumeUsdt?: number;
+    maxSpreadBps?: number;
+    excludeTradFi?: boolean;
+    rankBy?: StrategyRankBy;
+  } = {}): Promise<DynamicScanCandidate[]> {
+    const topN = Math.max(1, Math.min(200, opts.topN ?? 10));
+    const minListingAgeDays = opts.minListingAgeDays ?? 5;
+    const minQuoteVol = opts.minDailyQuoteVolumeUsdt ?? 10_000_000;
+    const maxSpreadBps = opts.maxSpreadBps ?? 10;
+    const excludeTradFi = opts.excludeTradFi !== false;
+    const rankBy = opts.rankBy ?? 'LOSER_RET_24H';
+    const now = Date.now();
+
+    try {
+      const [instruments, tickers] = await Promise.all([
+        this.bybit.fetchAllLinearInstruments({ excludeTradFi }),
+        this.bybit.fetchAllLinearTickers(),
+      ]);
+
+      const instBySymbol = new Map(instruments.map((inst) => [inst.symbol, inst]));
+      const candidates: DynamicScanCandidate[] = [];
+
+      for (const ticker of tickers) {
+        const inst = instBySymbol.get(ticker.symbol);
+        if (!inst) continue;
+        const listingAgeDays =
+          inst.launchTime > 0 ? Math.max(0, (now - inst.launchTime) / (24 * 3600 * 1000)) : 365;
+        if (listingAgeDays < minListingAgeDays) continue;
+        if (ticker.turnover24h < minQuoteVol) continue;
+        if (ticker.spreadBps > maxSpreadBps) continue;
+
+        const fundingIntervalHour = ticker.fundingIntervalHour ?? inst.fundingIntervalHour ?? 8;
+        candidates.push({
+          symbol: ticker.symbol,
+          lastPrice: ticker.lastPrice,
+          ret24h: ticker.ret24h,
+          price24hPct: ticker.price24hPct,
+          turnover24h: ticker.turnover24h,
+          spreadBps: ticker.spreadBps,
+          listingAgeDays: Number(listingAgeDays.toFixed(1)),
+          fundingRate: ticker.fundingRate,
+          fundingIntervalHour,
+          instrument: {
+            symbol: inst.symbol,
+            qtyStep: inst.qtyStep,
+            minOrderQty: inst.minOrderQty,
+            tickSize: inst.tickSize,
+            maxLeverage: inst.maxLeverage,
+          },
+        });
+      }
+
+      if (rankBy === 'LOSER_RET_24H') {
+        candidates.sort((a, b) => a.ret24h - b.ret24h);
+      } else if (rankBy === 'MOMENTUM') {
+        candidates.sort((a, b) => b.ret24h - a.ret24h);
+      } else {
+        candidates.sort((a, b) => b.turnover24h - a.turnover24h);
+      }
+
+      // Cache instrument metadata & ticker/funding snapshots for top scanned candidates (buffer 3x topN)
+      const cacheSlice = candidates.slice(0, Math.min(candidates.length, Math.max(topN * 3, 30)));
+      if (cacheSlice.length > 0) {
+        this.repo.upsertInstruments(cacheSlice.map((c) => c.instrument));
+        for (const c of cacheSlice) {
+          this.tickers[c.symbol] = {
+            symbol: c.symbol,
+            price: c.lastPrice,
+            change24hPct: Number(c.price24hPct.toFixed(2)),
+            updatedAt: now,
+          };
+          this.updateFundingFromTicker(c.symbol, c.fundingRate, c.fundingIntervalHour);
+        }
+      }
+
+      return candidates;
+    } catch {
+      // Deterministic offline fallback over the 12 tracked pairs
+      const fallback: DynamicScanCandidate[] = SUPPORTED_TRADING_SYMBOLS.map((sym) => {
+        const ticker = this.tickers[sym] ?? {
+          symbol: sym,
+          price: getFallbackPriceConfig(sym).price,
+          change24hPct: getFallbackPriceConfig(sym).change24h,
+          updatedAt: now,
+        };
+        const ob = this.getOrderbook(sym);
+        const inst = this.repo.getInstrument(sym);
+        return {
+          symbol: sym,
+          lastPrice: ticker.price,
+          ret24h: ticker.change24hPct / 100,
+          price24hPct: ticker.change24hPct,
+          turnover24h: 150_000_000,
+          spreadBps: ob.spreadBps,
+          listingAgeDays: 365,
+          fundingRate: this.fundingSnapshots.get(sym)?.latestRate ?? 0.0001,
+          fundingIntervalHour: this.fundingSnapshots.get(sym)?.fundingIntervalHour ?? 8,
+          instrument: inst,
+        };
+      });
+      if (rankBy === 'LOSER_RET_24H') {
+        fallback.sort((a, b) => a.ret24h - b.ret24h);
+      } else if (rankBy === 'MOMENTUM') {
+        fallback.sort((a, b) => b.ret24h - a.ret24h);
+      }
+      return fallback;
+    }
   }
 
   public getWsHealth(): WsHealth {
@@ -361,8 +605,8 @@ export class MarketDataService {
 
   public handleIncomingOrderbook(ev: BybitOrderbookL1Event): void {
     const prev = this.orderbooks[ev.symbol];
-    const bidSize = ev.bidSize > 0 ? ev.bidSize : prev.bidSize;
-    const askSize = ev.askSize > 0 ? ev.askSize : prev.askSize;
+    const bidSize = ev.bidSize > 0 ? ev.bidSize : prev?.bidSize ?? 1;
+    const askSize = ev.askSize > 0 ? ev.askSize : prev?.askSize ?? 1;
     this.orderbooks[ev.symbol] = buildOrderbookQuote({
       symbol: ev.symbol,
       bidPrice: ev.bidPrice,
@@ -374,15 +618,24 @@ export class MarketDataService {
     this.lastLiveOrderbookAt.set(ev.symbol, ev.timestamp);
   }
 
-  public handleIncomingTicker(symbol: TradingSymbol, price: number, change24hPct: number): void {
+  public handleIncomingTicker(
+    symbol: TradingSymbol,
+    price: number,
+    change24hPct: number,
+    fundingRate?: number,
+    fundingIntervalHour?: number
+  ): void {
     const now = Date.now();
-    const prevPrice = this.tickers[symbol].price;
+    const prevPrice = this.tickers[symbol]?.price ?? price;
     this.tickers[symbol] = {
       symbol,
       price,
       change24hPct,
       updatedAt: now,
     };
+    if (fundingRate !== undefined) {
+      this.updateFundingFromTicker(symbol, fundingRate, fundingIntervalHour);
+    }
     const lastLiveOb = this.lastLiveOrderbookAt.get(symbol) ?? 0;
     if (now - lastLiveOb > 10_000) {
       const inst = this.repo.getInstrument(symbol);
@@ -427,6 +680,9 @@ export class MarketDataService {
           change24hPct: Number(t.price24hPcnt.toFixed(2)),
           updatedAt: t.timestamp,
         };
+        if (t.fundingRate !== undefined) {
+          this.updateFundingFromTicker(t.symbol, t.fundingRate, t.fundingIntervalHour);
+        }
       }
 
       for (const symbol of TRACKED_SYMBOLS) {
@@ -434,6 +690,7 @@ export class MarketDataService {
           this.bybit.fetchKlines(symbol, '4H', 260),
           this.bybit.fetchOrderbookL1(symbol).catch(() => null),
         ]);
+        void this.refreshFundingSnapshot(symbol);
         this.repo.upsertCandles(candles4h);
         if (obL1) {
           this.handleIncomingOrderbook(obL1);

@@ -26,6 +26,8 @@ import {
   calculatePositionSize,
   calculateStopsAndTargets,
   checkGrossLeverageCap,
+  computeSpotCollateralRebalance,
+  isSpotRebalanceDue,
   roundToTickSize,
   shouldTriggerLockout,
   updateTrailingAtrStop,
@@ -95,6 +97,7 @@ interface SleeveRunnerDef {
 interface PendingAction {
   sleeveId: string;
   action: 'OPEN_LONG' | 'OPEN_SHORT' | 'EXIT_TO_FLAT';
+  exitReason?: LabExitReason;
   signalBarIndex: number;
   signalAtr14: number;
   signalSlPct: number | null;
@@ -109,6 +112,7 @@ interface SimPosition {
   qty: number;
   entryPrice: number;
   entryTime: number;
+  entryBarIndex: number;
   entryEquity: number;
   stopLoss: number;
   takeProfit: number | null;
@@ -258,7 +262,7 @@ export function buildFrozenRunStrategySpec(params: {
     worstTradePct: Number(metrics.worstTradePct.toFixed(2)),
   };
 
-  let candidate: StrategySpec;
+  let candidate: unknown;
 
   if (config.sourceType === 'CUSTOM_SPEC' && customSpec) {
     candidate = {
@@ -619,18 +623,26 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       ? (compiledCustom.spec.risk.isolatedMarginCapPct ?? config.isolatedMarginCapPct)
       : null
     : config.isolatedMarginCapPct;
+  const effectiveSizingMode = compiledCustom ? compiledCustom.spec.risk.sizingMode : 'RISK_PCT';
+  const effectiveSlotNotionalPct = compiledCustom
+    ? (compiledCustom.spec.risk.slotNotionalPct ?? null)
+    : null;
   const effectiveCombinedSlCapPct = compiledCustom
     ? compiledCustom.spec.risk.pyramiding.combinedPlannedSlCapPct
     : null;
   const effectiveMaxConcurrent = Math.max(
     1,
     compiledCustom
-      ? Math.min(config.maxConcurrentPositions, compiledCustom.spec.universe.maxConcurrentPositions)
+      ? compiledCustom.spec.universe.maxConcurrentPositions
       : config.maxConcurrentPositions
   );
   const effectiveCooldownBars = compiledCustom
     ? Math.max(config.cooldownBars, compiledCustom.spec.rules.filters.cooldownBarsAfterStop)
     : config.cooldownBars;
+  const spotOverlay =
+    compiledCustom?.spec.spotCollateralOverlay?.enabled
+      ? compiledCustom.spec.spotCollateralOverlay
+      : null;
 
   const sleeveDefs = buildSleeveDefs(config, compiledCustom);
 
@@ -736,8 +748,48 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   // Benchmark cursor for causal lookup (latest benchmark bar with closeTime <= barCloseTime)
   let benchmarkCursor = -1;
 
-  // Portfolio state
+  // Portfolio state (with optional 1xL Spot BTC Collateral Overlay)
+  const spotOverlaySymbol: TradingSymbol = (spotOverlay?.symbol ?? 'BTCUSDT') as TradingSymbol;
+  const spotOverlayCandles = spotOverlay
+    ? filterConfirmedClosedCandles(input.candlesBySymbol[spotOverlaySymbol] ?? benchmarkCandles)
+    : [];
+  const spotOverlayOpenMap = new Map<number, Candle>();
+  for (const c of spotOverlayCandles) {
+    spotOverlayOpenMap.set(c.openTime, c);
+  }
+  const getSpotOverlayPrice = (ts: number, field: 'open' | 'close'): number => {
+    const direct = spotOverlayOpenMap.get(ts);
+    if (direct) return direct[field];
+    const cached = lastKnownPrice.get(spotOverlaySymbol);
+    if (cached && cached > 0) return cached;
+    if (spotOverlayCandles.length > 0) {
+      let latest = spotOverlayCandles[0];
+      for (const c of spotOverlayCandles) {
+        if (c.openTime <= ts) latest = c;
+        else break;
+      }
+      return latest[field];
+    }
+    return 0;
+  };
+
   let realizedEquity = config.initialEquity;
+  let spotBtcQty = 0;
+  let usdtCashBalance = config.initialEquity;
+  let spotCollateralRebalances = 0;
+  let usdtBorrowInterestUsdt = 0;
+  let lastSpotRebalanceTs: number | null = timeline[0];
+  const SPOT_BORROW_APR = 0.08; // Conservative 8% APR on negative USDT borrow balance
+
+  if (spotOverlay) {
+    const initBtcPrice = getSpotOverlayPrice(timeline[0], 'open');
+    if (initBtcPrice > 0) {
+      const targetUsd = config.initialEquity * spotOverlay.targetWeight;
+      spotBtcQty = Number((targetUsd / initBtcPrice).toFixed(8));
+      usdtCashBalance = config.initialEquity - spotBtcQty * initBtcPrice;
+    }
+  }
+
   let peakEquity = config.initialEquity;
   let maxDdPct = 0;
   let totalFeesUsdt = 0;
@@ -766,7 +818,33 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   const takerFeeRate = config.feeBpsTaker / 10_000;
 
   const getInstrument = (symbol: TradingSymbol): InstrumentInfo =>
-    input.instruments?.[symbol] ?? DEFAULT_BYBIT_INSTRUMENTS[symbol];
+    input.instruments?.[symbol] ??
+    DEFAULT_BYBIT_INSTRUMENTS[symbol] ?? {
+      symbol,
+      qtyStep: 0.1,
+      minOrderQty: 0.1,
+      tickSize: 0.0001,
+      maxLeverage: 20,
+    };
+
+  const applyRealizedDelta = (delta: number): void => {
+    if (spotOverlay) {
+      usdtCashBalance += delta;
+    } else {
+      realizedEquity += delta;
+    }
+  };
+
+  const getCurrentMtmEquity = (
+    barTs: number,
+    priceField: 'open' | 'close',
+    overridePrice?: (symbol: TradingSymbol) => number | null
+  ): number => {
+    const baseEq = spotOverlay
+      ? spotBtcQty * getSpotOverlayPrice(barTs, priceField) + usdtCashBalance
+      : realizedEquity;
+    return computeMarkToMarketEquity(baseEq, openPositions, lastKnownPrice, overridePrice);
+  };
 
   const closePosition = (
     pos: SimPosition,
@@ -808,8 +886,8 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       }
     }
 
-    // Update realizedEquity (entryFeeUsdt and pos.fundingUsdt were already applied to realizedEquity)
-    realizedEquity += grossPnl - exitFeeUsdt + capAdjustment;
+    // Update realized equity / USDT cash ledger (entryFeeUsdt and pos.fundingUsdt were already applied)
+    applyRealizedDelta(grossPnl - exitFeeUsdt + capAdjustment);
     totalFeesUsdt += exitFeeUsdt;
 
     const riskDollars = Math.max(1e-6, pos.entryPrice * pos.slDistance * pos.qty);
@@ -928,6 +1006,30 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       }
     }
 
+    // 0) Spot BTC Collateral Overlay monthly/quarterly rebalance at bar[t].open before sizing new slots
+    if (
+      spotOverlay &&
+      isSpotRebalanceDue(lastSpotRebalanceTs, barOpenTime, spotOverlay.rebalanceFreq)
+    ) {
+      const btcOpen = getSpotOverlayPrice(barOpenTime, 'open');
+      if (btcOpen > 0) {
+        const plan = computeSpotCollateralRebalance({
+          spotBtcQty,
+          btcPrice: btcOpen,
+          usdtCashBalance,
+          targetWeight: spotOverlay.targetWeight,
+          spotFeeBps: config.feeBpsTaker,
+        });
+        if (plan.action !== 'HOLD') {
+          spotBtcQty = plan.newSpotBtcQty;
+          usdtCashBalance = plan.newUsdtCashBalance;
+          totalFeesUsdt += plan.feeUsdt;
+          spotCollateralRebalances += 1;
+        }
+        lastSpotRebalanceTs = barOpenTime;
+      }
+    }
+
     // 1) Process exits first to free slots & leverage
     for (const exitAct of pendingExits) {
       const pos = openPositions.get(exitAct.sleeveId);
@@ -937,7 +1039,14 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       const candle = closedBySymbol.get(pos.symbol)![idx];
       const exitPrice =
         pos.side === 'LONG' ? candle.open * (1 - slipFrac) : candle.open * (1 + slipFrac);
-      closePosition(pos, exitPrice, candle.openTime, 'SIGNAL_EXIT', false, idx);
+      closePosition(
+        pos,
+        exitPrice,
+        candle.openTime,
+        exitAct.exitReason ?? 'SIGNAL_EXIT',
+        false,
+        idx
+      );
     }
 
     // 2) Sort entries by ranking score descending (honors rankBy)
@@ -974,7 +1083,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         tickSize: instrument.tickSize,
       });
 
-      const currentMtmEq = computeMarkToMarketEquity(realizedEquity, openPositions, lastKnownPrice, (sym) => {
+      const currentMtmEq = getCurrentMtmEquity(barOpenTime, 'open', (sym) => {
         const sIdx = openTimeToIdxBySymbol.get(sym)?.get(barOpenTime);
         return sIdx !== undefined ? closedBySymbol.get(sym)![sIdx].open : null;
       });
@@ -994,6 +1103,8 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         isolatedMarginCapPct: effectiveIsolatedCapPct,
         combinedPlannedSlCapPct: effectiveCombinedSlCapPct,
         totalAccountEquity: currentMtmEq,
+        sizingMode: effectiveSizingMode,
+        slotNotionalPct: effectiveSlotNotionalPct,
       });
 
       if (sizing.rejectedReason || sizing.qty <= 0) continue;
@@ -1013,7 +1124,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       if (!grossCheck.allowed) continue;
 
       const entryFeeUsdt = sizing.notionalUsdt * entryFeeRate;
-      realizedEquity -= entryFeeUsdt;
+      applyRealizedDelta(-entryFeeUsdt);
       totalFeesUsdt += entryFeeUsdt;
 
       let isolatedMarginUsdt: number | null = null;
@@ -1037,6 +1148,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         qty: sizing.qty,
         entryPrice: fillPrice,
         entryTime: candle.openTime,
+        entryBarIndex: idx,
         entryEquity: currentMtmEq,
         stopLoss: stops.stopLoss,
         takeProfit: stops.takeProfit,
@@ -1200,7 +1312,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
               const cashflow =
                 pos.side === 'LONG' ? -notional * evt.fundingRate : notional * evt.fundingRate;
               pos.fundingUsdt += cashflow;
-              realizedEquity += cashflow;
+              applyRealizedDelta(cashflow);
               totalFundingCashflowUsdt += cashflow;
             }
           }
@@ -1208,6 +1320,14 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         cursor += 1;
       }
       fundingCursorBySymbol.set(symbol, cursor);
+    }
+
+    // Accrue negative USDT borrow interest when Spot BTC collateral overlay is active
+    if (spotOverlay && usdtCashBalance < 0) {
+      const barDays = tfMs / (24 * 60 * 60 * 1000);
+      const interest = Math.abs(usdtCashBalance) * (SPOT_BORROW_APR / 365) * barDays;
+      usdtCashBalance -= interest;
+      usdtBorrowInterestUsdt += interest;
     }
 
     // ------------------------------------------------------------------
@@ -1226,11 +1346,50 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       if (sleeve.engine === 'CUSTOM_SPEC') {
         const evaluator = specEvaluatorBySymbol.get(sleeve.symbol);
         if (!evaluator) continue;
+
+        // Compute causal trailing-24h funding sum and inferred funding interval hour strictly <= barCloseTime
+        const fList = fundingSortedBySymbol.get(sleeve.symbol) ?? [];
+        const fCursor = fundingCursorBySymbol.get(sleeve.symbol) ?? 0;
+        let sumFunding24h: number | null = null;
+        let fundingIntervalHour = 8;
+        if (fCursor > 0) {
+          const cutoff24h = barCloseTime - 24 * 60 * 60 * 1000;
+          let sum = 0;
+          let count24h = 0;
+          for (let fi = fCursor - 1; fi >= 0; fi -= 1) {
+            if (fList[fi].fundingTime > cutoff24h) {
+              sum += fList[fi].fundingRate;
+              count24h += 1;
+            } else {
+              break;
+            }
+          }
+          if (count24h > 0) {
+            sumFunding24h = sum;
+          }
+          if (fCursor >= 2) {
+            const gapHours =
+              (fList[fCursor - 1].fundingTime - fList[fCursor - 2].fundingTime) / (60 * 60 * 1000);
+            if (gapHours > 0 && gapHours <= 1.5) fundingIntervalHour = 1;
+            else if (gapHours > 1.5 && gapHours <= 4.5) fundingIntervalHour = 4;
+            else fundingIntervalHour = 8;
+          }
+        }
+
+        const barsHeld = currentPos ? idx - currentPos.entryBarIndex + 1 : 0;
+        const entryNotional = currentPos ? currentPos.qty * currentPos.entryPrice : 0;
+        const cumPositionFundingPct =
+          currentPos && entryNotional > 0 ? (currentPos.fundingUsdt / entryNotional) * 100 : 0;
+
         const evalRes = evaluator.evaluateBar(idx, {
           currentSide: currentPos?.side ?? null,
           lockoutDirection: lockout,
           barsSinceStop,
           fundingRate8h: latestFundingRate !== null ? latestFundingRate * 100 : null,
+          sumFunding24h,
+          fundingIntervalHour,
+          cumPositionFundingPct,
+          barsHeld,
         });
         lockoutBySleeve.set(sleeve.sleeveId, evalRes.nextLockoutDirection);
 
@@ -1245,6 +1404,10 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
             pendingActions.set(sleeve.sleeveId, {
               sleeveId: sleeve.sleeveId,
               action: evalRes.action,
+              exitReason:
+                evalRes.action === 'EXIT_TO_FLAT'
+                  ? (evalRes.exitReason ?? 'SIGNAL_EXIT')
+                  : undefined,
               signalBarIndex: idx,
               signalAtr14: atr14 > 0 ? atr14 : (closedBySymbol.get(sleeve.symbol)![idx].close * 0.02),
               signalSlPct: evalRes.slPct,
@@ -1301,7 +1464,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     // ------------------------------------------------------------------
     // Step E: Mark-to-market equity, drawdown, returns, yearly bucket
     // ------------------------------------------------------------------
-    const mtmEquity = computeMarkToMarketEquity(realizedEquity, openPositions, lastKnownPrice);
+    const mtmEquity = getCurrentMtmEquity(barOpenTime, 'close');
     if (mtmEquity > peakEquity) {
       peakEquity = mtmEquity;
     }
@@ -1341,7 +1504,9 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     closePosition(pos, exitPrice, finalCloseTime, 'END_OF_TEST', false, null);
   }
 
-  const finalEquity = realizedEquity;
+  const finalEquity = spotOverlay
+    ? spotBtcQty * getSpotOverlayPrice(lastTimestamp, 'close') + usdtCashBalance
+    : realizedEquity;
   if (rawEquityCurve.length > 0) {
     if (finalEquity > peakEquity) peakEquity = finalEquity;
     const finalDd = peakEquity > 0 ? ((peakEquity - finalEquity) / peakEquity) * 100 : 0;
@@ -1459,6 +1624,13 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     isoLiqCount,
     feesPaidPct: clampFinite(feesPaidPct),
     fundingPaidPct: clampFinite(fundingPaidPct),
+    ...(spotOverlay
+      ? {
+          spotCollateralRebalances,
+          spotBtcQtyFinal: Number(spotBtcQty.toFixed(6)),
+          usdtBorrowInterestUsdt: clampFinite(usdtBorrowInterestUsdt),
+        }
+      : {}),
     yearlyRetPct,
   };
 

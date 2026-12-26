@@ -412,13 +412,23 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     }
   };
 
-  const handleLoadExampleJson = async () => {
+  const handleLoadExampleJson = async (template: 'd34' | 'idls-v2' = 'd34') => {
     try {
-      const res = await fetch('/api/strategies/example');
+      const res = await fetch(
+        template === 'idls-v2'
+          ? '/api/strategies/example?template=idls-v2'
+          : '/api/strategies/example'
+      );
       if (!res.ok) return;
       const data = (await res.json()) as { spec: unknown };
       setInlineSpecJson(JSON.stringify(data.spec, null, 2));
       setCustomSourceMode('INLINE');
+      if (template === 'idls-v2') {
+        setTimeframe('1D');
+        setRunName('IDLS-v2 + 1xL BTC Spot Full Neutral');
+        setMaxConcurrentPositions(10);
+        setIsolatedCapStr('');
+      }
     } catch {
       setFeedback({ type: 'err', text: 'Failed to load example strategy spec.' });
     }
@@ -1047,7 +1057,14 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void handleLoadExampleJson()}
+                  onClick={() => void handleLoadExampleJson('idls-v2')}
+                  className="rounded border border-accent-primary/50 bg-accent-primary/10 px-2.5 py-1 text-[11px] text-text-primary hover:bg-accent-primary/20"
+                >
+                  Load IDLS-v2 Example
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLoadExampleJson('d34')}
                   className="rounded border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-secondary hover:text-text-primary"
                 >
                   Load D34/ST3.4 Example
@@ -1680,6 +1697,24 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
               </div>
             </div>
           )}
+
+          {selectedDetail.metrics &&
+            selectedDetail.metrics.spotCollateralRebalances !== undefined && (
+              <div className="rounded-md border border-border-subtle bg-surface p-3 flex flex-wrap items-center gap-x-6 gap-y-1.5 text-xs font-mono tabular-nums">
+                <span className="font-sans text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
+                  Spot BTC Collateral Overlay
+                </span>
+                <span className="text-text-primary">
+                  Final Spot BTC: {(selectedDetail.metrics.spotBtcQtyFinal ?? 0).toFixed(5)} BTC
+                </span>
+                <span className="text-text-secondary">
+                  Rebalances: {selectedDetail.metrics.spotCollateralRebalances}
+                </span>
+                <span className="text-semantic-amber">
+                  USDT Borrow Interest: {formatUsdt(selectedDetail.metrics.usdtBorrowInterestUsdt ?? 0)}
+                </span>
+              </div>
+            )}
 
           {/* Equity Curve Chart */}
           {selectedDetail.equityCurve.length > 0 && (

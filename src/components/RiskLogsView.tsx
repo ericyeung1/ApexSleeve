@@ -95,6 +95,9 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   const [maxDailyDrawdownPct, setMaxDailyDrawdownPct] = useState(config.maxDailyDrawdownPct);
+  const [disableDrawdownAutoFlatten, setDisableDrawdownAutoFlatten] = useState(
+    Boolean(config.disableDrawdownAutoFlatten)
+  );
   const [maxGrossLeverageCap, setMaxGrossLeverageCap] = useState(config.maxGrossLeverageCap);
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState(config.discordWebhookUrl);
   const [mainnetConfirmOpen, setMainnetConfirmOpen] = useState(false);
@@ -117,6 +120,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
 
   useEffect(() => {
     setMaxDailyDrawdownPct(config.maxDailyDrawdownPct);
+    setDisableDrawdownAutoFlatten(Boolean(config.disableDrawdownAutoFlatten));
     setMaxGrossLeverageCap(config.maxGrossLeverageCap);
     setDiscordWebhookUrl(config.discordWebhookUrl);
   }, [config]);
@@ -480,6 +484,21 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             </div>
           </div>
 
+          <label className="flex items-start gap-2.5 rounded-md border border-border-subtle bg-surface px-3 py-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={disableDrawdownAutoFlatten}
+              onChange={(e) => setDisableDrawdownAutoFlatten(e.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 accent-accent-primary"
+            />
+            <span className="text-[11px] leading-snug text-text-secondary">
+              <strong className="font-medium text-text-primary">
+                Disable drawdown auto-halt (Spot BTC Collateral mode)
+              </strong>{' '}
+              — Recommended with 35–50% threshold for 1xL BTC Spot collateral strategies so normal BTC volatility does not trip the breaker.
+            </span>
+          </label>
+
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="risk-webhook" className="text-xs text-text-muted">
@@ -538,6 +557,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                   () =>
                     onUpdateConfig({
                       maxDailyDrawdownPct,
+                      disableDrawdownAutoFlatten,
                       maxGrossLeverageCap,
                       discordWebhookUrl,
                     }),
@@ -602,7 +622,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             </div>
 
             <div className="rounded-md border border-border-subtle bg-surface p-2.5">
-              <span className="block text-[11px] text-text-muted">Unified Wallet & Funding</span>
+              <span className="block text-[11px] text-text-muted">Unified Wallet &amp; Collateral</span>
               <span className="font-mono font-semibold text-text-primary tabular-nums truncate block">
                 {formatUsdt(wallet.availableBalanceUsdt)} avail
               </span>
@@ -610,6 +630,12 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 {wallet.source === 'BYBIT_UNIFIED' ? 'UTA' : 'Paper'} · Fund{' '}
                 {formatUsdt(wallet.cumulativeFundingUsdt, true)}
               </span>
+              {(wallet.collateralValueRatio != null || (wallet.usdtBorrowBalance ?? 0) > 0) && (
+                <span className="block text-[11px] text-semantic-amber mt-0.5 font-mono tabular-nums truncate">
+                  Collat {wallet.collateralValueRatio != null ? `${(wallet.collateralValueRatio * 100).toFixed(0)}%` : '—'}
+                  {' · '}Borrow {formatUsdt(wallet.usdtBorrowBalance ?? 0)} ({(wallet.estimatedBorrowAprPct ?? 0).toFixed(1)}% APR)
+                </span>
+              )}
             </div>
 
             <div className="rounded-md border border-border-subtle bg-surface p-2.5">

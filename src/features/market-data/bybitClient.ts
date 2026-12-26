@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import WebSocket from 'ws';
 import {
-  SUPPORTED_TRADING_SYMBOLS,
   type Candle,
   type InstrumentInfo,
   type Timeframe,
@@ -43,10 +42,64 @@ export interface BybitRealtimeOrder {
   reduceOnly: boolean;
 }
 
+export interface BybitCoinWalletBalance {
+  coin: string;
+  walletBalance: number;
+  equity: number;
+  borrowAmount: number;
+  usdValue: number;
+  availableToWithdraw: number;
+  collateralSwitch?: boolean;
+}
+
+export interface BybitSpotCollateralInfo {
+  currency: string;
+  collateralSwitch: boolean;
+  collateralRatio: number;
+  borrowAmount: number;
+  hourlyBorrowRate: number;
+  estimatedBorrowAprPct: number;
+}
+
+export interface BybitLinearInstrument extends InstrumentInfo {
+  launchTime: number;
+  fundingIntervalHour: number;
+  status: string;
+  contractType: string;
+  quoteCoin: string;
+}
+
+export interface BybitLinearTickerSnapshot {
+  symbol: TradingSymbol;
+  lastPrice: number;
+  price24hPct: number;
+  ret24h: number;
+  turnover24h: number;
+  bid1Price: number;
+  ask1Price: number;
+  spreadBps: number;
+  fundingRate: number;
+  fundingIntervalHour: number | null;
+  timestamp: number;
+}
+
+export interface BybitFundingHistoryPoint {
+  symbol: TradingSymbol;
+  fundingRate: number;
+  fundingTime: number;
+}
+
 export interface BybitWalletBalance {
   totalEquityUsdt: number;
   availableBalanceUsdt: number;
   totalMarginBalanceUsdt: number;
+  coins?: BybitCoinWalletBalance[];
+  btcSpotQty?: number;
+  btcSpotValueUsdt?: number;
+  collateralValueRatio?: number | null;
+  usdtWalletBalance?: number;
+  usdtBorrowBalance?: number;
+  estimatedBorrowAprPct?: number | null;
   timestamp: number;
 }
 
@@ -87,6 +140,9 @@ export interface BybitTickerEvent {
   symbol: TradingSymbol;
   lastPrice: number;
   price24hPcnt: number;
+  fundingRate?: number;
+  fundingIntervalHour?: number;
+  turnover24h?: number;
   timestamp: number;
 }
 
@@ -131,11 +187,36 @@ interface BybitApiResponse<T> {
   time: number;
 }
 
-const VALID_SYMBOLS = new Set<string>(SUPPORTED_TRADING_SYMBOLS);
+const USDT_SYMBOL_RE = /^[A-Z0-9]{2,20}USDT$/;
+
+const TRADFI_BASE_PATTERNS = [
+  /^XAU/,
+  /^XAG/,
+  /^XPT/,
+  /^XPD/,
+  /^WTI/,
+  /^BRENT/,
+  /^USOIL/,
+  /^UKOIL/,
+  /^NATGAS/,
+  /^GOLD/,
+  /^SILVER/,
+  /^COPPER/,
+  /^(EUR|GBP|JPY|AUD|CAD|CHF|NZD|CNH|HKD|SGD|TRY|MXN|ZAR)$/,
+  /^(SPX|NDX|DJI|US30|US100|US500|DE40|UK100|JP225|HK50|VIX|DXY)/,
+  /^(AAPL|TSLA|NVDA|MSFT|AMZN|GOOG|GOOGL|META|NFLX|AMD|INTC|COIN|MSTR|SPY|QQQ|IWM|GLD|SLV)$/,
+];
+
+export function isTradFiOrNonCryptoSymbol(symbol: string): boolean {
+  const upper = symbol.toUpperCase();
+  if (!upper.endsWith('USDT')) return true;
+  const base = upper.slice(0, -4);
+  return TRADFI_BASE_PATTERNS.some((re) => re.test(base));
+}
 
 function asTradingSymbol(sym: unknown): TradingSymbol | null {
-  const s = String(sym ?? '');
-  return VALID_SYMBOLS.has(s) ? (s as TradingSymbol) : null;
+  const s = String(sym ?? '').trim().toUpperCase();
+  return USDT_SYMBOL_RE.test(s) ? (s as TradingSymbol) : null;
 }
 
 export class BybitV5Client {
@@ -357,26 +438,173 @@ export class BybitV5Client {
     });
   }
 
-  public async fetchInstrumentsInfo(symbols: readonly TradingSymbol[]): Promise<InstrumentInfo[]> {
+  public async fetchAllLinearInstruments(opts?: {
+    excludeTradFi?: boolean;
+  }): Promise<BybitLinearInstrument[]> {
     interface RawInstrument {
       symbol: string;
+      status?: string;
+      contractType?: string;
+      quoteCoin?: string;
+      launchTime?: string;
+      fundingInterval?: number | string;
       lotSizeFilter: { qtyStep: string; minOrderQty: string };
       priceFilter: { tickSize: string };
       leverageFilter: { maxLeverage: string };
     }
-    const result = await this.publicGet<{ list: RawInstrument[] }>('/v5/market/instruments-info', {
-      category: 'linear',
-    });
+    const excludeTradFi = opts?.excludeTradFi !== false;
+    const all: BybitLinearInstrument[] = [];
+    let cursor = '';
+    for (let page = 0; page < 10; page += 1) {
+      const params: Record<string, string> = { category: 'linear', limit: '1000' };
+      if (cursor) params.cursor = cursor;
+      const result = await this.publicGet<{ list: RawInstrument[]; nextPageCursor?: string }>(
+        '/v5/market/instruments-info',
+        params
+      );
+      for (const item of result.list ?? []) {
+        const sym = asTradingSymbol(item.symbol);
+        if (!sym) continue;
+        if (item.status && item.status !== 'Trading') continue;
+        if (item.contractType && item.contractType !== 'LinearPerpetual') continue;
+        if (item.quoteCoin && item.quoteCoin !== 'USDT') continue;
+        if (excludeTradFi && isTradFiOrNonCryptoSymbol(sym)) continue;
+        const qtyStep = Number(item.lotSizeFilter?.qtyStep);
+        const minOrderQty = Number(item.lotSizeFilter?.minOrderQty);
+        const tickSize = Number(item.priceFilter?.tickSize);
+        const maxLeverage = Number(item.leverageFilter?.maxLeverage);
+        if (
+          !Number.isFinite(qtyStep) ||
+          qtyStep <= 0 ||
+          !Number.isFinite(minOrderQty) ||
+          minOrderQty <= 0 ||
+          !Number.isFinite(tickSize) ||
+          tickSize <= 0
+        ) {
+          continue;
+        }
+        const launchTime = Number(item.launchTime ?? 0);
+        const fundingIntervalMinutes = Number(item.fundingInterval ?? 480);
+        const fundingIntervalHour =
+          Number.isFinite(fundingIntervalMinutes) && fundingIntervalMinutes > 0
+            ? Math.max(1, Math.round(fundingIntervalMinutes / 60))
+            : 8;
+        all.push({
+          symbol: sym,
+          qtyStep,
+          minOrderQty,
+          tickSize,
+          maxLeverage: Number.isFinite(maxLeverage) && maxLeverage > 0 ? maxLeverage : 20,
+          launchTime: Number.isFinite(launchTime) && launchTime > 0 ? launchTime : 0,
+          fundingIntervalHour,
+          status: item.status ?? 'Trading',
+          contractType: item.contractType ?? 'LinearPerpetual',
+          quoteCoin: item.quoteCoin ?? 'USDT',
+        });
+      }
+      if (!result.nextPageCursor || result.nextPageCursor === cursor) break;
+      cursor = result.nextPageCursor;
+    }
+    return all;
+  }
+
+  public async fetchInstrumentsInfo(symbols: readonly TradingSymbol[]): Promise<InstrumentInfo[]> {
+    const all = await this.fetchAllLinearInstruments({ excludeTradFi: false });
     const wanted = new Set<string>(symbols);
-    return result.list
+    return all
       .filter((item) => wanted.has(item.symbol))
       .map((item) => ({
-        symbol: item.symbol as TradingSymbol,
-        qtyStep: Number(item.lotSizeFilter.qtyStep),
-        minOrderQty: Number(item.lotSizeFilter.minOrderQty),
-        tickSize: Number(item.priceFilter.tickSize),
-        maxLeverage: Number(item.leverageFilter.maxLeverage),
+        symbol: item.symbol,
+        qtyStep: item.qtyStep,
+        minOrderQty: item.minOrderQty,
+        tickSize: item.tickSize,
+        maxLeverage: item.maxLeverage,
       }));
+  }
+
+  public async fetchAllLinearTickers(): Promise<BybitLinearTickerSnapshot[]> {
+    interface RawTicker {
+      symbol: string;
+      lastPrice: string;
+      price24hPcnt?: string;
+      turnover24h?: string;
+      bid1Price?: string;
+      ask1Price?: string;
+      fundingRate?: string;
+      fundingIntervalHour?: string;
+    }
+    const result = await this.publicGet<{ list: RawTicker[] }>('/v5/market/tickers', {
+      category: 'linear',
+    });
+    const now = Date.now();
+    const out: BybitLinearTickerSnapshot[] = [];
+    for (const t of result.list ?? []) {
+      const symbol = asTradingSymbol(t.symbol);
+      if (!symbol) continue;
+      const lastPrice = Number(t.lastPrice);
+      if (!Number.isFinite(lastPrice) || lastPrice <= 0) continue;
+      const ret24h = Number(t.price24hPcnt ?? 0);
+      const turnover24h = Number(t.turnover24h ?? 0);
+      const bid1Price = Number(t.bid1Price ?? lastPrice);
+      const ask1Price = Number(t.ask1Price ?? lastPrice);
+      const mid =
+        Number.isFinite(bid1Price) && Number.isFinite(ask1Price) && bid1Price > 0 && ask1Price >= bid1Price
+          ? (bid1Price + ask1Price) / 2
+          : lastPrice;
+      const spreadBps =
+        mid > 0 && Number.isFinite(bid1Price) && Number.isFinite(ask1Price) && ask1Price >= bid1Price
+          ? ((ask1Price - bid1Price) / mid) * 10_000
+          : 0;
+      const fundingRate = Number(t.fundingRate ?? 0);
+      const intervalRaw = t.fundingIntervalHour ? Number(t.fundingIntervalHour) : NaN;
+      out.push({
+        symbol,
+        lastPrice,
+        price24hPct: Number.isFinite(ret24h) ? ret24h * 100 : 0,
+        ret24h: Number.isFinite(ret24h) ? ret24h : 0,
+        turnover24h: Number.isFinite(turnover24h) ? turnover24h : 0,
+        bid1Price: Number.isFinite(bid1Price) && bid1Price > 0 ? bid1Price : lastPrice,
+        ask1Price: Number.isFinite(ask1Price) && ask1Price > 0 ? ask1Price : lastPrice,
+        spreadBps: Number(Math.max(0, spreadBps).toFixed(2)),
+        fundingRate: Number.isFinite(fundingRate) ? fundingRate : 0,
+        fundingIntervalHour:
+          Number.isFinite(intervalRaw) && intervalRaw > 0 ? Math.round(intervalRaw) : null,
+        timestamp: now,
+      });
+    }
+    return out;
+  }
+
+  public async fetchFundingHistory(
+    symbol: TradingSymbol,
+    limit: number = 30,
+    startTime?: number,
+    endTime?: number
+  ): Promise<BybitFundingHistoryPoint[]> {
+    interface RawFunding {
+      symbol: string;
+      fundingRate: string;
+      fundingRateTimestamp: string;
+    }
+    const params: Record<string, string> = {
+      category: 'linear',
+      symbol,
+      limit: String(Math.max(1, Math.min(200, Math.floor(limit)))),
+    };
+    if (startTime !== undefined) params.startTime = String(Math.floor(startTime));
+    if (endTime !== undefined) params.endTime = String(Math.floor(endTime));
+
+    const result = await this.publicGet<{ list: RawFunding[] }>('/v5/market/funding/history', params);
+    const points: BybitFundingHistoryPoint[] = [];
+    for (const item of result.list ?? []) {
+      const fundingTime = Number(item.fundingRateTimestamp);
+      const fundingRate = Number(item.fundingRate);
+      if (Number.isFinite(fundingTime) && Number.isFinite(fundingRate)) {
+        points.push({ symbol, fundingRate, fundingTime });
+      }
+    }
+    points.sort((a, b) => a.fundingTime - b.fundingTime);
+    return points;
   }
 
   public async fetchKlines(
@@ -418,23 +646,18 @@ export class BybitV5Client {
   }
 
   public async fetchTickers(symbols: readonly TradingSymbol[]): Promise<BybitTickerEvent[]> {
-    interface RawTicker {
-      symbol: string;
-      lastPrice: string;
-      price24hPcnt: string;
-    }
-    const result = await this.publicGet<{ list: RawTicker[] }>('/v5/market/tickers', {
-      category: 'linear',
-    });
+    const all = await this.fetchAllLinearTickers();
     const wanted = new Set<string>(symbols);
-    const now = Date.now();
-    return result.list
+    return all
       .filter((t) => wanted.has(t.symbol))
       .map((t) => ({
-        symbol: t.symbol as TradingSymbol,
-        lastPrice: Number(t.lastPrice),
-        price24hPcnt: Number(t.price24hPcnt) * 100,
-        timestamp: now,
+        symbol: t.symbol,
+        lastPrice: t.lastPrice,
+        price24hPcnt: t.price24hPct,
+        fundingRate: t.fundingRate,
+        fundingIntervalHour: t.fundingIntervalHour ?? undefined,
+        turnover24h: t.turnover24h,
+        timestamp: t.timestamp,
       }));
   }
 
@@ -470,20 +693,22 @@ export class BybitV5Client {
     };
   }
 
-  public async ensureIsolatedMarginAndLeverage(
+  public async ensureMarginModeAndLeverage(
     symbol: TradingSymbol,
-    leverage: number
+    leverage: number,
+    marginMode: 'CROSS' | 'ISOLATED' = 'ISOLATED'
   ): Promise<void> {
+    const tradeMode = marginMode === 'CROSS' ? 0 : 1;
     try {
       await this.privateRequest('POST', '/v5/position/switch-isolated', {
         category: 'linear',
         symbol,
-        tradeMode: 1,
+        tradeMode,
         buyLeverage: String(leverage),
         sellLeverage: String(leverage),
       });
     } catch {
-      // Bybit returns retCode 110026 when already isolated — set leverage cleanly next
+      // Bybit returns retCode 110026 when already in requested tradeMode — set leverage cleanly next
     }
     try {
       await this.privateRequest('POST', '/v5/position/set-leverage', {
@@ -497,6 +722,13 @@ export class BybitV5Client {
     }
   }
 
+  public async ensureIsolatedMarginAndLeverage(
+    symbol: TradingSymbol,
+    leverage: number
+  ): Promise<void> {
+    return this.ensureMarginModeAndLeverage(symbol, leverage, 'ISOLATED');
+  }
+
   public async placeOrder(params: {
     symbol: TradingSymbol;
     side: 'Buy' | 'Sell';
@@ -506,6 +738,9 @@ export class BybitV5Client {
     stopLoss?: number;
     takeProfit?: number | null;
     tpslMode?: 'Partial' | 'Full';
+    slTriggerBy?: 'MarkPrice' | 'LastPrice' | 'IndexPrice';
+    tpOrderType?: 'Market' | 'Limit';
+    tpLimitPrice?: number;
     reduceOnly?: boolean;
     postOnly?: boolean;
     orderLinkId: string;
@@ -535,17 +770,77 @@ export class BybitV5Client {
             takeProfit: params.takeProfit ?? null,
           })
         );
+        body.slTriggerBy = params.slTriggerBy ?? 'MarkPrice';
+        if (params.takeProfit !== undefined && params.takeProfit !== null && params.tpOrderType === 'Limit') {
+          body.tpOrderType = 'Limit';
+          body.tpLimitPrice = String(params.tpLimitPrice ?? params.takeProfit);
+        }
       } else {
         body.stopLoss = String(params.stopLoss);
         body.tpslMode = 'Full';
         body.slOrderType = 'Market';
+        body.slTriggerBy = params.slTriggerBy ?? 'MarkPrice';
         if (params.takeProfit !== undefined && params.takeProfit !== null) {
           body.takeProfit = String(params.takeProfit);
+          if (params.tpOrderType === 'Limit') {
+            body.tpOrderType = 'Limit';
+            body.tpLimitPrice = String(params.tpLimitPrice ?? params.takeProfit);
+          }
         }
       }
     }
 
     return this.privateRequest<BybitOrderResult>('POST', '/v5/order/create', body);
+  }
+
+  public async placeSpotMarketOrder(params: {
+    symbol: TradingSymbol;
+    side: 'Buy' | 'Sell';
+    qty: number;
+    marketUnit?: 'baseCoin' | 'quoteCoin';
+    orderLinkId: string;
+  }): Promise<BybitOrderResult> {
+    const body: Record<string, unknown> = {
+      category: 'spot',
+      symbol: params.symbol,
+      side: params.side,
+      orderType: 'Market',
+      qty: String(params.qty),
+      marketUnit: params.marketUnit ?? (params.side === 'Buy' ? 'quoteCoin' : 'baseCoin'),
+      orderLinkId: params.orderLinkId,
+    };
+    return this.privateRequest<BybitOrderResult>('POST', '/v5/order/create', body);
+  }
+
+  public async fetchSpotCollateralInfo(currency: string = 'BTC'): Promise<BybitSpotCollateralInfo | null> {
+    interface RawCollateral {
+      currency: string;
+      collateralSwitch?: boolean;
+      collateralRatio?: string;
+      borrowAmount?: string;
+      hourlyBorrowRate?: string;
+    }
+    const result = await this.privateRequest<{ list: RawCollateral[] }>(
+      'GET',
+      '/v5/spot-margin-trade/collateral',
+      { currency }
+    );
+    const item = (result.list ?? []).find((c) => c.currency?.toUpperCase() === currency.toUpperCase()) ?? result.list?.[0];
+    if (!item) return null;
+    const collateralRatio = Number(item.collateralRatio ?? 0);
+    const borrowAmount = Number(item.borrowAmount ?? 0);
+    const hourlyBorrowRate = Number(item.hourlyBorrowRate ?? 0);
+    const estimatedBorrowAprPct = Number.isFinite(hourlyBorrowRate) && hourlyBorrowRate >= 0
+      ? Number((hourlyBorrowRate * 24 * 365 * 100).toFixed(2))
+      : 0;
+    return {
+      currency: item.currency ?? currency,
+      collateralSwitch: Boolean(item.collateralSwitch),
+      collateralRatio: Number.isFinite(collateralRatio) ? collateralRatio : 0,
+      borrowAmount: Number.isFinite(borrowAmount) ? borrowAmount : 0,
+      hourlyBorrowRate: Number.isFinite(hourlyBorrowRate) ? hourlyBorrowRate : 0,
+      estimatedBorrowAprPct,
+    };
   }
 
   public async amendOrder(params: {
@@ -719,6 +1014,9 @@ export class BybitV5Client {
       equity: string;
       availableToWithdraw?: string;
       walletBalance: string;
+      borrowAmount?: string;
+      usdValue?: string;
+      collateralSwitch?: boolean;
     }
     interface RawAccount {
       totalEquity: string;
@@ -731,21 +1029,63 @@ export class BybitV5Client {
       '/v5/account/wallet-balance',
       {
         accountType: 'UNIFIED',
-        coin: 'USDT',
       }
     );
     const acct = result.list?.[0];
-    const usdtCoin = acct?.coin?.find((c) => c.coin === 'USDT');
+    const coins: BybitCoinWalletBalance[] = (acct?.coin ?? []).map((c) => ({
+      coin: c.coin,
+      walletBalance: Number(c.walletBalance ?? 0) || 0,
+      equity: Number(c.equity ?? 0) || 0,
+      borrowAmount: Math.max(0, Number(c.borrowAmount ?? 0) || 0),
+      usdValue: Number(c.usdValue ?? 0) || 0,
+      availableToWithdraw: Number(c.availableToWithdraw ?? 0) || 0,
+      collateralSwitch: c.collateralSwitch,
+    }));
+
+    const usdtCoin = coins.find((c) => c.coin === 'USDT');
+    const btcCoin = coins.find((c) => c.coin === 'BTC');
     const totalEquityUsdt = Number(acct?.totalEquity ?? usdtCoin?.equity ?? 0);
     const availableBalanceUsdt = Number(
       acct?.totalAvailableBalance ?? usdtCoin?.availableToWithdraw ?? usdtCoin?.walletBalance ?? 0
     );
     const totalMarginBalanceUsdt = Number(acct?.totalMarginBalance ?? totalEquityUsdt);
 
+    const usdtWalletBalance = usdtCoin?.walletBalance ?? 0;
+    const usdtBorrowBalance = Math.max(
+      usdtCoin?.borrowAmount ?? 0,
+      usdtWalletBalance < 0 ? Math.abs(usdtWalletBalance) : 0
+    );
+    const btcSpotQty = Math.max(0, btcCoin?.walletBalance ?? 0);
+    const btcSpotValueUsdt = Math.max(0, btcCoin?.usdValue ?? 0);
+
+    let collateralValueRatio: number | null = null;
+    let estimatedBorrowAprPct: number | null = null;
+    if (btcSpotQty > 0 || usdtBorrowBalance > 0) {
+      const [btcCollat, usdtCollat] = await Promise.all([
+        this.fetchSpotCollateralInfo('BTC').catch(() => null),
+        this.fetchSpotCollateralInfo('USDT').catch(() => null),
+      ]);
+      if (btcCollat && btcCollat.collateralRatio > 0) {
+        collateralValueRatio = btcCollat.collateralRatio;
+      } else if (totalEquityUsdt > 0 && btcSpotValueUsdt > 0) {
+        collateralValueRatio = Number(Math.min(1, btcSpotValueUsdt / totalEquityUsdt).toFixed(4));
+      }
+      if (usdtCollat && usdtCollat.estimatedBorrowAprPct >= 0) {
+        estimatedBorrowAprPct = usdtCollat.estimatedBorrowAprPct;
+      }
+    }
+
     return {
       totalEquityUsdt: Number(totalEquityUsdt.toFixed(2)),
       availableBalanceUsdt: Number(availableBalanceUsdt.toFixed(2)),
       totalMarginBalanceUsdt: Number(totalMarginBalanceUsdt.toFixed(2)),
+      coins,
+      btcSpotQty: Number(btcSpotQty.toFixed(6)),
+      btcSpotValueUsdt: Number(btcSpotValueUsdt.toFixed(2)),
+      collateralValueRatio,
+      usdtWalletBalance: Number(usdtWalletBalance.toFixed(2)),
+      usdtBorrowBalance: Number(usdtBorrowBalance.toFixed(2)),
+      estimatedBorrowAprPct,
       timestamp: Date.now(),
     };
   }
@@ -766,11 +1106,15 @@ export class BybitV5Client {
         topics.push(`tickers.${symbol}`);
         topics.push(`orderbook.1.${symbol}`);
         topics.push(`kline.240.${symbol}`);
+        topics.push(`kline.D.${symbol}`);
         if (symbol === 'BTCUSDT') {
           topics.push(`kline.720.${symbol}`);
         }
       }
-      ws.send(JSON.stringify({ op: 'subscribe', args: topics }));
+      // Bybit v5 caps subscribe args at 10 topics per message
+      for (let i = 0; i < topics.length; i += 10) {
+        ws.send(JSON.stringify({ op: 'subscribe', args: topics.slice(i, i + 10) }));
+      }
 
       this.publicPingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -793,11 +1137,21 @@ export class BybitV5Client {
           if (!sym) return;
           const lastPrice = Number(msg.data.lastPrice);
           const pcnt = Number(msg.data.price24hPcnt ?? 0) * 100;
+          const fundingRate = msg.data.fundingRate !== undefined ? Number(msg.data.fundingRate) : undefined;
+          const fundingIntervalHour =
+            msg.data.fundingIntervalHour !== undefined ? Number(msg.data.fundingIntervalHour) : undefined;
+          const turnover24h = msg.data.turnover24h !== undefined ? Number(msg.data.turnover24h) : undefined;
           if (Number.isFinite(lastPrice) && lastPrice > 0) {
             this.callbacks.onTicker({
               symbol: sym,
               lastPrice,
               price24hPcnt: Number.isFinite(pcnt) ? pcnt : 0,
+              fundingRate: fundingRate !== undefined && Number.isFinite(fundingRate) ? fundingRate : undefined,
+              fundingIntervalHour:
+                fundingIntervalHour !== undefined && Number.isFinite(fundingIntervalHour) && fundingIntervalHour > 0
+                  ? Math.round(fundingIntervalHour)
+                  : undefined,
+              turnover24h: turnover24h !== undefined && Number.isFinite(turnover24h) ? turnover24h : undefined,
               timestamp: Date.now(),
             });
           }
@@ -1018,11 +1372,34 @@ export class BybitV5Client {
             const totalEquity = Number(acct.totalEquity ?? 0);
             const availableBalance = Number(acct.totalAvailableBalance ?? 0);
             const marginBalance = Number(acct.totalMarginBalance ?? totalEquity);
+            const rawCoins = Array.isArray(acct.coin) ? (acct.coin as Array<Record<string, unknown>>) : [];
+            const coins: BybitCoinWalletBalance[] = rawCoins.map((c) => ({
+              coin: String(c.coin ?? ''),
+              walletBalance: Number(c.walletBalance ?? 0) || 0,
+              equity: Number(c.equity ?? 0) || 0,
+              borrowAmount: Math.max(0, Number(c.borrowAmount ?? 0) || 0),
+              usdValue: Number(c.usdValue ?? 0) || 0,
+              availableToWithdraw: Number(c.availableToWithdraw ?? 0) || 0,
+            }));
+            const usdtCoin = coins.find((c) => c.coin === 'USDT');
+            const btcCoin = coins.find((c) => c.coin === 'BTC');
+            const usdtWalletBalance = usdtCoin?.walletBalance ?? 0;
+            const usdtBorrowBalance = Math.max(
+              usdtCoin?.borrowAmount ?? 0,
+              usdtWalletBalance < 0 ? Math.abs(usdtWalletBalance) : 0
+            );
+            const btcSpotQty = Math.max(0, btcCoin?.walletBalance ?? 0);
+            const btcSpotValueUsdt = Math.max(0, btcCoin?.usdValue ?? 0);
             if (Number.isFinite(totalEquity) && totalEquity > 0) {
               this.privateListeners.onPrivateWallet?.({
                 totalEquityUsdt: Number(totalEquity.toFixed(2)),
                 availableBalanceUsdt: Number(availableBalance.toFixed(2)),
                 totalMarginBalanceUsdt: Number(marginBalance.toFixed(2)),
+                coins,
+                btcSpotQty: Number(btcSpotQty.toFixed(6)),
+                btcSpotValueUsdt: Number(btcSpotValueUsdt.toFixed(2)),
+                usdtWalletBalance: Number(usdtWalletBalance.toFixed(2)),
+                usdtBorrowBalance: Number(usdtBorrowBalance.toFixed(2)),
                 timestamp: now,
               });
             }

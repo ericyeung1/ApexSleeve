@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildD34St34Iso1PctExampleSpec,
+  buildIdlsV2FullNeutralExampleSpec,
   parseAndValidateStrategySpec,
 } from '../../../shared/schemas/strategySpec';
 import {
@@ -542,3 +543,158 @@ test('Strategy Lab: strict DB isolation (live tables remain empty), CSV validati
 
   db.close();
 });
+
+function makeDailyLabCandles(params: {
+  symbol: TradingSymbol;
+  closes: number[];
+  startTs?: number;
+}): Candle[] {
+  const tfMs = timeframeToMs('1D');
+  const startTs = params.startTs ?? Date.UTC(2025, 0, 1, 0, 0, 0);
+  return params.closes.map((close, idx) => {
+    const open = idx === 0 ? close : params.closes[idx - 1];
+    return {
+      symbol: params.symbol,
+      timeframe: '1D',
+      openTime: startTs + idx * tfMs,
+      closeTime: startTs + (idx + 1) * tfMs - 1,
+      open: Number(open.toFixed(4)),
+      high: Number((Math.max(open, close) * 1.005).toFixed(4)),
+      low: Number((Math.min(open, close) * 0.995).toFixed(4)),
+      close: Number(close.toFixed(4)),
+      volume: 15_000_000,
+      confirmed: true,
+    };
+  });
+}
+
+test('IDLS-v2 + 1xL BTC Spot parity backtest verifies LOSER_RET_24H, FIXED_NOTIONAL_PCT, TIME_STOP, FUNDING_EXIT, and Spot rebalance', async () => {
+  const startTs = Date.UTC(2025, 0, 1, 0, 0, 0);
+  const dayMs = timeframeToMs('1D');
+  const barCount = 105; // spans Jan -> Apr (3 monthly boundaries)
+
+  // BTCUSDT steadily drifts upward (+0.3%/day) so BTC 24h return >= 0% gate passes every day
+  const btcCloses = Array.from({ length: barCount }, (_, i) => 50000 * Math.pow(1.003, i));
+
+  // WIFUSDT (dynamic non-12-enum symbol): steady mild decline (-0.3%/day) so neither SL (+20%) nor TP (-25%) hits in 14d -> TIME_STOP
+  const wifCloses = Array.from({ length: barCount }, (_, i) => 100 * Math.pow(0.997, i));
+  // Make day 55 drop -6% so WIFUSDT is the worst 24h loser on day 55
+  for (let i = 55; i < barCount; i += 1) {
+    wifCloses[i] = wifCloses[54] * 0.94 * Math.pow(0.999, i - 55);
+  }
+
+  // SOLUSDT: declines gently (-0.4%/day) — will be hit with severe negative 24h funding on day 60 -> FUNDING_EXIT
+  const solCloses = Array.from({ length: barCount }, (_, i) => 200 * Math.pow(0.996, i));
+
+  // DOGEUSDT: declines gently (-0.2%/day) — will get 1h funding bleed <= -2.0% -> FUNDING_EXIT
+  const dogeCloses = Array.from({ length: barCount }, (_, i) => 10 * Math.pow(0.998, i));
+
+  const candlesBySymbol: Record<TradingSymbol, Candle[]> = {
+    BTCUSDT: makeDailyLabCandles({ symbol: 'BTCUSDT', closes: btcCloses, startTs }),
+    WIFUSDT: makeDailyLabCandles({ symbol: 'WIFUSDT', closes: wifCloses, startTs }),
+    SOLUSDT: makeDailyLabCandles({ symbol: 'SOLUSDT', closes: solCloses, startTs }),
+    DOGEUSDT: makeDailyLabCandles({ symbol: 'DOGEUSDT', closes: dogeCloses, startTs }),
+  };
+
+  // Funding series:
+  // - SOLUSDT: 3x 8h negative funding intervals on day 60 summing to -0.009 (< -0.0050 -> FUNDING_EXIT)
+  // - DOGEUSDT: 1h funding intervals on days 58-59 of -0.0012 each (48 * -0.12% = -5.76% <= -2.0% -> FUNDING_EXIT)
+  const fundingBySymbol: Record<TradingSymbol, LabFundingRate[]> = {
+    WIFUSDT: Array.from({ length: barCount }, (_, i) => ({
+      symbol: 'WIFUSDT',
+      fundingTime: startTs + i * dayMs + 8 * 3600 * 1000,
+      fundingRate: 0.0001,
+    })),
+    SOLUSDT: [
+      ...Array.from({ length: barCount }, (_, i) => ({
+        symbol: 'SOLUSDT',
+        fundingTime: startTs + i * dayMs + 8 * 3600 * 1000,
+        fundingRate: 0.0001,
+      })),
+      // Severe negative funding burst on bar 60
+      { symbol: 'SOLUSDT', fundingTime: startTs + 60 * dayMs + 1 * 3600 * 1000, fundingRate: -0.003 },
+      { symbol: 'SOLUSDT', fundingTime: startTs + 60 * dayMs + 9 * 3600 * 1000, fundingRate: -0.003 },
+      { symbol: 'SOLUSDT', fundingTime: startTs + 60 * dayMs + 17 * 3600 * 1000, fundingRate: -0.003 },
+    ],
+    DOGEUSDT: [
+      // 1h funding cadence on days 58-60 bleeding -0.0007 per hour (-1.68%/day -> crosses -2.0% cumulative bleed quickly)
+      ...Array.from({ length: 48 }, (_, h) => ({
+        symbol: 'DOGEUSDT',
+        fundingTime: startTs + 58 * dayMs + h * 3600 * 1000,
+        fundingRate: -0.0007,
+      })),
+    ],
+  };
+
+  const baseSpec = buildIdlsV2FullNeutralExampleSpec();
+  const customSpec = {
+    ...baseSpec,
+    universe: {
+      ...baseSpec.universe,
+      symbolMode: 'FIXED' as const,
+      symbols: ['WIFUSDT', 'SOLUSDT', 'DOGEUSDT'],
+      maxConcurrentPositions: 3,
+    },
+  };
+
+  const config = makeBaseConfig({
+    name: 'IDLS-v2 + 1xL BTC Parity Test',
+    sourceType: 'CUSTOM_SPEC',
+    preset: null,
+    timeframe: '1D',
+    symbols: ['WIFUSDT', 'SOLUSDT', 'DOGEUSDT'],
+    benchmarkSymbol: 'BTCUSDT',
+    initialEquity: 100000,
+    feeBpsTaker: 5.5,
+    feeBpsMaker: 2.0,
+    slippageBps: 0,
+    includeFunding: true,
+  });
+
+  const result = await runIsolatedLabBacktest({
+    runId: 'run-idls-v2-parity',
+    config,
+    customSpec,
+    candlesBySymbol,
+    fundingBySymbol,
+  });
+
+  assert.equal(result.status, 'COMPLETED');
+  assert.ok(result.trades.length >= 3, `Expected >= 3 IDLS-v2 trades, got ${result.trades.length}`);
+
+  // All entries must be SHORT-only
+  assert.ok(result.trades.every((t) => t.side === 'SHORT'));
+
+  // Dynamic non-12-enum symbol WIFUSDT must have traded and exited via TIME_STOP
+  const wifTrades = result.trades.filter((t) => t.symbol === 'WIFUSDT');
+  assert.ok(wifTrades.length >= 1, 'Expected WIFUSDT dynamic symbol to trade');
+  assert.ok(
+    wifTrades.some((t) => t.exitReason === 'TIME_STOP'),
+    `Expected WIFUSDT TIME_STOP exit, saw: ${wifTrades.map((t) => t.exitReason).join(', ')}`
+  );
+
+  // FIXED_NOTIONAL_PCT sizing (10% of ~$100k+ total equity, NOT 1/3 sleeve)
+  const firstWifNotional = wifTrades[0].qty * wifTrades[0].entryPrice;
+  assert.ok(
+    firstWifNotional >= 8000 && firstWifNotional <= 16000,
+    `Expected ~10% total-equity slot notional, got $${firstWifNotional.toFixed(2)}`
+  );
+
+  // FUNDING_EXIT must fire on SOLUSDT or DOGEUSDT due to extreme negative funding
+  const fundingExits = result.trades.filter((t) => t.exitReason === 'FUNDING_EXIT');
+  assert.ok(
+    fundingExits.length >= 1,
+    `Expected at least 1 FUNDING_EXIT trade, got reasons: ${result.trades.map((t) => `${t.symbol}:${t.exitReason}`).join(', ')}`
+  );
+
+  // Spot BTC collateral overlay must have held BTC and executed monthly rebalances
+  assert.ok(
+    (result.metrics.spotBtcQtyFinal ?? 0) > 0,
+    `Expected positive final Spot BTC qty, got ${String(result.metrics.spotBtcQtyFinal)}`
+  );
+  assert.ok(
+    (result.metrics.spotCollateralRebalances ?? 0) >= 1,
+    `Expected >= 1 monthly Spot BTC rebalance, got ${String(result.metrics.spotCollateralRebalances)}`
+  );
+});
+
