@@ -314,6 +314,8 @@ export const StrategyFiltersSchema = z
     minFunding24hForceExit: z.number().finite().min(-0.5).max(0.5).nullable().optional(),
     /** Cumulative position funding bleed % threshold (e.g. -2.0 for -2.0%) that triggers auto-exit when fundingIntervalHour == 1 */
     funding1hBleedExitPct: z.number().finite().min(-50).max(0).nullable().optional(),
+    /** Whether STOP_LOSS / TAKE_PROFIT triggers directional re-entry lockout until signal resets (default true) */
+    reentryLockoutAfterStop: z.boolean().optional(),
   })
   .strict();
 export type StrategyFilters = z.infer<typeof StrategyFiltersSchema>;
@@ -356,9 +358,40 @@ export const SpotCollateralOverlaySchema = z
       .default('BTCUSDT'),
     targetWeight: z.number().finite().min(0).max(1).default(1.0),
     rebalanceFreq: SpotCollateralRebalanceFreqSchema.default('MONTHLY'),
+    /** Annualized borrow APR (%) applied to negative USDT cash debt (default 8% in Strategy Lab) */
+    usdtBorrowAprPct: z.number().finite().min(0).max(100).optional(),
+    /** Collateral haircut (%) applied to Spot BTC margin value for UTA checks (default 0% in Strategy Lab) */
+    btcHaircutPct: z.number().finite().min(0).max(50).optional(),
+    /** Spot rebalance fee in bps (defaults to Strategy Lab taker fee when omitted) */
+    spotFeeBps: z.number().finite().min(0).max(200).optional(),
   })
   .strict();
 export type SpotCollateralOverlay = z.infer<typeof SpotCollateralOverlaySchema>;
+
+export const BacktestDefaultsSchema = z
+  .object({
+    startDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'startDate must be YYYY-MM-DD')
+      .nullable()
+      .optional(),
+    endDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'endDate must be YYYY-MM-DD')
+      .nullable()
+      .optional(),
+    initialEquityUsdt: z.number().finite().min(100).max(1e9).optional(),
+    feeBpsMaker: z.number().finite().min(0).max(200).optional(),
+    feeBpsTaker: z.number().finite().min(0).max(200).optional(),
+    slippageBps: z.number().finite().min(0).max(500).optional(),
+    stopLossSlippageBps: z.number().finite().min(0).max(500).optional(),
+    includeFunding: z.boolean().optional(),
+    exitFillTiming: z.enum(['NEXT_BAR_OPEN', 'SAME_BAR_CLOSE']).optional(),
+  })
+  .strict();
+export type BacktestDefaults = z.infer<typeof BacktestDefaultsSchema>;
 
 export const StrategyRiskSchema = z
   .object({
@@ -410,6 +443,7 @@ export const StrategySpecSchema = z
     rules: StrategyRulesSchema,
     risk: StrategyRiskSchema,
     spotCollateralOverlay: SpotCollateralOverlaySchema.optional(),
+    backtestDefaults: BacktestDefaultsSchema.optional(),
   })
   .strict();
 export type StrategySpec = z.infer<typeof StrategySpecSchema>;
@@ -894,6 +928,7 @@ export function buildIdlsV2FullNeutralExampleSpec(): StrategySpec {
         minFunding24hSkipEntry: -0.0025,
         minFunding24hForceExit: -0.005,
         funding1hBleedExitPct: -2.0,
+        reentryLockoutAfterStop: false,
       },
     },
     risk: {
@@ -929,6 +964,20 @@ export function buildIdlsV2FullNeutralExampleSpec(): StrategySpec {
       symbol: 'BTCUSDT',
       targetWeight: 1.0,
       rebalanceFreq: 'MONTHLY',
+      usdtBorrowAprPct: 12.0,
+      btcHaircutPct: 5.0,
+      spotFeeBps: 10.0,
+    },
+    backtestDefaults: {
+      startDate: '2020-11-05',
+      endDate: '2026-12-23',
+      initialEquityUsdt: 10000,
+      feeBpsMaker: 2.0,
+      feeBpsTaker: 10.5,
+      slippageBps: 0.0,
+      stopLossSlippageBps: 50.0,
+      includeFunding: true,
+      exitFillTiming: 'SAME_BAR_CLOSE',
     },
   };
 }
@@ -1052,6 +1101,7 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
               minFunding24hSkipEntry: { type: ['number', 'null'], minimum: -0.5, maximum: 0.5 },
               minFunding24hForceExit: { type: ['number', 'null'], minimum: -0.5, maximum: 0.5 },
               funding1hBleedExitPct: { type: ['number', 'null'], minimum: -50, maximum: 0 },
+              reentryLockoutAfterStop: { type: 'boolean' },
             },
           },
         },
@@ -1117,6 +1167,24 @@ export function getStrategySpecJsonSchema(): Record<string, unknown> {
           symbol: { type: 'string', pattern: '^[A-Z0-9]{2,20}USDT$' },
           targetWeight: { type: 'number', minimum: 0, maximum: 1 },
           rebalanceFreq: { enum: ['MONTHLY', 'QUARTERLY', 'NONE'] },
+          usdtBorrowAprPct: { type: 'number', minimum: 0, maximum: 100 },
+          btcHaircutPct: { type: 'number', minimum: 0, maximum: 50 },
+          spotFeeBps: { type: 'number', minimum: 0, maximum: 200 },
+        },
+      },
+      backtestDefaults: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          startDate: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          endDate: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          initialEquityUsdt: { type: 'number', minimum: 100, maximum: 1e9 },
+          feeBpsMaker: { type: 'number', minimum: 0, maximum: 200 },
+          feeBpsTaker: { type: 'number', minimum: 0, maximum: 200 },
+          slippageBps: { type: 'number', minimum: 0, maximum: 500 },
+          stopLossSlippageBps: { type: 'number', minimum: 0, maximum: 500 },
+          includeFunding: { type: 'boolean' },
+          exitFillTiming: { enum: ['NEXT_BAR_OPEN', 'SAME_BAR_CLOSE'] },
         },
       },
     },

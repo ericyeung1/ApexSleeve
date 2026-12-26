@@ -59,6 +59,9 @@ export function collectPhase2Notices(spec: StrategySpec): {
   } else {
     const cap = Math.min(spec.universe.topN ?? 10, SUPPORTED_TRADING_SYMBOLS.length);
     supportedSymbols = SUPPORTED_TRADING_SYMBOLS.slice(0, cap) as TradingSymbol[];
+    notices.push(
+      `DYNAMIC_TOP_N (rankBy=${spec.universe.rankBy}, topN=${spec.universe.topN ?? 10}): validate/preview seeds the ${supportedSymbols.length} default tracked pairs before the exchange-wide Bybit scanner refreshes on activation and benchmark close.`
+    );
   }
 
   if (spec.risk.pyramiding.enabled) {

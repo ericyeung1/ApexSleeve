@@ -171,11 +171,111 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const applySpecToComposer = useCallback((rawSpec: unknown) => {
+    if (!rawSpec || typeof rawSpec !== 'object') return;
+    const s = rawSpec as {
+      name?: string;
+      universe?: {
+        timeframe?: Timeframe;
+        maxConcurrentPositions?: number;
+        benchmarkSymbol?: TradingSymbol;
+      };
+      rules?: {
+        filters?: { cooldownBarsAfterStop?: number };
+      };
+      risk?: {
+        riskPerTradePct?: number;
+        maxLeverage?: number;
+        maxGrossLeverageCap?: number;
+        slAtrMultiplier?: number;
+        slMinPct?: number;
+        slMaxPct?: number;
+        tpRMultiple?: number | null;
+        trailingStop?: 'NONE' | 'ATR' | 'SUPERTREND';
+        marginMode?: 'CROSS' | 'ISOLATED';
+        isolatedMarginCapPct?: number | null;
+        orderMode?: OrderMode;
+      };
+      backtestDefaults?: {
+        startDate?: string | null;
+        endDate?: string | null;
+        initialEquityUsdt?: number;
+        feeBpsMaker?: number;
+        feeBpsTaker?: number;
+        slippageBps?: number;
+        includeFunding?: boolean;
+      };
+    };
+    if (s.name) setRunName(s.name);
+    if (s.universe?.timeframe) setTimeframe(s.universe.timeframe);
+    if (s.universe?.benchmarkSymbol) setBenchmarkSymbol(s.universe.benchmarkSymbol);
+    if (typeof s.universe?.maxConcurrentPositions === 'number') {
+      setMaxConcurrentPositions(s.universe.maxConcurrentPositions);
+    }
+    if (typeof s.rules?.filters?.cooldownBarsAfterStop === 'number') {
+      setCooldownBars(s.rules.filters.cooldownBarsAfterStop);
+    }
+    if (s.risk) {
+      if (typeof s.risk.riskPerTradePct === 'number') setRiskPerTradePct(s.risk.riskPerTradePct);
+      if (typeof s.risk.maxLeverage === 'number') setMaxLeverage(s.risk.maxLeverage);
+      if (typeof s.risk.maxGrossLeverageCap === 'number') setMaxGrossLeverageCap(s.risk.maxGrossLeverageCap);
+      if (typeof s.risk.slAtrMultiplier === 'number') setSlAtrMultiplier(s.risk.slAtrMultiplier);
+      if (typeof s.risk.slMinPct === 'number') setSlMinDistancePct(s.risk.slMinPct);
+      if (typeof s.risk.slMaxPct === 'number') setSlMaxDistancePct(s.risk.slMaxPct);
+      if ('tpRMultiple' in s.risk) {
+        setTpRMultipleStr(
+          s.risk.tpRMultiple === null || s.risk.tpRMultiple === undefined
+            ? ''
+            : String(s.risk.tpRMultiple)
+        );
+      }
+      if (s.risk.trailingStop) setUseTrailingAtrStop(s.risk.trailingStop === 'ATR');
+      if (s.risk.marginMode === 'CROSS') {
+        setIsolatedCapStr('');
+      } else if (s.risk.isolatedMarginCapPct !== null && s.risk.isolatedMarginCapPct !== undefined) {
+        setIsolatedCapStr(String(s.risk.isolatedMarginCapPct));
+      }
+      if (s.risk.orderMode) setOrderMode(s.risk.orderMode);
+    }
+    if (s.backtestDefaults) {
+      const bd = s.backtestDefaults;
+      if (bd.startDate !== undefined) setRunStartDate(bd.startDate ?? '');
+      if (bd.endDate !== undefined) setRunEndDate(bd.endDate ?? '');
+      if (typeof bd.initialEquityUsdt === 'number') setInitialEquity(bd.initialEquityUsdt);
+      if (typeof bd.feeBpsMaker === 'number') setFeeBpsMaker(bd.feeBpsMaker);
+      if (typeof bd.feeBpsTaker === 'number') setFeeBpsTaker(bd.feeBpsTaker);
+      if (typeof bd.slippageBps === 'number') setSlippageBps(bd.slippageBps);
+      if (typeof bd.includeFunding === 'boolean') setIncludeFunding(bd.includeFunding);
+    }
+  }, []);
+
   useEffect(() => {
     if (!selectedStrategyId && customStrategies.length > 0) {
       setSelectedStrategyId(customStrategies[0].id);
     }
   }, [customStrategies, selectedStrategyId]);
+
+  useEffect(() => {
+    if (sourceType !== 'CUSTOM_SPEC' || customSourceMode !== 'SAVED' || !selectedStrategyId) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/strategies/${encodeURIComponent(selectedStrategyId)}`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { spec?: unknown };
+        if (!cancelled && data.spec) {
+          applySpecToComposer(data.spec);
+        }
+      } catch {
+        // Ignore transient fetch errors; user can still edit fields manually
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceType, customSourceMode, selectedStrategyId, applySpecToComposer]);
 
   const fetchDatasets = useCallback(async () => {
     try {
@@ -423,12 +523,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       const data = (await res.json()) as { spec: unknown };
       setInlineSpecJson(JSON.stringify(data.spec, null, 2));
       setCustomSourceMode('INLINE');
-      if (template === 'idls-v2') {
-        setTimeframe('1D');
-        setRunName('IDLS-v2 + 1xL BTC Spot Full Neutral');
-        setMaxConcurrentPositions(10);
-        setIsolatedCapStr('');
-      }
+      applySpecToComposer(data.spec);
     } catch {
       setFeedback({ type: 'err', text: 'Failed to load example strategy spec.' });
     }
@@ -440,6 +535,11 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     const text = await file.text();
     setInlineSpecJson(text);
     setCustomSourceMode('INLINE');
+    try {
+      applySpecToComposer(JSON.parse(text));
+    } catch {
+      // Leave composer values unchanged if uploaded JSON is malformed
+    }
     e.target.value = '';
   };
 

@@ -840,11 +840,59 @@ export class PortfolioService {
    * Called strictly when a confirmed closed candle arrives for (symbol, timeframe).
    */
   public async onConfirmedClosedCandle(candle: Candle): Promise<void> {
+    // Refresh DYNAMIC_TOP_N universe & Spot BTC rebalance on benchmark close BEFORE sleeve checks
+    // (benchmarkSymbol e.g. BTCUSDT may not itself be inside the scanned Top-N loser sleeves!)
+    let isBenchmarkClose = false;
+    if (this.activeCompiledSpec) {
+      const spec = this.activeCompiledSpec.spec;
+      const benchmarkSym = spec.universe.benchmarkSymbol || 'BTCUSDT';
+      isBenchmarkClose =
+        candle.symbol === benchmarkSym && candle.timeframe === spec.universe.timeframe;
+      if (isBenchmarkClose && spec.universe.symbolMode === 'DYNAMIC_TOP_N') {
+        try {
+          await this.refreshDynamicScannerUniverse(spec);
+        } catch (err) {
+          this.log(
+            'WARN',
+            'DynamicScanner',
+            `Scheduled scanner refresh failed on ${candle.symbol} close: ${err instanceof Error ? err.message : 'unknown'}`
+          );
+        }
+      }
+    }
+
     const sleeves = this.execRepo
       .getSleeves()
       .filter((s) => s.symbol === candle.symbol && s.timeframe === candle.timeframe);
 
-    if (sleeves.length === 0) return;
+    if (sleeves.length === 0) {
+      if (isBenchmarkClose && this.activeCompiledSpec) {
+        const spec = this.activeCompiledSpec.spec;
+        if (
+          spec.spotCollateralOverlay?.enabled &&
+          isSpotRebalanceDue(
+            this.lastSpotRebalanceAt ?? 0,
+            candle.closeTime,
+            spec.spotCollateralOverlay.rebalanceFreq
+          )
+        ) {
+          this.lastSpotRebalanceAt = candle.closeTime;
+          void this.executionService
+            .rebalanceSpotCollateral(spec.spotCollateralOverlay, candle.close)
+            .catch((err) => {
+              this.log(
+                'WARN',
+                'SpotCollateral',
+                `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
+              );
+            });
+        }
+        this.checkAndUpdateDrawdownBreaker();
+        this.recordEquitySnapshot();
+        this.onStateChanged?.();
+      }
+      return;
+    }
 
     const candles = this.marketData.getCandles(candle.symbol, candle.timeframe, 280);
     const series = computeSeriesIndicators(candles);
@@ -1050,16 +1098,9 @@ export class PortfolioService {
       }
     }
 
-    // Trigger dynamic scanner refresh & Spot BTC collateral rebalance on benchmark 1D close
-    if (
-      this.activeCompiledSpec &&
-      candle.symbol === (this.activeCompiledSpec.spec.universe.benchmarkSymbol || 'BTCUSDT') &&
-      candle.timeframe === this.activeCompiledSpec.spec.universe.timeframe
-    ) {
+    // Trigger Spot BTC collateral rebalance on benchmark close (scanner already refreshed above)
+    if (isBenchmarkClose && this.activeCompiledSpec) {
       const spec = this.activeCompiledSpec.spec;
-      if (spec.universe.symbolMode === 'DYNAMIC_TOP_N') {
-        void this.refreshDynamicScannerUniverse(spec).catch(() => {});
-      }
       if (
         spec.spotCollateralOverlay?.enabled &&
         isSpotRebalanceDue(

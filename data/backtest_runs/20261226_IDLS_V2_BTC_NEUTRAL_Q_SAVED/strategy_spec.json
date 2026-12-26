@@ -1,0 +1,149 @@
+{
+  "schemaVersion": "apexsleeve.strategy.v1",
+  "id": "idls-v2-1xl-btc-neutral-q-v1",
+  "name": "IDLS-v2 + 1xL BTC Spot Full Neutral (Quarterly)",
+  "description": "Exchange-wide 1D UTC short-only cross-sectional loser strategy (top 10 worst 24h losers, EMA20 < EMA50, BTC 24h return >= 0%) with 10% equal fixed-notional slots, +20% Mark SL, -25% limit TP (1.25R), 14-day TIME_STOP, signed trailing-24h funding protection, and 1xL Spot BTC collateral overlay rebalanced quarterly.",
+  "author": "ApexSleeve Quant",
+  "createdAt": "2026-12-26T00:00:00.000Z",
+  "tags": [
+    "idls-v2",
+    "short-only",
+    "cross-sectional",
+    "btc-collateral",
+    "quarterly",
+    "1D"
+  ],
+  "backtestRef": {
+    "runId": "20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED",
+    "cagr": 159.21,
+    "sharpe": 1.87,
+    "maxDrawdownPct": 42.88,
+    "winRatePct": 55.2,
+    "profitFactor": 1.29,
+    "worstTradePct": -3.44
+  },
+  "universe": {
+    "timeframe": "1D",
+    "symbolMode": "DYNAMIC_TOP_N",
+    "symbols": [],
+    "benchmarkSymbol": "BTCUSDT",
+    "topN": 10,
+    "minDailyQuoteVolumeUsdt": 10000000,
+    "minListingAgeDays": 5,
+    "maxSpreadBps": 10,
+    "excludeTradFi": true,
+    "minHistoryBars": 60,
+    "maxConcurrentPositions": 10,
+    "rankBy": "LOSER_RET_24H"
+  },
+  "indicators": {
+    "ema20": {
+      "type": "EMA",
+      "period": 20,
+      "source": "self",
+      "field": "close"
+    },
+    "ema50": {
+      "type": "EMA",
+      "period": 50,
+      "source": "self",
+      "field": "close"
+    },
+    "btcRet24h": {
+      "type": "ROC",
+      "period": 1,
+      "source": "btc"
+    }
+  },
+  "rules": {
+    "regimeGate": {
+      "long": null,
+      "short": {
+        "op": "gte",
+        "left": {
+          "kind": "indicator",
+          "name": "btcRet24h"
+        },
+        "right": {
+          "kind": "const",
+          "value": 0
+        }
+      }
+    },
+    "entry": {
+      "long": null,
+      "short": {
+        "op": "lt",
+        "left": {
+          "kind": "indicator",
+          "name": "ema20"
+        },
+        "right": {
+          "kind": "indicator",
+          "name": "ema50"
+        }
+      }
+    },
+    "exit": {
+      "long": null,
+      "short": null
+    },
+    "filters": {
+      "maxAtrPct": null,
+      "fundingCap8h": null,
+      "cooldownBarsAfterStop": 0,
+      "minFunding24hSkipEntry": -0.0025,
+      "minFunding24hForceExit": -0.005,
+      "funding1hBleedExitPct": -2.0,
+      "reentryLockoutAfterStop": false
+    }
+  },
+  "risk": {
+    "sizingMode": "FIXED_NOTIONAL_PCT",
+    "slotNotionalPct": 10,
+    "riskPerTradePct": 2.0,
+    "maxLeverage": 5,
+    "maxGrossLeverageCap": 2,
+    "slMode": "FIXED_PCT",
+    "slFixedPct": 20,
+    "slAtrMultiplier": 2.0,
+    "slMinPct": 1.5,
+    "slMaxPct": 30,
+    "tpRMultiple": 1.25,
+    "trailingStop": "NONE",
+    "maxHoldBars": 14,
+    "pyramiding": {
+      "enabled": false,
+      "maxUnits": 1,
+      "stepR": 1.0,
+      "unitRiskSchedulePct": [],
+      "ratchetToPrevUnitEntry": false,
+      "combinedPlannedSlCapPct": null
+    },
+    "marginMode": "CROSS",
+    "isolatedMarginCapPct": null,
+    "orderMode": "MARKET",
+    "maxDailyDrawdownPct": 40,
+    "disableDrawdownAutoFlatten": true
+  },
+  "spotCollateralOverlay": {
+    "enabled": true,
+    "symbol": "BTCUSDT",
+    "targetWeight": 1.0,
+    "rebalanceFreq": "QUARTERLY",
+    "usdtBorrowAprPct": 12.0,
+    "btcHaircutPct": 5.0,
+    "spotFeeBps": 10.0
+  },
+  "backtestDefaults": {
+    "startDate": "2020-11-05",
+    "endDate": "2026-12-23",
+    "initialEquityUsdt": 10000,
+    "feeBpsMaker": 2.0,
+    "feeBpsTaker": 10.5,
+    "slippageBps": 0.0,
+    "stopLossSlippageBps": 50.0,
+    "includeFunding": true,
+    "exitFillTiming": "SAME_BAR_CLOSE"
+  }
+}

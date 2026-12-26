@@ -639,6 +639,15 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   const effectiveCooldownBars = compiledCustom
     ? Math.max(config.cooldownBars, compiledCustom.spec.rules.filters.cooldownBarsAfterStop)
     : config.cooldownBars;
+  const effectiveReentryLockout = compiledCustom
+    ? (compiledCustom.spec.rules.filters.reentryLockoutAfterStop ?? true)
+    : true;
+  const effectiveSlSlipFrac =
+    compiledCustom?.spec.backtestDefaults?.stopLossSlippageBps !== undefined
+      ? compiledCustom.spec.backtestDefaults.stopLossSlippageBps / 10_000
+      : config.slippageBps / 10_000;
+  const effectiveExitFillTiming =
+    compiledCustom?.spec.backtestDefaults?.exitFillTiming ?? 'NEXT_BAR_OPEN';
   const spotOverlay =
     compiledCustom?.spec.spotCollateralOverlay?.enabled
       ? compiledCustom.spec.spotCollateralOverlay
@@ -779,7 +788,11 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
   let spotCollateralRebalances = 0;
   let usdtBorrowInterestUsdt = 0;
   let lastSpotRebalanceTs: number | null = timeline[0];
-  const SPOT_BORROW_APR = 0.08; // Conservative 8% APR on negative USDT borrow balance
+  const SPOT_BORROW_APR =
+    spotOverlay?.usdtBorrowAprPct !== undefined
+      ? spotOverlay.usdtBorrowAprPct / 100
+      : 0.08; // Conservative 8% APR default on negative USDT borrow balance
+  const effectiveSpotFeeBps = spotOverlay?.spotFeeBps ?? config.feeBpsTaker;
 
   if (spotOverlay) {
     const initBtcPrice = getSpotOverlayPrice(timeline[0], 'open');
@@ -930,9 +943,10 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
 
     const mappedLockoutReason = finalReason === 'ISO_LIQ' ? 'STOP_LOSS' : finalReason;
     if (
-      mappedLockoutReason === 'STOP_LOSS' ||
-      mappedLockoutReason === 'TAKE_PROFIT' ||
-      mappedLockoutReason === 'TRAILING_STOP'
+      effectiveReentryLockout &&
+      (mappedLockoutReason === 'STOP_LOSS' ||
+        mappedLockoutReason === 'TAKE_PROFIT' ||
+        mappedLockoutReason === 'TRAILING_STOP')
     ) {
       if (shouldTriggerLockout(mappedLockoutReason)) {
         lockoutBySleeve.set(pos.sleeveId, pos.side);
@@ -1018,7 +1032,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
           btcPrice: btcOpen,
           usdtCashBalance,
           targetWeight: spotOverlay.targetWeight,
-          spotFeeBps: config.feeBpsTaker,
+          spotFeeBps: effectiveSpotFeeBps,
         });
         if (plan.action !== 'HOLD') {
           spotBtcQty = plan.newSpotBtcQty;
@@ -1236,7 +1250,9 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
               ? candle.open
               : effectiveStop;
         const slippedFill =
-          pos.side === 'LONG' ? baseFill * (1 - slipFrac) : baseFill * (1 + slipFrac);
+          pos.side === 'LONG'
+            ? baseFill * (1 - effectiveSlSlipFrac)
+            : baseFill * (1 + effectiveSlSlipFrac);
         closePosition(
           pos,
           slippedFill,
@@ -1332,7 +1348,51 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
 
     // ------------------------------------------------------------------
     // Step D: Evaluate signals on confirmed closed bar[t] -> queue for bar[t+1].open
+    // (For DYNAMIC_TOP_N + LOSER_RET_24H, restrict entries to the topN worst 24h losers
+    //  among symbols passing minDailyQuoteVolumeUsdt and minListingAgeDays on bar[t].)
     // ------------------------------------------------------------------
+    let allowedTopLoserSymbols: Set<TradingSymbol> | null = null;
+    if (
+      compiledCustom &&
+      compiledCustom.spec.universe.symbolMode === 'DYNAMIC_TOP_N' &&
+      compiledCustom.spec.universe.rankBy === 'LOSER_RET_24H' &&
+      compiledCustom.spec.universe.topN !== null &&
+      compiledCustom.spec.universe.topN !== undefined &&
+      compiledCustom.spec.universe.topN > 0
+    ) {
+      const minQv = compiledCustom.spec.universe.minDailyQuoteVolumeUsdt ?? 0;
+      const minAgeMs = (compiledCustom.spec.universe.minListingAgeDays ?? 0) * 24 * 60 * 60 * 1000;
+      const barsPer24h =
+        config.timeframe === '1D'
+          ? 1
+          : config.timeframe === '12H'
+            ? 2
+            : config.timeframe === '4H'
+              ? 6
+              : config.timeframe === '2H'
+                ? 12
+                : 24;
+      const ranked: Array<{ symbol: TradingSymbol; ret24h: number }> = [];
+      for (const sleeve of sleeveDefs) {
+        const sIdx = openTimeToIdxBySymbol.get(sleeve.symbol)?.get(barOpenTime);
+        if (sIdx === undefined || sIdx < barsPer24h) continue;
+        const series = closedBySymbol.get(sleeve.symbol)!;
+        const curBar = series[sIdx];
+        const prevBar = series[sIdx - barsPer24h];
+        if (!prevBar || prevBar.close <= 0 || curBar.close <= 0) continue;
+        if (minAgeMs > 0 && curBar.openTime - series[0].openTime < minAgeMs) continue;
+        if (minQv > 0 && curBar.volume * curBar.close < minQv) continue;
+        const ret24h = (curBar.close - prevBar.close) / prevBar.close;
+        if (Number.isFinite(ret24h)) {
+          ranked.push({ symbol: sleeve.symbol, ret24h });
+        }
+      }
+      ranked.sort((a, b) => a.ret24h - b.ret24h);
+      allowedTopLoserSymbols = new Set(
+        ranked.slice(0, compiledCustom.spec.universe.topN).map((r) => r.symbol)
+      );
+    }
+
     for (const sleeve of sleeveDefs) {
       const idx = openTimeToIdxBySymbol.get(sleeve.symbol)?.get(barOpenTime);
       if (idx === undefined) continue;
@@ -1394,6 +1454,33 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
         lockoutBySleeve.set(sleeve.sleeveId, evalRes.nextLockoutDirection);
 
         if (evalRes.action !== 'HOLD') {
+          if (
+            evalRes.action === 'EXIT_TO_FLAT' &&
+            effectiveExitFillTiming === 'SAME_BAR_CLOSE' &&
+            currentPos
+          ) {
+            const closeBar = closedBySymbol.get(sleeve.symbol)![idx];
+            const exitPrice =
+              currentPos.side === 'LONG'
+                ? closeBar.close * (1 - slipFrac)
+                : closeBar.close * (1 + slipFrac);
+            closePosition(
+              currentPos,
+              exitPrice,
+              closeBar.closeTime,
+              evalRes.exitReason ?? 'SIGNAL_EXIT',
+              false,
+              idx
+            );
+            continue;
+          }
+          if (
+            evalRes.action !== 'EXIT_TO_FLAT' &&
+            allowedTopLoserSymbols !== null &&
+            !allowedTopLoserSymbols.has(sleeve.symbol)
+          ) {
+            continue;
+          }
           const snap = indicatorsBySymbol.get(sleeve.symbol)?.[idx];
           const atr14 =
             snap?.atr14 ??
