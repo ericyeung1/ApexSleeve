@@ -82,6 +82,15 @@ function buildSleeveSpecs(
   const specs: Array<{ id: string; symbol: TradingSymbol; engine: EngineType; timeframe: Timeframe }> = [];
   for (const symbol of uniqueSymbols) {
     const tf: Timeframe = symbol === 'BTCUSDT' ? btcTimeframe : '4H';
+    if (preset === 'D34_ST34_ISO1Pct') {
+      specs.push({
+        id: `${symbol}_D34ST34`,
+        symbol,
+        engine: 'DONCHIAN_SUPERTREND',
+        timeframe: tf,
+      });
+      continue;
+    }
     specs.push({
       id: `${symbol}_KELTNER`,
       symbol,
@@ -372,11 +381,22 @@ export function runMultiSleeveBacktest(
         );
       }
 
+      const btcKey = `BTCUSDT:${params.btcTimeframeOverride}`;
+      const btcBarIdx = candleIndexByKeyAndTime.get(btcKey)?.get(ts);
+      const btcSnap =
+        btcBarIdx !== undefined ? indicatorsByKey.get(btcKey)?.[btcBarIdx] : undefined;
+
       const decision = evaluateSleeveSignal(
         sleeve.engine,
         snapshot,
         sleeve.position?.side ?? null,
-        sleeve.lockoutDirection
+        sleeve.lockoutDirection,
+        sleeve.engine === 'DONCHIAN_SUPERTREND'
+          ? {
+              benchmarkClose: btcSnap?.close ?? null,
+              benchmarkEma200: btcSnap?.ema200 ?? null,
+            }
+          : undefined
       );
       sleeve.lockoutDirection = decision.nextLockoutDirection;
 

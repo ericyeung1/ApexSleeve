@@ -948,3 +948,182 @@ export const WsBroadcastMessageSchema = z.discriminatedUnion('type', [
   }),
 ]);
 export type WsBroadcastMessage = z.infer<typeof WsBroadcastMessageSchema>;
+
+// ============================================================================
+// Isolated Strategy Lab Schemas (v7)
+// ============================================================================
+
+export const LabDataSourceSchema = z.enum(['BYBIT_PUBLIC', 'CSV_IMPORT']);
+export type LabDataSource = z.infer<typeof LabDataSourceSchema>;
+
+export const LabRunSourceTypeSchema = z.enum(['PRESET', 'CUSTOM_SPEC']);
+export type LabRunSourceType = z.infer<typeof LabRunSourceTypeSchema>;
+
+export const LabRunStatusSchema = z.enum(['RUNNING', 'COMPLETED', 'CANCELLED', 'FAILED']);
+export type LabRunStatus = z.infer<typeof LabRunStatusSchema>;
+
+export const LabExitReasonSchema = z.enum([
+  'STOP_LOSS',
+  'ISO_LIQ',
+  'TAKE_PROFIT',
+  'TRAILING_STOP',
+  'SIGNAL_EXIT',
+  'END_OF_TEST',
+]);
+export type LabExitReason = z.infer<typeof LabExitReasonSchema>;
+
+export const LabRunConfigSchema = z.object({
+  name: z.string().trim().min(1).max(120).default('Strategy Lab Run'),
+  sourceType: LabRunSourceTypeSchema.default('PRESET'),
+  preset: PresetNameSchema.nullable().default('D34_ST34_ISO1Pct'),
+  strategyId: z.string().trim().max(80).nullable().default(null),
+  inlineSpecJson: z.string().max(256 * 1024).nullable().optional(),
+  symbols: z
+    .array(SymbolSchema)
+    .min(1)
+    .max(12)
+    .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
+  benchmarkSymbol: SymbolSchema.default('BTCUSDT'),
+  timeframe: TimeframeSchema.default('4H'),
+  startTs: z.coerce.number().int().positive().nullable().default(null),
+  endTs: z.coerce.number().int().positive().nullable().default(null),
+  initialEquity: z.coerce.number().min(500).max(100_000_000).default(25000),
+  feeBpsTaker: z.coerce.number().min(0).max(100).default(5.5),
+  feeBpsMaker: z.coerce.number().min(0).max(100).default(2.0),
+  slippageBps: z.coerce.number().min(0).max(100).default(2.0),
+  includeFunding: z.boolean().default(true),
+  isolatedMarginCapPct: z.coerce.number().min(0.1).max(100).nullable().default(1.0),
+  maxConcurrentPositions: z.coerce.number().int().min(1).max(32).default(4),
+  cooldownBars: z.coerce.number().int().min(0).max(100).default(6),
+  riskPerTradePct: z.coerce.number().min(0.1).max(25).default(1.0),
+  maxLeverage: z.coerce.number().min(1).max(25).default(5),
+  maxGrossLeverageCap: z.coerce.number().min(1).max(25).default(5),
+  slAtrMultiplier: z.coerce.number().min(0.25).max(15).default(2.5),
+  slMinDistancePct: z.coerce.number().min(0.1).max(50).default(1.5),
+  slMaxDistancePct: z.coerce.number().min(0.5).max(60).default(10.0),
+  tpRMultiple: z.coerce.number().min(0.5).max(50).nullable().default(null),
+  useTrailingAtrStop: z.boolean().default(false),
+  trailingAtrMultiplier: z.coerce.number().min(0.5).max(10).default(2.5),
+  orderMode: OrderModeSchema.default('POST_ONLY_LIMIT'),
+  enablePyramiding: z.boolean().optional().default(false),
+});
+export type LabRunConfig = z.infer<typeof LabRunConfigSchema>;
+
+export const LabRunMetricsSchema = z.object({
+  finalEquity: z.number(),
+  retPct: z.number(),
+  cagrPct: z.number(),
+  sharpe: z.number(),
+  sortino: z.number(),
+  maxDdPct: z.number(),
+  calmar: z.number(),
+  profitFactor: z.number(),
+  trades: z.number().int(),
+  winRate: z.number(),
+  avgWinPct: z.number(),
+  avgLossPct: z.number(),
+  worstTradePct: z.number(),
+  tradesOver1PctLoss: z.number().int(),
+  isoLiqCount: z.number().int(),
+  feesPaidPct: z.number(),
+  fundingPaidPct: z.number(),
+  yearlyRetPct: z.record(z.string(), z.number()),
+});
+export type LabRunMetrics = z.infer<typeof LabRunMetricsSchema>;
+
+export const LabTradeRecordSchema = z.object({
+  id: z.string(),
+  runId: z.string(),
+  symbol: SymbolSchema,
+  engine: EngineTypeSchema,
+  side: PositionSideSchema,
+  qty: z.number(),
+  entryPrice: z.number(),
+  exitPrice: z.number(),
+  entryTime: z.number().int(),
+  exitTime: z.number().int(),
+  stopLoss: z.number(),
+  exitReason: LabExitReasonSchema,
+  unitIndex: z.number().int(),
+  grossPnl: z.number(),
+  feesUsdt: z.number(),
+  fundingUsdt: z.number(),
+  netPnl: z.number(),
+  pnlPctEquity: z.number(),
+  rMultiple: z.number(),
+});
+export type LabTradeRecord = z.infer<typeof LabTradeRecordSchema>;
+
+export const LabDatasetCoverageSchema = z.object({
+  symbol: SymbolSchema,
+  timeframe: TimeframeSchema,
+  barCount: z.number().int(),
+  minOpenTime: z.number().int().nullable(),
+  maxOpenTime: z.number().int().nullable(),
+  sources: z.array(LabDataSourceSchema),
+  fundingCount: z.number().int(),
+  fundingMinTime: z.number().int().nullable(),
+  fundingMaxTime: z.number().int().nullable(),
+});
+export type LabDatasetCoverage = z.infer<typeof LabDatasetCoverageSchema>;
+
+export const LabRunSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  strategyId: z.string().nullable(),
+  sourceType: LabRunSourceTypeSchema,
+  preset: PresetNameSchema.nullable(),
+  timeframe: TimeframeSchema,
+  status: LabRunStatusSchema,
+  config: LabRunConfigSchema,
+  metrics: LabRunMetricsSchema.nullable(),
+  errorText: z.string().nullable(),
+  promotedStrategyId: z.string().nullable(),
+  deployedAccountId: z.string().nullable(),
+  deployedAt: z.number().int().nullable(),
+  createdAt: z.number().int(),
+  completedAt: z.number().int().nullable(),
+});
+export type LabRunSummary = z.infer<typeof LabRunSummarySchema>;
+
+export const LabRunDetailSchema = LabRunSummarySchema.extend({
+  strategySpecJson: z.string().nullable(),
+  equityCurve: z.array(BacktestEquityPointSchema),
+  trades: z.array(LabTradeRecordSchema),
+  totalTradesCount: z.number().int(),
+  tradesPage: z.number().int(),
+  tradesPageSize: z.number().int(),
+});
+export type LabRunDetail = z.infer<typeof LabRunDetailSchema>;
+
+export const LabSyncDatasetsInputSchema = z.object({
+  symbols: z
+    .array(SymbolSchema)
+    .min(1)
+    .max(12)
+    .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
+  timeframe: TimeframeSchema.default('4H'),
+  startTs: z.coerce.number().int().positive(),
+  endTs: z.coerce.number().int().positive(),
+  includeFunding: z.boolean().default(true),
+});
+export type LabSyncDatasetsInput = z.infer<typeof LabSyncDatasetsInputSchema>;
+
+export const LabImportCsvInputSchema = z.object({
+  symbol: SymbolSchema,
+  timeframe: TimeframeSchema,
+  csvText: z.string().min(10).max(15 * 1024 * 1024),
+});
+export type LabImportCsvInput = z.infer<typeof LabImportCsvInputSchema>;
+
+export const LabDeployInputSchema = z.object({
+  accountId: z.string().trim().min(1).max(64),
+  strategyName: z.string().trim().min(2).max(100).optional(),
+  strategyId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._-]{2,80}$/)
+    .optional(),
+});
+export type LabDeployInput = z.infer<typeof LabDeployInputSchema>;
+

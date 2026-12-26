@@ -210,6 +210,15 @@ export default function App() {
     [guardWrite, socket]
   );
 
+  const handleLabWriteRequest = useCallback(
+    <T,>(
+      url: string,
+      method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+      body?: Record<string, unknown>
+    ) => guardWrite(() => socket.authorizedRequest<T>(url, method, body)),
+    [guardWrite, socket]
+  );
+
   return (
     <LayoutShell
       activeTab={activeTab}
@@ -298,6 +307,7 @@ export default function App() {
               onActivateStrategySpec={handleActivateStrategySpec}
               onDeactivateStrategySpec={handleDeactivateStrategySpec}
               onDeleteStrategySpec={handleDeleteStrategySpec}
+              onLabWriteRequest={handleLabWriteRequest}
             />
           )}
 

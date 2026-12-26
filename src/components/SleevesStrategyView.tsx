@@ -14,10 +14,13 @@ import {
 } from '../../shared/schemas/trading';
 import { formatPrice, formatUsdt } from '../utils/format';
 import { BacktestPanel, type AppliedOptimizationParams } from './BacktestPanel';
+import { StrategyLabPanel, type LabWriteRequestFn } from './StrategyLabPanel';
 import {
   StrategyUploadPanel,
   type StrategyValidationResponse,
 } from './StrategyUploadPanel';
+
+type StrategyWorkspaceTab = 'live-sleeves' | 'library' | 'quick-backtest' | 'strategy-lab';
 
 function formatEngineLabel(engine: string, short = false): string {
   switch (engine) {
@@ -53,6 +56,7 @@ interface SleevesStrategyViewProps {
   ) => Promise<{ ok: boolean; error?: string; data?: { notices?: string[] } }>;
   onDeactivateStrategySpec: (id: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteStrategySpec: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  onLabWriteRequest: LabWriteRequestFn;
 }
 
 export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
@@ -67,8 +71,10 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   onActivateStrategySpec,
   onDeactivateStrategySpec,
   onDeleteStrategySpec,
+  onLabWriteRequest,
 }) => {
   const { config, sleeves, accounts, isConsolidated, selectedAccountId, selectedAccountName, kpis } = state;
+  const [workspaceTab, setWorkspaceTab] = useState<StrategyWorkspaceTab>('live-sleeves');
 
   const [preset, setPreset] = useState<PresetName>(config.preset);
   const [riskProfile, setRiskProfile] = useState<BotConfig['riskProfile']>(config.riskProfile);
@@ -261,7 +267,42 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {isConsolidated && accounts.length > 1 && (
+      {/* Workspace Sub-Navigation Tabs */}
+      <div
+        role="tablist"
+        aria-label="Strategy workspace sections"
+        className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated p-1.5"
+      >
+        {(
+          [
+            { id: 'live-sleeves', label: 'Live Sleeves' },
+            { id: 'library', label: `Strategy Library (${(state.customStrategies ?? []).length})` },
+            { id: 'quick-backtest', label: 'Quick Backtest' },
+            { id: 'strategy-lab', label: 'Strategy Lab' },
+          ] as const
+        ).map((tab) => {
+          const active = workspaceTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-testid={`strategy-tab-${tab.id}`}
+              onClick={() => setWorkspaceTab(tab.id)}
+              className={`rounded-md px-3.5 py-2 text-xs font-semibold transition-colors min-h-[38px] whitespace-nowrap ${
+                active
+                  ? 'bg-accent-primary text-text-primary'
+                  : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {isConsolidated && accounts.length > 1 && workspaceTab !== 'strategy-lab' && (
         <section className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="text-xs text-text-secondary">
             Viewing <span className="font-semibold text-text-primary">All Accounts ({accounts.length})</span>. Strategy edits below apply to{' '}
@@ -287,7 +328,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         </section>
       )}
 
-      {/* Preset & Parameter Editor */}
+      {workspaceTab === 'live-sleeves' && (
       <form
         onSubmit={handleSave}
         className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4"
@@ -781,8 +822,10 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
           </p>
         )}
       </form>
+      )}
 
       {/* Pluggable Zero-Rebuild Uploadable Strategy Engine */}
+      {workspaceTab === 'library' && (
       <StrategyUploadPanel
         strategies={state.customStrategies ?? []}
         targetAccountId={targetAccountId}
@@ -794,8 +837,10 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         onDeactivateSpec={onDeactivateStrategySpec}
         onDeleteSpec={onDeleteStrategySpec}
       />
+      )}
 
       {/* Historical Strategy Backtester & Parameter Optimizer */}
+      {workspaceTab === 'quick-backtest' && (
       <BacktestPanel
         draftParams={{
           preset,
@@ -816,8 +861,22 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         accountLabel={targetAccountLabel}
         onApplyOptimized={handleApplyOptimized}
       />
+      )}
+
+      {/* Isolated Multi-Year Strategy Lab */}
+      {workspaceTab === 'strategy-lab' && (
+        <StrategyLabPanel
+          accounts={accounts}
+          targetAccountId={targetAccountId}
+          currentConfig={config}
+          customStrategies={state.customStrategies ?? []}
+          defaultEquity={kpis.totalEquity > 0 ? kpis.totalEquity : 25000}
+          onLabWriteRequest={onLabWriteRequest}
+        />
+      )}
 
       {/* Per-Sleeve Live Indicator Readouts & Toggles */}
+      {workspaceTab === 'live-sleeves' && (
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
         <div className="flex items-center justify-between gap-2 mb-3">
           <div>
@@ -1034,6 +1093,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
           })}
         </div>
       </section>
+      )}
     </div>
   );
 };

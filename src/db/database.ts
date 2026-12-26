@@ -483,6 +483,80 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_custom_strategies_active_updated ON custom_strategies(active DESC, updated_at DESC);
     `,
   },
+  {
+    id: 7,
+    name: 'v7_isolated_strategy_lab',
+    sql: `
+      CREATE TABLE IF NOT EXISTS lab_candles (
+        symbol TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        open_time INTEGER NOT NULL,
+        close_time INTEGER NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume REAL NOT NULL,
+        quote_volume REAL NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'BYBIT_PUBLIC',
+        PRIMARY KEY (symbol, timeframe, open_time)
+      );
+      CREATE INDEX IF NOT EXISTS idx_lab_candles_lookup ON lab_candles(symbol, timeframe, open_time);
+
+      CREATE TABLE IF NOT EXISTS lab_funding_rates (
+        symbol TEXT NOT NULL,
+        funding_time INTEGER NOT NULL,
+        funding_rate REAL NOT NULL,
+        PRIMARY KEY (symbol, funding_time)
+      );
+      CREATE INDEX IF NOT EXISTS idx_lab_funding_lookup ON lab_funding_rates(symbol, funding_time);
+
+      CREATE TABLE IF NOT EXISTS lab_runs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        strategy_id TEXT,
+        source_type TEXT NOT NULL,
+        preset TEXT,
+        timeframe TEXT NOT NULL,
+        status TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        strategy_spec_json TEXT,
+        metrics_json TEXT,
+        equity_curve_json TEXT,
+        error_text TEXT,
+        promoted_strategy_id TEXT,
+        deployed_account_id TEXT,
+        deployed_at INTEGER,
+        created_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_created ON lab_runs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS lab_trades (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty REAL NOT NULL,
+        entry_price REAL NOT NULL,
+        exit_price REAL NOT NULL,
+        entry_time INTEGER NOT NULL,
+        exit_time INTEGER NOT NULL,
+        stop_loss REAL NOT NULL,
+        exit_reason TEXT NOT NULL,
+        unit_index INTEGER NOT NULL DEFAULT 1,
+        gross_pnl REAL NOT NULL,
+        fees_usdt REAL NOT NULL,
+        funding_usdt REAL NOT NULL DEFAULT 0,
+        net_pnl REAL NOT NULL,
+        pnl_pct_equity REAL NOT NULL,
+        r_multiple REAL NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES lab_runs(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_lab_trades_run_exit ON lab_trades(run_id, exit_time DESC);
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

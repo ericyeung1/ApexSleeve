@@ -16,6 +16,7 @@ import { createMarketDataRoutes } from './src/features/market-data/marketDataRou
 import { MarketDataService } from './src/features/market-data/marketDataService';
 import { createPortfolioRoutes } from './src/features/portfolio/portfolioRoutes';
 import { createStrategyRoutes } from './src/features/strategy-engine/strategyRoutes';
+import { createStrategyLabRoutes } from './src/features/strategy-lab/strategyLabRoutes';
 import { AuthService } from './src/middleware/auth';
 
 async function startServer(): Promise<void> {
@@ -155,7 +156,15 @@ async function startServer(): Promise<void> {
 
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '256kb' }));
+  // Allow up to 16 MB JSON payload strictly for Strategy Lab CSV imports; enforce 256 KB everywhere else
+  app.use('/api/lab/datasets/import-csv', express.json({ limit: '16mb' }));
+  app.use((req, res, next) => {
+    if (req.path === '/api/lab/datasets/import-csv') {
+      next();
+      return;
+    }
+    express.json({ limit: '256kb' })(req, res, next);
+  });
 
   // Docker & platform healthcheck endpoint
   app.get('/health', (_req, res) => {
@@ -197,6 +206,14 @@ async function startServer(): Promise<void> {
     createStrategyRoutes({
       accountManager,
       marketData,
+      auth: authService,
+    })
+  );
+  app.use(
+    '/api',
+    createStrategyLabRoutes({
+      db,
+      accountManager,
       auth: authService,
     })
   );

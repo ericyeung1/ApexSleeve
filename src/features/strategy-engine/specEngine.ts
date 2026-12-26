@@ -631,34 +631,91 @@ function computeRankingScore(
   }
 }
 
-/**
- * Strictly causal evaluator for a declarative StrategySpec.
- * Enforces `close[t-1] -> open[t]` execution semantics:
- * - Only confirmed closed candles are processed.
- * - If `barIndex` is supplied, the series is sliced strictly to `closed.slice(0, barIndex + 1)`
- *   so bar `barIndex + 1` and later can never influence bar `barIndex`.
- */
-export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEvaluationResult {
-  const compiled = isCompiled(params.spec) ? params.spec : compileStrategySpec(params.spec);
-  const { spec } = compiled;
+interface PreparedSpecEvaluation {
+  compiled: CompiledStrategySpec;
+  selfCandles: readonly Candle[];
+  btcCandles: readonly Candle[];
+  btcIndexMap: readonly number[];
+  indicatorSeries: Record<string, Array<number | null>>;
+  baseAtr14Series: Array<number | null>;
+  warnings: string[];
+}
 
-  // Quick semantic guard in case caller constructed object directly
-  const semanticIssues = validateStrategySpecSemantics(spec);
-  if (semanticIssues.length > 0) {
-    throw new Error(
-      `Strategy spec semantic validation failed: ${semanticIssues
-        .map((s) => `${s.path}: ${s.message}`)
-        .join('; ')}`
+export interface CausalSpecBarState {
+  currentSide: PositionSide | null;
+  lockoutDirection: PositionSide | null;
+  barsSinceStop?: number | null;
+  fundingRate8h?: number | null;
+}
+
+export interface CausalSpecSeriesEvaluator {
+  readonly compiled: CompiledStrategySpec;
+  readonly candles: readonly Candle[];
+  evaluateBar(barIndex: number, state: CausalSpecBarState): SpecEvaluationResult;
+}
+
+function buildPreparedSpecEvaluation(
+  compiled: CompiledStrategySpec,
+  selfCandles: readonly Candle[],
+  benchmarkCandles: readonly Candle[] | undefined,
+  fundingSeries8h?: readonly number[],
+  fundingRate8h?: number | null
+): PreparedSpecEvaluation {
+  const { spec } = compiled;
+  const rawBenchmark =
+    benchmarkCandles && benchmarkCandles.length > 0 ? benchmarkCandles : selfCandles;
+  const btcIndexMap = buildCausalBenchmarkIndexMap(selfCandles, rawBenchmark);
+
+  const warnings: string[] = [];
+  if (compiled.usesBenchmark && (!benchmarkCandles || benchmarkCandles.length === 0)) {
+    warnings.push(
+      `Benchmark (${spec.universe.benchmarkSymbol}) candles not supplied; falling back to self series`
     );
   }
 
-  const allClosedSelf = filterConfirmedClosedCandles(params.candles);
-  const targetIdx =
-    params.barIndex !== undefined
-      ? Math.min(params.barIndex, allClosedSelf.length - 1)
-      : allClosedSelf.length - 1;
+  const indicatorSeries: Record<string, Array<number | null>> = {};
+  for (const [key, def] of Object.entries(spec.indicators)) {
+    if (def.type === 'FUNDING_AVG' && !fundingSeries8h && fundingRate8h === undefined) {
+      warnings.push(`Indicator "${key}" (FUNDING_AVG) running with 0.0% fallback funding feed`);
+    }
+    if (def.source === 'btc') {
+      const btcSeries = computeIndicatorSeries(def, rawBenchmark, fundingSeries8h, fundingRate8h);
+      indicatorSeries[key] = btcIndexMap.map((bIdx) =>
+        bIdx >= 0 && bIdx < btcSeries.length ? btcSeries[bIdx] : null
+      );
+    } else {
+      indicatorSeries[key] = computeIndicatorSeries(
+        def,
+        selfCandles,
+        fundingSeries8h,
+        fundingRate8h
+      );
+    }
+  }
 
-  if (targetIdx < 0 || allClosedSelf.length === 0) {
+  const baseAtr14Series = calculateWilderATR(selfCandles, 14);
+
+  return {
+    compiled,
+    selfCandles,
+    btcCandles: rawBenchmark,
+    btcIndexMap,
+    indicatorSeries,
+    baseAtr14Series,
+    warnings,
+  };
+}
+
+function evaluatePreparedBar(
+  prepared: PreparedSpecEvaluation,
+  idx: number,
+  state: CausalSpecBarState
+): SpecEvaluationResult {
+  const { spec } = prepared.compiled;
+  const { selfCandles, btcCandles, btcIndexMap, indicatorSeries, baseAtr14Series, warnings } =
+    prepared;
+
+  if (idx < 0 || idx >= selfCandles.length) {
     return {
       indicators: {},
       rawSignal: 0,
@@ -666,7 +723,7 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
       reason: 'No confirmed closed candles available',
       slPct: null,
       score: 0,
-      nextLockoutDirection: params.lockoutDirection,
+      nextLockoutDirection: state.lockoutDirection,
       diagnostics: {
         barOpenTime: null,
         barCloseTime: null,
@@ -685,52 +742,7 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     };
   }
 
-  // Strictly causal slice: discard everything after targetIdx
-  const selfCandles = allClosedSelf.slice(0, targetIdx + 1);
-  const idx = selfCandles.length - 1;
   const bar = selfCandles[idx];
-
-  const rawBenchmark =
-    params.benchmarkCandles && params.benchmarkCandles.length > 0
-      ? filterConfirmedClosedCandles(params.benchmarkCandles).filter(
-          (c) => c.closeTime <= bar.closeTime
-        )
-      : selfCandles;
-
-  const btcIndexMap = buildCausalBenchmarkIndexMap(selfCandles, rawBenchmark);
-
-  const warnings: string[] = [];
-  if (compiled.usesBenchmark && (!params.benchmarkCandles || params.benchmarkCandles.length === 0)) {
-    warnings.push(
-      `Benchmark (${spec.universe.benchmarkSymbol}) candles not supplied; falling back to self series`
-    );
-  }
-
-  // Compute all indicator series (aligned to self indices)
-  const indicatorSeries: Record<string, Array<number | null>> = {};
-  for (const [key, def] of Object.entries(spec.indicators)) {
-    if (def.type === 'FUNDING_AVG' && !params.fundingSeries8h && params.fundingRate8h === undefined) {
-      warnings.push(`Indicator "${key}" (FUNDING_AVG) running with 0.0% fallback funding feed`);
-    }
-    if (def.source === 'btc') {
-      const btcSeries = computeIndicatorSeries(
-        def,
-        rawBenchmark,
-        params.fundingSeries8h,
-        params.fundingRate8h
-      );
-      indicatorSeries[key] = btcIndexMap.map((bIdx) =>
-        bIdx >= 0 && bIdx < btcSeries.length ? btcSeries[bIdx] : null
-      );
-    } else {
-      indicatorSeries[key] = computeIndicatorSeries(
-        def,
-        selfCandles,
-        params.fundingSeries8h,
-        params.fundingRate8h
-      );
-    }
-  }
 
   const latestIndicators: Record<string, number | null> = {};
   const warmupMissing: string[] = [];
@@ -742,12 +754,10 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     }
   }
 
-  // Always compute baseline ATR(14)% for risk sizing and maxAtrPct filter
-  const baseAtr14 = calculateWilderATR(selfCandles, 14)[idx];
+  const baseAtr14 = baseAtr14Series[idx] ?? null;
   const atrPct =
     baseAtr14 !== null && isFinitePositive(bar.close) ? (baseAtr14 / bar.close) * 100 : null;
 
-  // Compute planned SL%
   let slPct: number | null = null;
   if (spec.risk.slMode === 'FIXED_PCT') {
     const fixed = spec.risk.slFixedPct ?? spec.risk.slMinPct;
@@ -759,7 +769,7 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
 
   const ctx: EvalContext = {
     selfCandles,
-    btcCandles: rawBenchmark,
+    btcCandles,
     btcIndexMap,
     indicatorSeries,
   };
@@ -786,8 +796,8 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     rawSignal = -1;
   }
 
-  const nextLockout = updateLockoutState(params.lockoutDirection, rawSignal);
-  const score = computeRankingScore(spec, selfCandles, rawBenchmark, btcIndexMap, idx, atrPct);
+  const nextLockout = updateLockoutState(state.lockoutDirection, rawSignal);
+  const score = computeRankingScore(spec, selfCandles, btcCandles, btcIndexMap, idx, atrPct);
 
   const baseDiag: SpecEvaluationDiagnostics = {
     barOpenTime: bar.openTime,
@@ -805,8 +815,7 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     warnings,
   };
 
-  // Exit evaluation when currently in a position
-  if (params.currentSide === 'LONG') {
+  if (state.currentSide === 'LONG') {
     if (exitLong === true) {
       return {
         indicators: latestIndicators,
@@ -834,7 +843,7 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     };
   }
 
-  if (params.currentSide === 'SHORT') {
+  if (state.currentSide === 'SHORT') {
     if (exitShort === true) {
       return {
         indicators: latestIndicators,
@@ -862,7 +871,6 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     };
   }
 
-  // Flat: check warmup
   if (
     (spec.rules.entry.long && (regimeLong === null || entryLong === null)) ||
     (spec.rules.entry.short && (regimeShort === null || entryShort === null))
@@ -881,7 +889,6 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     }
   }
 
-  // Flat: apply entry filters
   const filters = spec.rules.filters;
   if (
     filters.maxAtrPct !== undefined &&
@@ -905,11 +912,11 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
   if (
     filters.fundingCap8h !== undefined &&
     filters.fundingCap8h !== null &&
-    params.fundingRate8h !== undefined &&
-    params.fundingRate8h !== null &&
-    Math.abs(params.fundingRate8h) > filters.fundingCap8h
+    state.fundingRate8h !== undefined &&
+    state.fundingRate8h !== null &&
+    Math.abs(state.fundingRate8h) > filters.fundingCap8h
   ) {
-    const filterMsg = `fundingCap8h (|${params.fundingRate8h.toFixed(4)}%| > ${filters.fundingCap8h.toFixed(4)}%)`;
+    const filterMsg = `fundingCap8h (|${state.fundingRate8h.toFixed(4)}%| > ${filters.fundingCap8h.toFixed(4)}%)`;
     return {
       indicators: latestIndicators,
       rawSignal,
@@ -924,11 +931,11 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
 
   if (
     filters.cooldownBarsAfterStop > 0 &&
-    params.barsSinceStop !== undefined &&
-    params.barsSinceStop !== null &&
-    params.barsSinceStop < filters.cooldownBarsAfterStop
+    state.barsSinceStop !== undefined &&
+    state.barsSinceStop !== null &&
+    state.barsSinceStop < filters.cooldownBarsAfterStop
   ) {
-    const filterMsg = `cooldownBarsAfterStop (${params.barsSinceStop}/${filters.cooldownBarsAfterStop} bars)`;
+    const filterMsg = `cooldownBarsAfterStop (${state.barsSinceStop}/${filters.cooldownBarsAfterStop} bars)`;
     return {
       indicators: latestIndicators,
       rawSignal,
@@ -1002,3 +1009,132 @@ export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEval
     diagnostics: baseDiag,
   };
 }
+
+/**
+ * Builds a strictly causal precomputed evaluator over confirmed closed candles.
+ * Because every indicator in `computeIndicatorSeries` is forward-causal (only reads 0..i,
+ * and Donchian strictly reads i-N..i-1), evaluating bar `i` via this evaluator is
+ * bit-for-bit identical to calling `evaluateCustomStrategySpec({ ..., barIndex: i })`,
+ * while running in O(N) total time for multi-year backtests.
+ */
+export function createCausalSpecEvaluator(params: {
+  spec: StrategySpec | CompiledStrategySpec;
+  candles: readonly Candle[];
+  benchmarkCandles?: readonly Candle[];
+  fundingSeries8h?: readonly number[];
+  fundingRate8h?: number | null;
+}): CausalSpecSeriesEvaluator {
+  const compiled = isCompiled(params.spec) ? params.spec : compileStrategySpec(params.spec);
+  const semanticIssues = validateStrategySpecSemantics(compiled.spec);
+  if (semanticIssues.length > 0) {
+    throw new Error(
+      `Strategy spec semantic validation failed: ${semanticIssues
+        .map((s) => `${s.path}: ${s.message}`)
+        .join('; ')}`
+    );
+  }
+
+  const closedSelf = filterConfirmedClosedCandles(params.candles);
+  const closedBenchmark =
+    params.benchmarkCandles && params.benchmarkCandles.length > 0
+      ? filterConfirmedClosedCandles(params.benchmarkCandles)
+      : undefined;
+
+  const prepared = buildPreparedSpecEvaluation(
+    compiled,
+    closedSelf,
+    closedBenchmark,
+    params.fundingSeries8h,
+    params.fundingRate8h
+  );
+
+  return {
+    compiled,
+    candles: closedSelf,
+    evaluateBar(barIndex: number, state: CausalSpecBarState): SpecEvaluationResult {
+      return evaluatePreparedBar(prepared, barIndex, state);
+    },
+  };
+}
+
+/**
+ * Strictly causal evaluator for a declarative StrategySpec.
+ * Enforces `close[t-1] -> open[t]` execution semantics:
+ * - Only confirmed closed candles are processed.
+ * - If `barIndex` is supplied, the series is sliced strictly to `closed.slice(0, barIndex + 1)`
+ *   so bar `barIndex + 1` and later can never influence bar `barIndex`.
+ */
+export function evaluateCustomStrategySpec(params: EvaluateSpecParams): SpecEvaluationResult {
+  const compiled = isCompiled(params.spec) ? params.spec : compileStrategySpec(params.spec);
+  const { spec } = compiled;
+
+  const semanticIssues = validateStrategySpecSemantics(spec);
+  if (semanticIssues.length > 0) {
+    throw new Error(
+      `Strategy spec semantic validation failed: ${semanticIssues
+        .map((s) => `${s.path}: ${s.message}`)
+        .join('; ')}`
+    );
+  }
+
+  const allClosedSelf = filterConfirmedClosedCandles(params.candles);
+  const targetIdx =
+    params.barIndex !== undefined
+      ? Math.min(params.barIndex, allClosedSelf.length - 1)
+      : allClosedSelf.length - 1;
+
+  if (targetIdx < 0 || allClosedSelf.length === 0) {
+    return {
+      indicators: {},
+      rawSignal: 0,
+      action: 'HOLD',
+      reason: 'No confirmed closed candles available',
+      slPct: null,
+      score: 0,
+      nextLockoutDirection: params.lockoutDirection,
+      diagnostics: {
+        barOpenTime: null,
+        barCloseTime: null,
+        close: null,
+        atrPct: null,
+        regimeLong: null,
+        regimeShort: null,
+        entryLong: null,
+        entryShort: null,
+        exitLong: null,
+        exitShort: null,
+        blockedByFilter: null,
+        warmupMissing: ['candles'],
+        warnings: [],
+      },
+    };
+  }
+
+  // Strictly causal slice: discard everything after targetIdx
+  const selfCandles = allClosedSelf.slice(0, targetIdx + 1);
+  const idx = selfCandles.length - 1;
+  const bar = selfCandles[idx];
+
+  const rawBenchmark =
+    params.benchmarkCandles && params.benchmarkCandles.length > 0
+      ? filterConfirmedClosedCandles(params.benchmarkCandles).filter(
+          (c) => c.closeTime <= bar.closeTime
+        )
+      : undefined;
+
+  const prepared = buildPreparedSpecEvaluation(
+    compiled,
+    selfCandles,
+    rawBenchmark,
+    params.fundingSeries8h,
+    params.fundingRate8h
+  );
+
+  return evaluatePreparedBar(prepared, idx, {
+    currentSide: params.currentSide,
+    lockoutDirection: params.lockoutDirection,
+    barsSinceStop: params.barsSinceStop,
+    fundingRate8h: params.fundingRate8h,
+  });
+}
+

@@ -634,5 +634,6 @@ export function useTradingSocket() {
     activateStrategySpec,
     deactivateStrategySpec,
     deleteStrategySpec,
+    authorizedRequest,
   };
 }
