@@ -607,6 +607,16 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    id: 11,
+    name: 'v11_wallet_holdings_and_margin_rates',
+    sql: `
+      ALTER TABLE account_wallet_snapshots ADD COLUMN coins_json TEXT;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN account_im_rate_pct REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN account_mm_rate_pct REAL;
+      ALTER TABLE account_wallet_snapshots ADD COLUMN total_maintenance_margin_usdt REAL;
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

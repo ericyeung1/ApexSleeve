@@ -30,6 +30,7 @@ const ENGINE_LABELS: Record<EngineType, string> = {
   SUPERTREND_EMA200: 'Engine B · Supertrend + EMA200',
   DONCHIAN_SUPERTREND: 'Engine C · D34/ST3.4 ISO 1%',
   CUSTOM_SPEC: 'Custom Declarative Spec',
+  EXCHANGE_SYNC: 'Bybit Exchange Sync',
 };
 
 function summarizeGroup(key: string, label: string, trades: readonly TradeRecord[]): AttributionRow {
@@ -79,6 +80,7 @@ export function computePerformanceAttribution(
     'SUPERTREND_EMA200',
     'DONCHIAN_SUPERTREND',
     'CUSTOM_SPEC',
+    'EXCHANGE_SYNC',
   ];
   const byEngine = engines
     .map((eng) =>

@@ -37,6 +37,7 @@ export const EngineTypeSchema = z.enum([
   'SUPERTREND_EMA200',
   'DONCHIAN_SUPERTREND',
   'CUSTOM_SPEC',
+  'EXCHANGE_SYNC',
 ]);
 export type EngineType = z.infer<typeof EngineTypeSchema>;
 
@@ -503,12 +504,24 @@ export const FundingEventSchema = z.object({
 });
 export type FundingEvent = z.infer<typeof FundingEventSchema>;
 
+export const WalletCoinHoldingSchema = z.object({
+  coin: z.string(),
+  walletBalance: z.number(),
+  equity: z.number(),
+  usdValue: z.number(),
+  borrowAmount: z.number().nonnegative(),
+  availableToWithdraw: z.number().nonnegative(),
+  collateralSwitch: z.boolean().optional(),
+});
+export type WalletCoinHolding = z.infer<typeof WalletCoinHoldingSchema>;
+
 export const WalletSnapshotSchema = z.object({
   source: z.enum(['PAPER_LEDGER', 'BYBIT_UNIFIED']),
   totalEquityUsdt: z.number(),
   availableBalanceUsdt: z.number(),
   totalMarginBalanceUsdt: z.number(),
   cumulativeFundingUsdt: z.number(),
+  coins: z.array(WalletCoinHoldingSchema).optional(),
   btcSpotQty: z.number().nonnegative().optional(),
   btcSpotValueUsdt: z.number().nonnegative().optional(),
   collateralValueRatio: z.number().min(0).max(1).nullable().optional(),
@@ -670,6 +683,7 @@ export const AccountSummarySchema = BybitAccountSchema.extend({
   privateWsConnected: z.boolean(),
   privateWsAuthenticated: z.boolean(),
   equitySharePct: z.number(),
+  lastSyncedAt: z.number().int().nullable().optional(),
 });
 export type AccountSummary = z.infer<typeof AccountSummarySchema>;
 
@@ -717,6 +731,36 @@ export const AccountConnectionTestResultSchema = z.object({
   message: z.string(),
 });
 export type AccountConnectionTestResult = z.infer<typeof AccountConnectionTestResultSchema>;
+
+export const AccountPortfolioRefreshResultSchema = z.object({
+  ok: z.boolean(),
+  accountId: z.string(),
+  accountName: z.string(),
+  mode: TradingModeSchema,
+  walletSynced: z.boolean(),
+  positionsSynced: z.boolean(),
+  totalEquityUsdt: z.number().nullable(),
+  availableBalanceUsdt: z.number().nullable(),
+  openPositionCount: z.number().int(),
+  importedPositions: z.number().int(),
+  updatedPositions: z.number().int(),
+  closedPositions: z.number().int(),
+  coinCount: z.number().int(),
+  latencyMs: z.number(),
+  syncedAt: z.number().int(),
+  message: z.string(),
+});
+export type AccountPortfolioRefreshResult = z.infer<typeof AccountPortfolioRefreshResultSchema>;
+
+export const PortfolioRefreshResponseSchema = z.object({
+  ok: z.boolean(),
+  refreshedCount: z.number().int(),
+  failedCount: z.number().int(),
+  results: z.array(AccountPortfolioRefreshResultSchema),
+  result: AccountPortfolioRefreshResultSchema.optional(),
+  message: z.string(),
+});
+export type PortfolioRefreshResponse = z.infer<typeof PortfolioRefreshResponseSchema>;
 
 export const AccountProvisionStatusSchema = z.enum(['OK', 'SKIPPED', 'WARN', 'ERROR']);
 export type AccountProvisionStatus = z.infer<typeof AccountProvisionStatusSchema>;

@@ -42,6 +42,8 @@ function formatEngineLabel(engine: string, short = false): string {
       return short ? 'Engine C · D34/ST3.4' : 'Engine C · D34/ST3.4 ISO 1%';
     case 'CUSTOM_SPEC':
       return 'Custom Spec Engine';
+    case 'EXCHANGE_SYNC':
+      return 'Bybit Sync';
     default:
       return engine;
   }

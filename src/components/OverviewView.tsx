@@ -6,14 +6,16 @@ import {
   type IChartApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { Plus, RefreshCw } from 'lucide-react';
+import { CheckCircle2, Plus, RefreshCw, XCircle } from 'lucide-react';
 import type {
   DashboardState,
   ManualOrderInput,
   NetExposureStatus,
+  PortfolioRefreshResponse,
   Position,
   UpdatePositionStopsInput,
 } from '../../shared/schemas/trading';
+import type { MutationResult } from '../hooks/useTradingSocket';
 import {
   formatCountdown,
   formatPct,
@@ -47,6 +49,10 @@ interface OverviewViewProps {
     accountId?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   onSync: (accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onRefreshPortfolio?: (
+    accountId?: string
+  ) => Promise<MutationResult<PortfolioRefreshResponse>>;
+  refreshingPortfolio?: boolean;
   onSelectAccount: (accountId: string) => void;
   onNavigateTab: (tab: NavTabId) => void;
 }
@@ -87,6 +93,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onPlaceManualOrder,
   onUpdatePositionStops,
   onSync,
+  onRefreshPortfolio,
+  refreshingPortfolio = false,
   onSelectAccount,
   onNavigateTab,
 }) => {
@@ -100,6 +108,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     config,
     accounts,
     isConsolidated,
+    selectedAccountId,
     selectedAccountName,
   } = state;
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
@@ -110,6 +119,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [partialPosition, setPartialPosition] = useState<Position | null>(null);
   const [manualOrderOpen, setManualOrderOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<{ ok: boolean; message: string } | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -204,6 +214,31 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     }
   };
 
+  const handleRefreshPortfolioClick = async () => {
+    if (!onRefreshPortfolio) return;
+    setRefreshStatus(null);
+    const res = await onRefreshPortfolio(selectedAccountId);
+    if (res.ok && res.data) {
+      setRefreshStatus({
+        ok: res.data.ok,
+        message: res.data.message,
+      });
+    } else if (!res.needsAuth) {
+      setRefreshStatus({
+        ok: false,
+        message: res.error ?? 'Failed to pull latest portfolio from Bybit',
+      });
+    }
+  };
+
+  const walletUpdatedLabel = wallet.updatedAt
+    ? new Date(wallet.updatedAt).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })
+    : '—';
+
   const enabledSleevesCount = sleeves.filter((s) => s.enabled).length;
   const hasDriftOrMissingStop = netExposures.some(
     (e) => e.status === 'DRIFT_DETECTED' || e.status === 'MISSING_STOP'
@@ -211,6 +246,59 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* Portfolio Sync Header Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+            <span className="font-semibold text-text-primary truncate">{selectedAccountName}</span>
+            <span className="font-mono text-[11px] text-text-muted">
+              {wallet.source === 'BYBIT_UNIFIED' ? 'Bybit Unified Trading Account' : 'Paper Ledger'}
+            </span>
+            <span className="font-mono text-[11px] text-text-muted tabular-nums">
+              · Updated {walletUpdatedLabel}
+            </span>
+          </div>
+          {refreshStatus && (
+            <div
+              role="status"
+              data-testid="overview-refresh-status"
+              className={`mt-1 inline-flex items-center gap-1.5 text-[11px] ${
+                refreshStatus.ok ? 'text-semantic-green' : 'text-semantic-red'
+              }`}
+            >
+              {refreshStatus.ok ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{refreshStatus.message}</span>
+            </div>
+          )}
+        </div>
+
+        {onRefreshPortfolio && (
+          <button
+            type="button"
+            disabled={refreshingPortfolio}
+            onClick={() => void handleRefreshPortfolioClick()}
+            data-testid="overview-refresh-portfolio-btn"
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[38px] sm:shrink-0"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${refreshingPortfolio ? 'animate-spin text-accent-primary' : ''}`}
+              aria-hidden="true"
+            />
+            <span>
+              {refreshingPortfolio
+                ? 'Pulling Bybit Portfolio...'
+                : isConsolidated
+                  ? 'Refresh All Portfolios'
+                  : 'Refresh Portfolio'}
+            </span>
+          </button>
+        )}
+      </div>
+
       {/* KPI Strip */}
       <section aria-label="Portfolio performance summary">
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
@@ -385,6 +473,78 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </span>
               <span className="block text-[11px] text-text-muted">Auto-cleared on rebalance</span>
             </div>
+          </div>
+        </section>
+      )}
+
+      {/* Bybit Unified Wallet Coin Holdings (pulled live from Bybit V5) */}
+      {wallet.coins && wallet.coins.length > 0 && (
+        <section
+          aria-label="Bybit wallet asset holdings"
+          data-testid="bybit-wallet-holdings"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
+              Bybit Wallet Holdings
+            </h2>
+            <span className="font-mono text-[11px] text-text-muted tabular-nums">
+              {wallet.coins.length} asset{wallet.coins.length === 1 ? '' : 's'} · Avail{' '}
+              {formatUsdt(wallet.availableBalanceUsdt)}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
+                  <th className="py-1.5 pr-3">Asset</th>
+                  <th className="py-1.5 px-2 text-right">Wallet Balance</th>
+                  <th className="py-1.5 px-2 text-right">Equity</th>
+                  <th className="py-1.5 px-2 text-right">USD Value</th>
+                  <th className="py-1.5 px-2 text-right hidden sm:table-cell">Available</th>
+                  <th className="py-1.5 pl-2 text-right hidden md:table-cell">Borrow</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle/70 font-mono tabular-nums">
+                {wallet.coins.map((holding) => (
+                  <tr key={holding.coin} className="hover:bg-surface-hover/50 transition-colors">
+                    <td className="py-2 pr-3 font-semibold text-text-primary">
+                      <span>{holding.coin}</span>
+                      {holding.collateralSwitch && (
+                        <span className="ml-1.5 text-[10px] font-normal text-text-muted">
+                          Collateral
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2 px-2 text-right text-text-secondary">
+                      {holding.walletBalance.toLocaleString('en-US', { maximumFractionDigits: 6 })}
+                    </td>
+                    <td className="py-2 px-2 text-right text-text-primary">
+                      {holding.equity.toLocaleString('en-US', { maximumFractionDigits: 6 })}
+                    </td>
+                    <td className="py-2 px-2 text-right font-semibold text-text-primary">
+                      {formatUsdt(holding.usdValue)}
+                    </td>
+                    <td className="py-2 px-2 text-right text-text-secondary hidden sm:table-cell">
+                      {holding.availableToWithdraw.toLocaleString('en-US', {
+                        maximumFractionDigits: 6,
+                      })}
+                    </td>
+                    <td
+                      className={`py-2 pl-2 text-right hidden md:table-cell ${
+                        holding.borrowAmount > 0 ? 'text-semantic-amber' : 'text-text-muted'
+                      }`}
+                    >
+                      {holding.borrowAmount > 0
+                        ? holding.borrowAmount.toLocaleString('en-US', {
+                            maximumFractionDigits: 6,
+                          })
+                        : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </section>
       )}
@@ -639,7 +799,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                               ? 'Custom Spec'
                               : pos.engine === 'DONCHIAN_SUPERTREND'
                                 ? 'D34/ST3.4'
-                                : 'Supertrend'}
+                                : pos.engine === 'EXCHANGE_SYNC'
+                                  ? 'Bybit Sync'
+                                  : 'Supertrend'}
                           {isConsolidated && pos.accountName ? ` · ${pos.accountName}` : ''}
                         </div>
                       </td>
@@ -664,7 +826,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         {formatPrice(pos.symbol, pos.markPrice)}
                       </td>
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums truncate">
-                        <span className="text-semantic-red">{formatPrice(pos.symbol, pos.stopLoss)}</span>
+                        <span className="text-semantic-red">
+                          {pos.stopLoss > 0 ? formatPrice(pos.symbol, pos.stopLoss) : '—'}
+                        </span>
                         <span className="text-text-muted mx-1">/</span>
                         <span className="text-semantic-green">
                           {pos.takeProfit

@@ -14,6 +14,7 @@ import type {
   Timeframe,
   TradeRecord,
   TradingSymbol,
+  WalletCoinHolding,
   WalletSnapshot,
 } from '../../../shared/schemas/trading';
 
@@ -133,12 +134,16 @@ interface WalletSnapshotRow {
   available_balance_usdt: number;
   total_margin_balance_usdt: number;
   cumulative_funding_usdt: number;
+  coins_json?: string | null;
   btc_spot_qty?: number | null;
   btc_spot_value_usdt?: number | null;
   collateral_value_ratio?: number | null;
   usdt_wallet_balance?: number | null;
   usdt_borrow_balance?: number | null;
   estimated_borrow_apr_pct?: number | null;
+  account_im_rate_pct?: number | null;
+  account_mm_rate_pct?: number | null;
+  total_maintenance_margin_usdt?: number | null;
   updated_at: number;
 }
 
@@ -383,6 +388,8 @@ export class ExecutionRepository {
           cumulative_funding_usdt, funding_interval_hour
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, sleeve_id) DO UPDATE SET
+          engine = excluded.engine,
+          side = excluded.side,
           qty = excluded.qty,
           entry_price = excluded.entry_price,
           mark_price = excluded.mark_price,
@@ -392,6 +399,7 @@ export class ExecutionRepository {
           leverage = excluded.leverage,
           notional_usdt = excluded.notional_usdt,
           margin_usdt = excluded.margin_usdt,
+          sl_distance_pct = excluded.sl_distance_pct,
           exchange_order_id = excluded.exchange_order_id,
           cumulative_funding_usdt = excluded.cumulative_funding_usdt,
           funding_interval_hour = excluded.funding_interval_hour
@@ -793,25 +801,32 @@ export class ExecutionRepository {
   }
 
   public saveWalletSnapshot(snapshot: WalletSnapshot): void {
+    const coinsJson =
+      snapshot.coins && snapshot.coins.length > 0 ? JSON.stringify(snapshot.coins) : null;
     this.db
       .prepare(`
         INSERT INTO account_wallet_snapshots (
           account_id, source, total_equity_usdt, available_balance_usdt, total_margin_balance_usdt,
-          cumulative_funding_usdt, btc_spot_qty, btc_spot_value_usdt, collateral_value_ratio,
-          usdt_wallet_balance, usdt_borrow_balance, estimated_borrow_apr_pct, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          cumulative_funding_usdt, coins_json, btc_spot_qty, btc_spot_value_usdt, collateral_value_ratio,
+          usdt_wallet_balance, usdt_borrow_balance, estimated_borrow_apr_pct,
+          account_im_rate_pct, account_mm_rate_pct, total_maintenance_margin_usdt, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id) DO UPDATE SET
           source = excluded.source,
           total_equity_usdt = excluded.total_equity_usdt,
           available_balance_usdt = excluded.available_balance_usdt,
           total_margin_balance_usdt = excluded.total_margin_balance_usdt,
           cumulative_funding_usdt = excluded.cumulative_funding_usdt,
+          coins_json = excluded.coins_json,
           btc_spot_qty = excluded.btc_spot_qty,
           btc_spot_value_usdt = excluded.btc_spot_value_usdt,
           collateral_value_ratio = excluded.collateral_value_ratio,
           usdt_wallet_balance = excluded.usdt_wallet_balance,
           usdt_borrow_balance = excluded.usdt_borrow_balance,
           estimated_borrow_apr_pct = excluded.estimated_borrow_apr_pct,
+          account_im_rate_pct = excluded.account_im_rate_pct,
+          account_mm_rate_pct = excluded.account_mm_rate_pct,
+          total_maintenance_margin_usdt = excluded.total_maintenance_margin_usdt,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -821,12 +836,16 @@ export class ExecutionRepository {
         snapshot.availableBalanceUsdt,
         snapshot.totalMarginBalanceUsdt,
         snapshot.cumulativeFundingUsdt,
+        coinsJson,
         snapshot.btcSpotQty ?? null,
         snapshot.btcSpotValueUsdt ?? null,
         snapshot.collateralValueRatio ?? null,
         snapshot.usdtWalletBalance ?? null,
         snapshot.usdtBorrowBalance ?? null,
         snapshot.estimatedBorrowAprPct ?? null,
+        snapshot.accountImRatePct ?? null,
+        snapshot.accountMmRatePct ?? null,
+        snapshot.totalMaintenanceMarginUsdt ?? null,
         snapshot.updatedAt
       );
   }
@@ -836,18 +855,33 @@ export class ExecutionRepository {
       .prepare('SELECT * FROM account_wallet_snapshots WHERE account_id = ?')
       .get(this.accountId) as WalletSnapshotRow | undefined;
     if (!row) return null;
+    let coins: WalletCoinHolding[] | undefined;
+    if (row.coins_json) {
+      try {
+        const parsed = JSON.parse(row.coins_json);
+        if (Array.isArray(parsed)) {
+          coins = parsed as WalletCoinHolding[];
+        }
+      } catch {
+        coins = undefined;
+      }
+    }
     return {
       source: row.source === 'BYBIT_UNIFIED' ? 'BYBIT_UNIFIED' : 'PAPER_LEDGER',
       totalEquityUsdt: row.total_equity_usdt,
       availableBalanceUsdt: row.available_balance_usdt,
       totalMarginBalanceUsdt: row.total_margin_balance_usdt,
       cumulativeFundingUsdt: row.cumulative_funding_usdt,
+      coins,
       btcSpotQty: row.btc_spot_qty ?? undefined,
       btcSpotValueUsdt: row.btc_spot_value_usdt ?? undefined,
       collateralValueRatio: row.collateral_value_ratio ?? undefined,
       usdtWalletBalance: row.usdt_wallet_balance ?? undefined,
       usdtBorrowBalance: row.usdt_borrow_balance ?? undefined,
       estimatedBorrowAprPct: row.estimated_borrow_apr_pct ?? undefined,
+      accountImRatePct: row.account_im_rate_pct ?? undefined,
+      accountMmRatePct: row.account_mm_rate_pct ?? undefined,
+      totalMaintenanceMarginUsdt: row.total_maintenance_margin_usdt ?? undefined,
       updatedAt: row.updated_at,
     };
   }

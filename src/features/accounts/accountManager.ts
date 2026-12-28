@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type Database from 'better-sqlite3';
 import type {
   AccountConnectionTestResult,
+  AccountPortfolioRefreshResult,
   AccountProvisionResult,
   AccountSummary,
   AlertRule,
@@ -15,6 +16,7 @@ import type {
   FundingEvent,
   OrderMode,
   OrderRecord,
+  PortfolioRefreshResponse,
   Position,
   PresetName,
   SystemLog,
@@ -61,6 +63,10 @@ import {
   maskApiKey,
   resolveAccountCredentials,
 } from './credentialCrypto';
+import {
+  formatPortfolioRefreshSummaryMessage,
+  mergeConsolidatedWalletCoins,
+} from './portfolioSyncMath';
 
 export const CONSOLIDATED_ACCOUNT_ID = 'ALL';
 
@@ -614,6 +620,8 @@ export class AccountManager {
         sleeves.reduce((sum, s) => sum + s.realizedPnl, 0).toFixed(2)
       );
 
+      const walletSnap = rt.execRepo.getWalletSnapshot();
+
       return {
         ...pub,
         totalEquity: kpis.totalEquity,
@@ -637,6 +645,7 @@ export class AccountManager {
         dailyDrawdownTripped: cfg.dailyDrawdownTripped,
         privateWsConnected: rt.privateWsStatus.privateWsConnected,
         privateWsAuthenticated: rt.privateWsStatus.privateWsAuthenticated,
+        lastSyncedAt: walletSnap?.updatedAt ?? null,
       };
     });
 
@@ -782,6 +791,18 @@ export class AccountManager {
         w.usdtBorrowBalance !== undefined ||
         w.collateralValueRatio !== undefined
     );
+    const mergedCoins = mergeConsolidatedWalletCoins(wallets);
+    const imRateSamples = wallets
+      .map((w) => w.accountImRatePct)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const mmRateSamples = wallets
+      .map((w) => w.accountMmRatePct)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const maintMarginSamples = wallets
+      .map((w) => w.totalMaintenanceMarginUsdt)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const latestWalletUpdate = wallets.reduce((max, w) => Math.max(max, w.updatedAt || 0), 0);
+
     const consolidatedWallet: WalletSnapshot = {
       source: anyLiveWallet ? 'BYBIT_UNIFIED' : 'PAPER_LEDGER',
       totalEquityUsdt: Number(wallets.reduce((s, w) => s + w.totalEquityUsdt, 0).toFixed(2)),
@@ -794,6 +815,7 @@ export class AccountManager {
       cumulativeFundingUsdt: Number(
         wallets.reduce((s, w) => s + w.cumulativeFundingUsdt, 0).toFixed(4)
       ),
+      ...(mergedCoins.length > 0 ? { coins: mergedCoins } : {}),
       ...(anyCollateralTelemetry
         ? {
             btcSpotQty: Number(btcSpotQtySum.toFixed(6)),
@@ -804,7 +826,16 @@ export class AccountManager {
             estimatedBorrowAprPct: maxBorrowApr,
           }
         : {}),
-      updatedAt: Date.now(),
+      ...(imRateSamples.length > 0 ? { accountImRatePct: Math.max(...imRateSamples) } : {}),
+      ...(mmRateSamples.length > 0 ? { accountMmRatePct: Math.max(...mmRateSamples) } : {}),
+      ...(maintMarginSamples.length > 0
+        ? {
+            totalMaintenanceMarginUsdt: Number(
+              maintMarginSamples.reduce((s, v) => s + v, 0).toFixed(2)
+            ),
+          }
+        : {}),
+      updatedAt: latestWalletUpdate || Date.now(),
     };
 
     const totalActiveAlgos = runtimes.reduce(
@@ -1047,6 +1078,7 @@ export class AccountManager {
     await runtime.portfolioService.initializePortfolio();
     if (row.mode !== 'PAPER' && runtime.bybitClient.hasCredentials()) {
       runtime.bybitClient.connectPrivateWs();
+      await this.refreshAccountPortfolio(id).catch(() => undefined);
     }
 
     runtime.portfolioService.log(
@@ -1177,7 +1209,7 @@ export class AccountManager {
       );
       if (updatedRecord.mode !== 'PAPER' && resolvedNext.hasCredentials) {
         rt.bybitClient.connectPrivateWs();
-        await rt.executionService.reconcileWithExchange();
+        await this.refreshAccountPortfolio(accountId).catch(() => undefined);
       }
     }
 
@@ -1251,15 +1283,21 @@ export class AccountManager {
     }
 
     try {
+      const hadPriorLiveWallet = rt.execRepo.getWalletSnapshot()?.source === 'BYBIT_UNIFIED';
       await rt.bybitClient.syncServerTime();
       const balance = await rt.bybitClient.fetchWalletBalance();
       rt.executionService.handlePrivateWallet(balance);
+      if (balance.totalEquityUsdt > 0) {
+        rt.portfolioService.syncLiveEquityBaseline(balance.totalEquityUsdt, hadPriorLiveWallet);
+      }
+      rt.portfolioService.recordEquitySnapshot();
       const latencyMs = Math.max(1, Date.now() - started);
       rt.portfolioService.log(
         'INFO',
         'Accounts',
         `Bybit ${mode} connection verified for "${rt.record.name}" (equity=$${balance.totalEquityUsdt}, ${latencyMs}ms)`
       );
+      this.hooks.onStateChanged(accountId);
       return {
         ok: true,
         accountId,
@@ -1286,6 +1324,54 @@ export class AccountManager {
         message: msg,
       };
     }
+  }
+
+  /**
+   * Pulls and updates the latest live portfolio (wallet balances, coin holdings,
+   * open perpetual positions, and equity snapshot) from Bybit V5 for a single account.
+   */
+  public async refreshAccountPortfolio(accountId: string): Promise<AccountPortfolioRefreshResult> {
+    const rt = this.getRuntime(accountId);
+    const hadPriorLiveWallet = rt.execRepo.getWalletSnapshot()?.source === 'BYBIT_UNIFIED';
+    const result = await rt.executionService.pullPortfolioFromBybit({
+      accountName: rt.record.name,
+    });
+
+    if (result.ok && result.totalEquityUsdt !== null && result.totalEquityUsdt > 0) {
+      rt.portfolioService.syncLiveEquityBaseline(result.totalEquityUsdt, hadPriorLiveWallet);
+    }
+
+    rt.portfolioService.refreshAllSleeveIndicators();
+    rt.portfolioService.checkAndUpdateDrawdownBreaker();
+    rt.portfolioService.recordEquitySnapshot();
+
+    rt.portfolioService.log(
+      result.ok ? 'INFO' : 'WARN',
+      'PortfolioSync',
+      `[${rt.record.name}] ${result.message}`
+    );
+    this.hooks.onStateChanged(accountId);
+    return result;
+  }
+
+  /**
+   * Pulls and updates the latest portfolio across all configured Bybit accounts in parallel.
+   */
+  public async refreshAllAccountPortfolios(): Promise<PortfolioRefreshResponse> {
+    const runtimes = this.getAllRuntimes();
+    const results = await Promise.all(
+      runtimes.map((rt) => this.refreshAccountPortfolio(rt.record.id))
+    );
+    const refreshedCount = results.filter((r) => r.ok).length;
+    const failedCount = results.length - refreshedCount;
+    this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    return {
+      ok: failedCount === 0,
+      refreshedCount,
+      failedCount,
+      results,
+      message: formatPortfolioRefreshSummaryMessage(results),
+    };
   }
 
   public toggleAccountPause(accountId: string, paused: boolean): AccountSummary {

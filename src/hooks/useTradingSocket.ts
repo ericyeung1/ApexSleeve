@@ -7,6 +7,7 @@ import type {
   CreateBybitAccountInput,
   DashboardState,
   ManualOrderInput,
+  PortfolioRefreshResponse,
   SystemLog,
   TestAlertResult,
   TradingMode,
@@ -508,10 +509,27 @@ export function useTradingSocket() {
   const testAccountConnection = useCallback(
     (accountId: string) =>
       authorizedRequest<AccountConnectionTestResult>(
-        `/api/accounts/${encodeURIComponent(accountId)}/test-connection`,
+        withScopeQuery(`/api/accounts/${encodeURIComponent(accountId)}/test-connection`),
         'POST'
       ),
-    [authorizedRequest]
+    [authorizedRequest, withScopeQuery]
+  );
+
+  const refreshAccountPortfolio = useCallback(
+    (accountId?: string) => {
+      const target = accountId ?? selectedAccountRef.current;
+      if (!target || target === 'ALL') {
+        return authorizedRequest<PortfolioRefreshResponse>(
+          withScopeQuery('/api/accounts/refresh-portfolios'),
+          'POST'
+        );
+      }
+      return authorizedRequest<PortfolioRefreshResponse>(
+        withScopeQuery(`/api/accounts/${encodeURIComponent(target)}/refresh-portfolio`),
+        'POST'
+      );
+    },
+    [authorizedRequest, withScopeQuery]
   );
 
   const toggleAccountPause = useCallback(
@@ -647,6 +665,7 @@ export function useTradingSocket() {
     updateAccount,
     deleteAccount,
     testAccountConnection,
+    refreshAccountPortfolio,
     toggleAccountPause,
     copyStrategyFrom,
     resetPaperAccount,

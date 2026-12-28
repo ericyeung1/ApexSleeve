@@ -48,6 +48,9 @@ import {
   type CompiledStrategySpec,
 } from '../strategy-engine/specEngine';
 import { collectPhase2Notices } from '../strategy-engine/strategyRoutes';
+import {
+  shouldSyncLiveEquityBaseline,
+} from '../accounts/portfolioSyncMath';
 import type { PortfolioRepository } from './portfolioRepository';
 
 function getUtcDateString(ts: number): string {
@@ -730,6 +733,48 @@ export class PortfolioService {
       }
     }
     this.persistConfig();
+  }
+
+  public syncLiveEquityBaseline(
+    liveEquityUsdt: number,
+    hadPriorLiveWalletSnapshot: boolean
+  ): boolean {
+    const decision = shouldSyncLiveEquityBaseline({
+      mode: this.config.mode,
+      liveEquityUsdt,
+      initialPaperEquity: this.initialEnv.initialPaperEquity,
+      startingEquity: this.startingEquity,
+      dayStartEquity: this.dayStartEquity,
+      tradeCount: this.execRepo.getTradeCount(),
+      hadPriorLiveWalletSnapshot,
+    });
+
+    if (
+      !decision.syncStartingEquity &&
+      !decision.syncDayStartEquity &&
+      !decision.syncSleeveAllocations
+    ) {
+      return false;
+    }
+
+    if (decision.syncStartingEquity) {
+      this.startingEquity = Number(liveEquityUsdt.toFixed(2));
+    }
+    if (decision.syncDayStartEquity) {
+      this.dayStartEquity = Number(liveEquityUsdt.toFixed(2));
+      this.dayStartDate = getUtcDateString(Date.now());
+    }
+    if (decision.syncSleeveAllocations) {
+      const sleeves = this.execRepo.getSleeves();
+      if (sleeves.length > 0) {
+        const perSleeve = Number((liveEquityUsdt / sleeves.length).toFixed(2));
+        for (const s of sleeves) {
+          this.execRepo.updateSleeve({ ...s, allocatedEquity: perSleeve });
+        }
+      }
+    }
+    this.persistConfig();
+    return true;
   }
 
   private hasCredentialsConfigured(): boolean {

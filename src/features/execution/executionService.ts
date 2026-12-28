@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type {
+  AccountPortfolioRefreshResult,
   BotConfig,
   ExecutionStats,
   ExitReason,
@@ -15,6 +16,10 @@ import type {
   TradingSymbol,
   WalletSnapshot,
 } from '../../../shared/schemas/trading';
+import {
+  computeBybitPositionSyncPlan,
+  normalizeWalletCoinHoldings,
+} from '../accounts/portfolioSyncMath';
 import type {
   SpotCollateralOverlay,
   StrategySizingMode,
@@ -2449,6 +2454,9 @@ export class ExecutionService {
 
   public handlePrivateWallet(wallet: BybitWalletBalance): void {
     const prev = this.execRepo.getWalletSnapshot();
+    const normalizedCoins = normalizeWalletCoinHoldings(wallet.coins);
+    const resolvedCoins =
+      normalizedCoins.length > 0 ? normalizedCoins : prev?.coins;
     const resolvedCollateralRatio =
       wallet.collateralValueRatio !== undefined && wallet.collateralValueRatio !== null
         ? wallet.collateralValueRatio
@@ -2475,6 +2483,7 @@ export class ExecutionService {
       availableBalanceUsdt: wallet.availableBalanceUsdt,
       totalMarginBalanceUsdt: wallet.totalMarginBalanceUsdt,
       cumulativeFundingUsdt: this.execRepo.getCumulativeFundingUsdt(),
+      coins: resolvedCoins,
       btcSpotQty: wallet.btcSpotQty,
       btcSpotValueUsdt: wallet.btcSpotValueUsdt,
       collateralValueRatio: resolvedCollateralRatio,
@@ -2592,9 +2601,271 @@ export class ExecutionService {
   }
 
   /**
+   * Applies a deterministic position synchronization plan to SQLite positions & sleeve states.
+   */
+  private applyPositionSyncPlan(
+    remotePositions: readonly BybitPositionSnapshot[],
+    accountName: string
+  ): { imported: number; updated: number; closed: number; active: number } {
+    const localPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    const sleeves = this.execRepo.getSleeves();
+    const plan = computeBybitPositionSyncPlan({
+      remotePositions,
+      localPositions,
+      sleeves,
+      accountId: this.execRepo.getAccountId(),
+      accountName,
+      nowMs: Date.now(),
+    });
+
+    for (const delId of plan.toDeleteSleeveIds) {
+      this.execRepo.deletePositionBySleeveId(delId);
+    }
+    for (const pos of plan.toUpsert) {
+      this.execRepo.upsertPosition(pos);
+    }
+    for (const upd of plan.sleeveSideUpdates) {
+      const sleeve = this.execRepo.getSleeveById(upd.sleeveId);
+      if (sleeve && sleeve.currentSide !== upd.currentSide) {
+        this.execRepo.updateSleeve({ ...sleeve, currentSide: upd.currentSide });
+      }
+    }
+
+    return {
+      imported: plan.importedCount,
+      updated: plan.updatedCount,
+      closed: plan.closedCount,
+      active: plan.activeRemoteCount,
+    };
+  }
+
+  /**
+   * Non-destructive live portfolio pull from Bybit V5:
+   * - Syncs server clock, pulls Unified Trading Account wallet balance & coin holdings
+   * - Pulls live open linear perpetual positions & stop orders and updates local SQLite positions
+   * - Never mutates or places orders/stops on Bybit during a read-only refresh
+   */
+  public async pullPortfolioFromBybit(opts?: {
+    accountName?: string;
+  }): Promise<AccountPortfolioRefreshResult> {
+    const started = Date.now();
+    const config = this.getConfig();
+    const accountId = this.execRepo.getAccountId();
+    const accountName = opts?.accountName ?? accountId;
+
+    if (config.mode === 'PAPER') {
+      const localPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+      const sleeves = this.execRepo.getSleeves();
+      const posBySleeve = new Map(localPositions.map((p) => [p.sleeveId, p]));
+      let repaired = 0;
+      for (const s of sleeves) {
+        const expectedSide = posBySleeve.get(s.id)?.side ?? null;
+        if (s.currentSide !== expectedSide) {
+          this.execRepo.updateSleeve({ ...s, currentSide: expectedSide });
+          repaired += 1;
+        }
+      }
+      const wallet = this.getWalletSnapshot();
+      this.execRepo.saveWalletSnapshot(wallet);
+      const syncedAt = Date.now();
+      return {
+        ok: true,
+        accountId,
+        accountName,
+        mode: config.mode,
+        walletSynced: true,
+        positionsSynced: true,
+        totalEquityUsdt: wallet.totalEquityUsdt,
+        availableBalanceUsdt: wallet.availableBalanceUsdt,
+        openPositionCount: localPositions.length,
+        importedPositions: 0,
+        updatedPositions: repaired,
+        closedPositions: 0,
+        coinCount: wallet.coins?.length ?? 0,
+        latencyMs: Math.max(1, syncedAt - started),
+        syncedAt,
+        message: `Refreshed PAPER ledger ($${wallet.totalEquityUsdt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}, ${localPositions.length} open position${localPositions.length === 1 ? '' : 's'})`,
+      };
+    }
+
+    if (!this.bybit.hasCredentials()) {
+      const syncedAt = Date.now();
+      return {
+        ok: false,
+        accountId,
+        accountName,
+        mode: config.mode,
+        walletSynced: false,
+        positionsSynced: false,
+        totalEquityUsdt: null,
+        availableBalanceUsdt: null,
+        openPositionCount: this.execRepo.getPositions().length,
+        importedPositions: 0,
+        updatedPositions: 0,
+        closedPositions: 0,
+        coinCount: 0,
+        latencyMs: Math.max(1, syncedAt - started),
+        syncedAt,
+        message: `No Bybit API credentials configured for ${accountName} (${config.mode}).`,
+      };
+    }
+
+    await this.bybit.syncServerTime().catch(() => undefined);
+
+    let walletSynced = false;
+    let positionsSynced = false;
+    let totalEquityUsdt: number | null = null;
+    let availableBalanceUsdt: number | null = null;
+    let coinCount = 0;
+    let importedPositions = 0;
+    let updatedPositions = 0;
+    let closedPositions = 0;
+    const errors: string[] = [];
+
+    const [walletOutcome, collateralOutcome, positionsOutcome, stopOrdersOutcome] =
+      await Promise.allSettled([
+        this.bybit.fetchWalletBalance(),
+        this.bybit.fetchSpotCollateralInfo('BTC'),
+        this.bybit.fetchOpenPositions(),
+        this.bybit.fetchRealtimeOrders({ orderFilter: 'StopOrder' }),
+      ]);
+
+    if (walletOutcome.status === 'fulfilled') {
+      const wallet = walletOutcome.value;
+      if (collateralOutcome.status === 'fulfilled' && collateralOutcome.value) {
+        if (wallet.collateralValueRatio === undefined || wallet.collateralValueRatio === null) {
+          wallet.collateralValueRatio = collateralOutcome.value.collateralRatio;
+        }
+        if (wallet.estimatedBorrowAprPct === undefined || wallet.estimatedBorrowAprPct === null) {
+          wallet.estimatedBorrowAprPct = collateralOutcome.value.estimatedBorrowAprPct;
+        }
+      }
+      this.handlePrivateWallet(wallet);
+      walletSynced = true;
+      totalEquityUsdt = wallet.totalEquityUsdt;
+      availableBalanceUsdt = wallet.availableBalanceUsdt;
+      coinCount = normalizeWalletCoinHoldings(wallet.coins).length;
+    } else {
+      const msg =
+        walletOutcome.reason instanceof Error
+          ? walletOutcome.reason.message
+          : 'Failed to fetch Bybit wallet balance';
+      errors.push(`Wallet: ${msg}`);
+    }
+
+    if (positionsOutcome.status === 'fulfilled') {
+      const remotePositions = positionsOutcome.value;
+      const stopOrders =
+        stopOrdersOutcome.status === 'fulfilled' ? stopOrdersOutcome.value : [];
+
+      const discoveredSymbols = remotePositions
+        .map((p) => p.symbol)
+        .filter((sym) => /^[A-Z0-9]{2,20}USDT$/.test(sym));
+      if (discoveredSymbols.length > 0) {
+        this.marketData.ensureSymbolsLoaded(discoveredSymbols);
+      }
+
+      const stopsBySymbol = new Map<TradingSymbol, number>();
+      for (const ord of stopOrders) {
+        if (
+          ord.stopOrderType === 'StopLoss' ||
+          ord.stopOrderType === 'PartialStopLoss' ||
+          ord.stopOrderType === 'TrailingStop'
+        ) {
+          stopsBySymbol.set(ord.symbol, (stopsBySymbol.get(ord.symbol) ?? 0) + 1);
+        }
+      }
+
+      this.liveExchangePositions.clear();
+      for (const remote of remotePositions) {
+        const stopCount =
+          (stopsBySymbol.get(remote.symbol) ?? 0) +
+          (remote.stopLoss && remote.stopLoss > 0 ? 1 : 0);
+        this.liveExchangePositions.set(remote.symbol, {
+          symbol: remote.symbol,
+          side: remote.side,
+          size: remote.size,
+          avgPrice: remote.avgPrice,
+          stopLoss: remote.stopLoss,
+          takeProfit: remote.takeProfit,
+          conditionalStopCount: stopCount,
+        });
+      }
+
+      const syncStats = this.applyPositionSyncPlan(remotePositions, accountName);
+      importedPositions = syncStats.imported;
+      updatedPositions = syncStats.updated;
+      closedPositions = syncStats.closed;
+      positionsSynced = true;
+    } else {
+      const msg =
+        positionsOutcome.reason instanceof Error
+          ? positionsOutcome.reason.message
+          : 'Failed to fetch Bybit open positions';
+      errors.push(`Positions: ${msg}`);
+    }
+
+    const syncedAt = Date.now();
+    const latencyMs = Math.max(1, syncedAt - started);
+    const openPositionCount = this.execRepo.getPositions().length;
+    const ok = walletSynced && positionsSynced;
+
+    if (!ok) {
+      return {
+        ok: false,
+        accountId,
+        accountName,
+        mode: config.mode,
+        walletSynced,
+        positionsSynced,
+        totalEquityUsdt,
+        availableBalanceUsdt,
+        openPositionCount,
+        importedPositions,
+        updatedPositions,
+        closedPositions,
+        coinCount,
+        latencyMs,
+        syncedAt,
+        message: errors.join(' | ') || `Failed to sync Bybit ${config.mode} portfolio.`,
+      };
+    }
+
+    const deltaParts: string[] = [];
+    if (importedPositions > 0) deltaParts.push(`${importedPositions} imported`);
+    if (updatedPositions > 0) deltaParts.push(`${updatedPositions} updated`);
+    if (closedPositions > 0) deltaParts.push(`${closedPositions} closed`);
+    const deltaSuffix = deltaParts.length > 0 ? ` (${deltaParts.join(', ')})` : '';
+    const eqDisplay = (totalEquityUsdt ?? 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+
+    return {
+      ok: true,
+      accountId,
+      accountName,
+      mode: config.mode,
+      walletSynced,
+      positionsSynced,
+      totalEquityUsdt,
+      availableBalanceUsdt,
+      openPositionCount,
+      importedPositions,
+      updatedPositions,
+      closedPositions,
+      coinCount,
+      latencyMs,
+      syncedAt,
+      message: `Synced Bybit ${config.mode} portfolio: $${eqDisplay} equity, ${openPositionCount} open position${openPositionCount === 1 ? '' : 's'}${deltaSuffix}, ${coinCount} asset${coinCount === 1 ? '' : 's'} (${latencyMs}ms)`,
+    };
+  }
+
+  /**
    * Startup / post-reconnect crash reconciliation:
    * - Syncs Unified Account wallet balance from Bybit V5
    * - Fetches live Bybit open positions and active conditional/TP-SL stop orders
+   * - Synchronizes local SQLite positions with Bybit live positions
    * - Repairs any live exchange position missing exchange-native SL/TP protection via Partial TP/SL
    * - Flags net virtual-vs-exchange quantity drift per symbol
    */
@@ -2646,6 +2917,13 @@ export class ExecutionService {
         this.bybit.fetchOpenPositions(),
         this.bybit.fetchRealtimeOrders({ orderFilter: 'StopOrder' }).catch(() => []),
       ]);
+
+      const discoveredSymbols = remotePositions
+        .map((p) => p.symbol)
+        .filter((sym) => /^[A-Z0-9]{2,20}USDT$/.test(sym));
+      if (discoveredSymbols.length > 0) {
+        this.marketData.ensureSymbolsLoaded(discoveredSymbols);
+      }
 
       const stopsBySymbol = new Map<TradingSymbol, number>();
       for (const ord of stopOrders) {
@@ -2709,6 +2987,8 @@ export class ExecutionService {
           }
         }
       }
+
+      this.applyPositionSyncPlan(remotePositions, this.execRepo.getAccountId());
 
       const exposures = this.getNetSymbolExposures();
       const driftSymbols = exposures

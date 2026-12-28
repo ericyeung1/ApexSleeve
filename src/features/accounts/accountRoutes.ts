@@ -113,6 +113,81 @@ export function createAccountRoutes(deps: {
     }
   });
 
+  router.post('/accounts/refresh-portfolios', auth.requireAuth, async (req, res) => {
+    try {
+      const bodyAccountId =
+        typeof req.body?.accountId === 'string' && req.body.accountId.trim()
+          ? req.body.accountId.trim()
+          : undefined;
+      const scope = resolveViewScope(req);
+
+      if (bodyAccountId && bodyAccountId !== CONSOLIDATED_ACCOUNT_ID) {
+        const idCheck = AccountIdParamSchema.safeParse(bodyAccountId);
+        if (!idCheck.success) {
+          res.status(400).json({ error: 'Invalid account ID' });
+          return;
+        }
+        const result = await accountManager.refreshAccountPortfolio(idCheck.data);
+        res.json({
+          ok: result.ok,
+          refreshedCount: result.ok ? 1 : 0,
+          failedCount: result.ok ? 0 : 1,
+          result,
+          results: [result],
+          message: result.message,
+          accounts: accountManager.getAccountSummaries(),
+          state: accountManager.getDashboardState(scope),
+        });
+        return;
+      }
+
+      const summary = await accountManager.refreshAllAccountPortfolios();
+      res.json({
+        ...summary,
+        accounts: accountManager.getAccountSummaries(),
+        state: accountManager.getDashboardState(scope),
+      });
+    } catch (err) {
+      const status =
+        err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
+          ? err.statusCode
+          : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh Bybit portfolios',
+      });
+    }
+  });
+
+  router.post('/accounts/:accountId/refresh-portfolio', auth.requireAuth, async (req, res) => {
+    const idCheck = AccountIdParamSchema.safeParse(req.params.accountId);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid account ID' });
+      return;
+    }
+    try {
+      const result = await accountManager.refreshAccountPortfolio(idCheck.data);
+      const scope = resolveViewScope(req);
+      res.json({
+        ok: result.ok,
+        refreshedCount: result.ok ? 1 : 0,
+        failedCount: result.ok ? 0 : 1,
+        result,
+        results: [result],
+        message: result.message,
+        accounts: accountManager.getAccountSummaries(),
+        state: accountManager.getDashboardState(scope),
+      });
+    } catch (err) {
+      const status =
+        err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
+          ? err.statusCode
+          : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh Bybit account portfolio',
+      });
+    }
+  });
+
   router.post('/accounts/:accountId/test-connection', auth.requireAuth, async (req, res) => {
     const idCheck = AccountIdParamSchema.safeParse(req.params.accountId);
     if (!idCheck.success) {
@@ -121,7 +196,12 @@ export function createAccountRoutes(deps: {
     }
     try {
       const result = await accountManager.testAccountConnection(idCheck.data);
-      res.json(result);
+      const scope = resolveViewScope(req);
+      res.json({
+        ...result,
+        accounts: accountManager.getAccountSummaries(),
+        state: accountManager.getDashboardState(scope),
+      });
     } catch (err) {
       const status =
         err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'

@@ -8,7 +8,7 @@
     "start": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test src/features/strategy-engine/indicators.test.ts src/features/strategy-engine/specEngine.test.ts src/features/risk/risk.test.ts src/features/execution/liveExecutionMath.test.ts src/features/execution/executionAlgos.test.ts src/features/accounts/accounts.test.ts src/features/backtest/backtestEngine.test.ts src/features/strategy-lab/labRunner.test.ts src/features/strategy-lab/labResearch.test.ts src/utils/strategySetup.test.ts src/features/market-data/bybitClient.test.ts",
+    "test": "tsx --test src/features/strategy-engine/indicators.test.ts src/features/strategy-engine/specEngine.test.ts src/features/risk/risk.test.ts src/features/execution/liveExecutionMath.test.ts src/features/execution/executionAlgos.test.ts src/features/accounts/accounts.test.ts src/features/accounts/portfolioSyncMath.test.ts src/features/backtest/backtestEngine.test.ts src/features/strategy-lab/labRunner.test.ts src/features/strategy-lab/labResearch.test.ts src/utils/strategySetup.test.ts src/features/market-data/bybitClient.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

@@ -7,6 +7,7 @@ import {
   Play,
   Plus,
   PlugZap,
+  RefreshCw,
   RotateCcw,
   Trash2,
   Wallet,
@@ -14,10 +15,12 @@ import {
 } from 'lucide-react';
 import type {
   AccountConnectionTestResult,
+  AccountPortfolioRefreshResult,
   AccountSummary,
   CreateBybitAccountInput,
   DashboardState,
   OrderMode,
+  PortfolioRefreshResponse,
   UpdateBybitAccountInput,
 } from '../../shared/schemas/trading';
 import type { MutationResult } from '../hooks/useTradingSocket';
@@ -25,6 +28,15 @@ import { formatPct, formatUsdt } from '../utils/format';
 import { getModeBadgeClass } from '../utils/modeStyles';
 import { AccountModal } from './AccountModal';
 import type { NavTabId } from './LayoutShell';
+
+function formatSyncTime(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts)) return 'Never synced';
+  return `Synced ${new Date(ts).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })}`;
+}
 
 function formatAlgoLabel(mode: OrderMode): string {
   switch (mode) {
@@ -50,6 +62,9 @@ interface AccountsViewProps {
   onTestConnection: (
     accountId: string
   ) => Promise<MutationResult<AccountConnectionTestResult>>;
+  onRefreshPortfolio: (
+    accountId?: string
+  ) => Promise<MutationResult<PortfolioRefreshResponse>>;
   onTogglePause: (accountId: string, paused: boolean) => Promise<MutationResult>;
   onResetPaper: (accountId: string) => Promise<MutationResult>;
 }
@@ -62,6 +77,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   onUpdateAccount,
   onDeleteAccount,
   onTestConnection,
+  onRefreshPortfolio,
   onTogglePause,
   onResetPaper,
 }) => {
@@ -70,7 +86,16 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmResetId, setConfirmResetId] = useState<string | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
+  const [refreshingAccountId, setRefreshingAccountId] = useState<string | null>(null);
+  const [refreshingAll, setRefreshingAll] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, AccountConnectionTestResult>>({});
+  const [refreshResults, setRefreshResults] = useState<
+    Record<string, AccountPortfolioRefreshResult>
+  >({});
+  const [fleetRefreshBanner, setFleetRefreshBanner] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const accounts = state.accounts;
@@ -130,6 +155,49 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     }
   };
 
+  const handleRefreshAccount = async (acct: AccountSummary) => {
+    setActionError(null);
+    setFleetRefreshBanner(null);
+    setRefreshingAccountId(acct.id);
+    try {
+      const res = await onRefreshPortfolio(acct.id);
+      if (res.ok && res.data) {
+        const single = res.data.result ?? res.data.results?.[0];
+        if (single) {
+          setRefreshResults((prev) => ({ ...prev, [acct.id]: single }));
+        }
+      } else if (!res.needsAuth) {
+        setActionError(res.error ?? `Failed to refresh portfolio for ${acct.name}`);
+      }
+    } finally {
+      setRefreshingAccountId(null);
+    }
+  };
+
+  const handleRefreshAll = async () => {
+    setActionError(null);
+    setFleetRefreshBanner(null);
+    setRefreshingAll(true);
+    try {
+      const res = await onRefreshPortfolio('ALL');
+      if (res.ok && res.data) {
+        const nextMap: Record<string, AccountPortfolioRefreshResult> = {};
+        for (const item of res.data.results ?? []) {
+          nextMap[item.accountId] = item;
+        }
+        setRefreshResults((prev) => ({ ...prev, ...nextMap }));
+        setFleetRefreshBanner({
+          ok: res.data.ok,
+          message: res.data.message,
+        });
+      } else if (!res.needsAuth) {
+        setActionError(res.error ?? 'Failed to refresh Bybit portfolios');
+      }
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
+
   const handleDelete = async (accountId: string) => {
     setActionError(null);
     setBusyAccountId(accountId);
@@ -174,6 +242,19 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+          <button
+            type="button"
+            disabled={refreshingAll || refreshingAccountId !== null}
+            onClick={() => void handleRefreshAll()}
+            data-testid="accounts-refresh-all-btn"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[38px]"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${refreshingAll ? 'animate-spin text-accent-primary' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{refreshingAll ? 'Refreshing...' : 'Refresh All'}</span>
+          </button>
           <button
             type="button"
             onClick={() => handleViewPortfolio('ALL')}
@@ -250,6 +331,25 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         </div>
       </div>
 
+      {fleetRefreshBanner && (
+        <div
+          role="status"
+          data-testid="accounts-refresh-status"
+          className={`rounded-lg border px-3.5 py-2.5 text-xs flex items-center gap-2 ${
+            fleetRefreshBanner.ok
+              ? 'border-semantic-green/40 bg-semantic-green-muted/40 text-semantic-green'
+              : 'border-semantic-amber/40 bg-semantic-amber-muted/40 text-semantic-amber'
+          }`}
+        >
+          {fleetRefreshBanner.ok ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          ) : (
+            <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          )}
+          <span>{fleetRefreshBanner.message}</span>
+        </div>
+      )}
+
       {actionError && (
         <div
           role="alert"
@@ -265,19 +365,21 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-border-subtle text-[11px] uppercase tracking-wider text-text-muted">
-                <th className="py-3 px-4 font-medium w-[23%]">Account &amp; Bybit Auth</th>
-                <th className="py-3 px-3 font-medium w-[20%]">Running Strategy</th>
-                <th className="py-3 px-3 font-medium text-right w-[15%]">Equity &amp; Share</th>
-                <th className="py-3 px-3 font-medium text-right w-[15%]">Daily / Unrealized</th>
+                <th className="py-3 px-4 font-medium w-[22%]">Account &amp; Bybit Auth</th>
+                <th className="py-3 px-3 font-medium w-[17%]">Running Strategy</th>
+                <th className="py-3 px-3 font-medium text-right w-[13%]">Equity &amp; Share</th>
+                <th className="py-3 px-3 font-medium text-right w-[14%]">Daily / Unrealized</th>
                 <th className="py-3 px-3 font-medium text-right w-[11%]">Performance</th>
-                <th className="py-3 px-4 font-medium text-right w-[16%]">Actions</th>
+                <th className="py-3 px-4 font-medium text-right w-[23%]">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle text-xs">
               {accounts.map((acct) => {
                 const isSelected = state.selectedAccountId === acct.id;
                 const test = testResults[acct.id];
-                const isBusy = busyAccountId === acct.id;
+                const refreshRes = refreshResults[acct.id];
+                const isRefreshing = refreshingAll || refreshingAccountId === acct.id;
+                const isBusy = busyAccountId === acct.id || isRefreshing;
                 const credLabel =
                   acct.credentialSource === 'STORED'
                     ? `Stored ${acct.apiKeyMasked || '••••'}`
@@ -301,7 +403,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                           {acct.mode}
                         </span>
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-text-muted font-mono">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-text-muted font-mono">
                         <span
                           className={
                             acct.botPaused ? 'text-semantic-amber' : 'text-semantic-green'
@@ -309,14 +411,42 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                         >
                           {acct.botPaused ? 'Paused' : 'Running'}
                         </span>
-                        {acct.label && <span>· {acct.label}</span>}
-                        {acct.bybitUid && <span>· UID {acct.bybitUid}</span>}
-                        <span>· {credLabel}</span>
+                        {acct.label && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{acct.label}</span>
+                          </>
+                        )}
+                        {acct.bybitUid && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>UID {acct.bybitUid}</span>
+                          </>
+                        )}
                       </div>
+                      <div className="mt-0.5 text-[11px] text-text-muted font-mono tabular-nums">
+                        {credLabel} · {formatSyncTime(acct.lastSyncedAt)}
+                      </div>
+                      {refreshRes && (
+                        <div
+                          role="status"
+                          data-testid={`account-refresh-result-${acct.id}`}
+                          className={`mt-1.5 inline-flex items-center gap-1 text-[11px] ${
+                            refreshRes.ok ? 'text-semantic-green' : 'text-semantic-red'
+                          }`}
+                        >
+                          {refreshRes.ok ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span>{refreshRes.message}</span>
+                        </div>
+                      )}
                       {test && (
                         <div
                           role="status"
-                          className={`mt-1.5 inline-flex items-center gap-1 text-[11px] ${
+                          className={`mt-1 inline-flex items-center gap-1 text-[11px] ${
                             test.ok ? 'text-semantic-green' : 'text-semantic-red'
                           }`}
                         >
@@ -380,74 +510,123 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     </td>
 
                     <td className="py-3.5 px-4 align-top text-right">
-                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleViewPortfolio(acct.id)}
-                          className="rounded border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-[11px] font-medium text-accent-primary hover:bg-accent-primary/20 transition-colors whitespace-nowrap"
-                        >
-                          Portfolio
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleConfigureStrategy(acct.id)}
-                          title="Configure strategy for this account"
-                          className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap"
-                        >
-                          <Layers className="h-3 w-3" aria-hidden="true" />
-                          <span>Strategy</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => handleTogglePause(acct)}
-                          aria-label={acct.botPaused ? `Resume ${acct.name}` : `Pause ${acct.name}`}
-                          className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap"
-                        >
-                          {acct.botPaused ? (
-                            <>
-                              <Play className="h-3 w-3 text-semantic-green" aria-hidden="true" />
-                              <span>Resume</span>
-                            </>
-                          ) : (
-                            <>
-                              <Pause className="h-3 w-3 text-semantic-amber" aria-hidden="true" />
-                              <span>Pause</span>
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => handleTest(acct)}
-                          aria-label={`Test connection for ${acct.name}`}
-                          className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap"
-                        >
-                          <PlugZap className="h-3 w-3" aria-hidden="true" />
-                          <span>Test</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(acct)}
-                          aria-label={`Edit ${acct.name}`}
-                          className="inline-flex items-center justify-center rounded border border-border-strong bg-surface p-1.5 text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                        </button>
-                        {acct.mode === 'PAPER' &&
-                          (confirmResetId === acct.id ? (
+                      <div className="flex flex-col items-end gap-1.5">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleRefreshAccount(acct)}
+                            aria-label={`Refresh portfolio for ${acct.name}`}
+                            data-testid={`refresh-account-btn-${acct.id}`}
+                            title="Pull latest wallet balance, holdings, and open positions from Bybit"
+                            className="inline-flex items-center gap-1 rounded border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-[11px] font-medium text-accent-primary hover:bg-accent-primary/20 disabled:opacity-50 transition-colors whitespace-nowrap"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${isRefreshing ? 'animate-spin' : ''}`}
+                              aria-hidden="true"
+                            />
+                            <span>{isRefreshing ? 'Syncing' : 'Refresh'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleViewPortfolio(acct.id)}
+                            className="rounded border border-border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap"
+                          >
+                            Portfolio
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleConfigureStrategy(acct.id)}
+                            title="Configure strategy for this account"
+                            className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap"
+                          >
+                            <Layers className="h-3 w-3" aria-hidden="true" />
+                            <span>Strategy</span>
+                          </button>
+                        </div>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleTogglePause(acct)}
+                            aria-label={acct.botPaused ? `Resume ${acct.name}` : `Pause ${acct.name}`}
+                            className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap"
+                          >
+                            {acct.botPaused ? (
+                              <>
+                                <Play className="h-3 w-3 text-semantic-green" aria-hidden="true" />
+                                <span>Resume</span>
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="h-3 w-3 text-semantic-amber" aria-hidden="true" />
+                                <span>Pause</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleTest(acct)}
+                            aria-label={`Test connection for ${acct.name}`}
+                            className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap"
+                          >
+                            <PlugZap className="h-3 w-3" aria-hidden="true" />
+                            <span>Test</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(acct)}
+                            aria-label={`Edit ${acct.name}`}
+                            className="inline-flex items-center justify-center rounded border border-border-strong bg-surface p-1.5 text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          {acct.mode === 'PAPER' &&
+                            (confirmResetId === acct.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleResetPaper(acct.id)}
+                                  className="rounded bg-semantic-amber px-2 py-1.5 text-[11px] font-semibold text-surface whitespace-nowrap"
+                                >
+                                  Confirm Reset
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmResetId(null)}
+                                  className="rounded border border-border-strong px-2 py-1.5 text-[11px] text-text-secondary whitespace-nowrap"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setConfirmResetId(acct.id)}
+                                aria-label={`Reset paper ledger for ${acct.name}`}
+                                title="Reset paper trades and equity back to starting capital"
+                                className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-semantic-amber hover:border-semantic-amber/50 disabled:opacity-50 transition-colors whitespace-nowrap"
+                              >
+                                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                <span>Reset</span>
+                              </button>
+                            ))}
+                          {confirmDeleteId === acct.id ? (
                             <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
                                 disabled={isBusy}
-                                onClick={() => void handleResetPaper(acct.id)}
-                                className="rounded bg-semantic-amber px-2 py-1.5 text-[11px] font-semibold text-surface whitespace-nowrap"
+                                onClick={() => handleDelete(acct.id)}
+                                className="rounded bg-semantic-red px-2 py-1.5 text-[11px] font-semibold text-text-primary whitespace-nowrap"
                               >
-                                Confirm Reset
+                                Confirm
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setConfirmResetId(null)}
+                                onClick={() => setConfirmDeleteId(null)}
                                 className="rounded border border-border-strong px-2 py-1.5 text-[11px] text-text-secondary whitespace-nowrap"
                               >
                                 Cancel
@@ -456,50 +635,20 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                           ) : (
                             <button
                               type="button"
-                              disabled={isBusy}
-                              onClick={() => setConfirmResetId(acct.id)}
-                              aria-label={`Reset paper ledger for ${acct.name}`}
-                              title="Reset paper trades and equity back to starting capital"
-                              className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-semantic-amber hover:border-semantic-amber/50 disabled:opacity-50 transition-colors whitespace-nowrap"
+                              disabled={accounts.length <= 1 || isBusy}
+                              onClick={() => setConfirmDeleteId(acct.id)}
+                              aria-label={`Delete ${acct.name}`}
+                              title={
+                                accounts.length <= 1
+                                  ? 'Cannot delete last remaining account'
+                                  : 'Delete account'
+                              }
+                              className="inline-flex items-center justify-center rounded border border-border-strong bg-surface p-1.5 text-text-secondary hover:text-semantic-red hover:border-semantic-red/50 disabled:opacity-30 transition-colors"
                             >
-                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                              <span>Reset</span>
+                              <Trash2 className="h-3.5 w-3.5" />
                             </button>
-                          ))}
-                        {confirmDeleteId === acct.id ? (
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleDelete(acct.id)}
-                              className="rounded bg-semantic-red px-2 py-1.5 text-[11px] font-semibold text-text-primary whitespace-nowrap"
-                            >
-                              Confirm
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="rounded border border-border-strong px-2 py-1.5 text-[11px] text-text-secondary whitespace-nowrap"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={accounts.length <= 1 || isBusy}
-                            onClick={() => setConfirmDeleteId(acct.id)}
-                            aria-label={`Delete ${acct.name}`}
-                            title={
-                              accounts.length <= 1
-                                ? 'Cannot delete last remaining account'
-                                : 'Delete account'
-                            }
-                            className="inline-flex items-center justify-center rounded border border-border-strong bg-surface p-1.5 text-text-muted hover:text-semantic-red hover:border-semantic-red/40 disabled:opacity-35 transition-colors"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
+                          )}
+                        </div>
                       </div>
                     </td>
                   </tr>
@@ -514,7 +663,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       <section className="lg:hidden space-y-3">
         {accounts.map((acct) => {
           const test = testResults[acct.id];
-          const isBusy = busyAccountId === acct.id;
+          const refreshRes = refreshResults[acct.id];
+          const isRefreshing = refreshingAll || refreshingAccountId === acct.id;
+          const isBusy = busyAccountId === acct.id || isRefreshing;
           return (
             <div
               key={acct.id}
@@ -533,7 +684,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] font-mono text-text-muted mt-0.5">
-                    {acct.preset} · {acct.riskProfile} · {formatAlgoLabel(acct.orderMode)}
+                    {acct.preset} · {acct.riskProfile} · {formatSyncTime(acct.lastSyncedAt)}
                   </p>
                 </div>
                 <span
@@ -570,6 +721,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 </div>
               </div>
 
+              {refreshRes && (
+                <div
+                  role="status"
+                  className={`flex items-center gap-1.5 text-[11px] ${
+                    refreshRes.ok ? 'text-semantic-green' : 'text-semantic-red'
+                  }`}
+                >
+                  {refreshRes.ok ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{refreshRes.message}</span>
+                </div>
+              )}
+
               {test && (
                 <div
                   className={`flex items-center gap-1.5 text-[11px] ${
@@ -590,15 +757,28 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleRefreshAccount(acct)}
+                  aria-label={`Refresh portfolio for ${acct.name}`}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-primary/15 border border-accent-primary/40 px-3 py-2 text-xs font-medium text-accent-primary disabled:opacity-50 min-h-[44px] whitespace-nowrap"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{isRefreshing ? 'Syncing...' : 'Refresh'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleViewPortfolio(acct.id)}
-                  className="flex-1 rounded-md bg-accent-primary/15 border border-accent-primary/40 px-3 py-2 text-xs font-medium text-accent-primary min-h-[40px] whitespace-nowrap"
+                  className="flex-1 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-primary min-h-[44px] whitespace-nowrap"
                 >
                   View Portfolio
                 </button>
                 <button
                   type="button"
                   onClick={() => handleConfigureStrategy(acct.id)}
-                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[40px] whitespace-nowrap"
+                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[44px] whitespace-nowrap"
                 >
                   Strategy
                 </button>
@@ -606,7 +786,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   type="button"
                   disabled={isBusy}
                   onClick={() => handleTogglePause(acct)}
-                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[40px] whitespace-nowrap"
+                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[44px] whitespace-nowrap"
                 >
                   {acct.botPaused ? 'Resume' : 'Pause'}
                 </button>
@@ -614,7 +794,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   type="button"
                   disabled={isBusy}
                   onClick={() => handleTest(acct)}
-                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[40px] whitespace-nowrap"
+                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[44px] whitespace-nowrap"
                 >
                   Test
                 </button>

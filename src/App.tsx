@@ -27,6 +27,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('overview');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [killModalOpen, setKillModalOpen] = useState(false);
+  const [refreshingPortfolio, setRefreshingPortfolio] = useState(false);
 
   const socket = useTradingSocket();
 
@@ -161,6 +162,18 @@ export default function App() {
     [guardWrite, socket]
   );
 
+  const handleRefreshPortfolio = useCallback(
+    async (accountId?: string) => {
+      setRefreshingPortfolio(true);
+      try {
+        return await guardWrite(() => socket.refreshAccountPortfolio(accountId));
+      } finally {
+        setRefreshingPortfolio(false);
+      }
+    },
+    [guardWrite, socket]
+  );
+
   const handleToggleAccountPause = useCallback(
     (accountId: string, paused: boolean) =>
       guardWrite(() => socket.toggleAccountPause(accountId, paused)),
@@ -249,6 +262,8 @@ export default function App() {
       state={socket.state}
       wsConnected={socket.wsConnected}
       authStatus={socket.authStatus}
+      refreshingPortfolio={refreshingPortfolio}
+      onRefreshPortfolio={() => handleRefreshPortfolio(socket.selectedAccountId)}
       onOpenAuth={() => setAuthModalOpen(true)}
       onOpenKillSwitch={() => setKillModalOpen(true)}
     >
@@ -296,6 +311,8 @@ export default function App() {
               onPlaceManualOrder={handlePlaceManualOrder}
               onUpdatePositionStops={handleUpdatePositionStops}
               onSync={handleSync}
+              onRefreshPortfolio={handleRefreshPortfolio}
+              refreshingPortfolio={refreshingPortfolio}
               onSelectAccount={socket.selectAccount}
               onNavigateTab={setActiveTab}
             />
@@ -310,6 +327,7 @@ export default function App() {
               onUpdateAccount={handleUpdateAccount}
               onDeleteAccount={handleDeleteAccount}
               onTestConnection={handleTestAccountConnection}
+              onRefreshPortfolio={handleRefreshPortfolio}
               onTogglePause={handleToggleAccountPause}
               onResetPaper={handleResetPaperAccount}
             />

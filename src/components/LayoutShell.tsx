@@ -10,6 +10,7 @@ import {
   Lock,
   MoreHorizontal,
   OctagonAlert,
+  RefreshCw,
   ShieldAlert,
   Unlock,
   Wallet,
@@ -72,6 +73,8 @@ interface LayoutShellProps {
   state: DashboardState | null;
   wsConnected: boolean;
   authStatus: AuthStatus;
+  refreshingPortfolio?: boolean;
+  onRefreshPortfolio?: () => Promise<unknown>;
   onOpenAuth: () => void;
   onOpenKillSwitch: () => void;
   children: React.ReactNode;
@@ -85,6 +88,8 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   state,
   wsConnected,
   authStatus,
+  refreshingPortfolio = false,
+  onRefreshPortfolio,
   onOpenAuth,
   onOpenKillSwitch,
   children,
@@ -266,6 +271,28 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
               </span>
             </div>
 
+            {onRefreshPortfolio && (
+              <button
+                type="button"
+                disabled={refreshingPortfolio}
+                onClick={() => void onRefreshPortfolio()}
+                title={
+                  isConsolidated
+                    ? 'Pull latest portfolios from all Bybit accounts'
+                    : `Pull latest Bybit portfolio for ${state?.selectedAccountName ?? 'account'}`
+                }
+                aria-label="Refresh Bybit portfolio"
+                data-testid="topbar-refresh-portfolio-btn"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[36px]"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${refreshingPortfolio ? 'animate-spin text-accent-primary' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{refreshingPortfolio ? 'Syncing...' : 'Refresh'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenAuth}
@@ -297,14 +324,14 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
         </header>
 
         {/* Mobile Compact Sticky Top Header */}
-        <header className="lg:hidden sticky top-0 z-30 h-[52px] border-b border-border-subtle bg-surface-elevated/95 backdrop-blur-sm px-2.5 flex items-center justify-between gap-2">
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] border-b border-border-subtle bg-surface-elevated/95 backdrop-blur-sm px-2.5 flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {accounts.length > 0 ? (
               <select
                 aria-label="Active portfolio account"
                 value={selectedAccountId}
                 onChange={(e) => onSelectAccount(e.target.value)}
-                className="rounded-md border border-border-strong bg-surface px-2 py-1 text-xs font-medium text-text-primary focus:border-accent-primary focus:outline-none min-h-[40px] max-w-[144px] truncate"
+                className="rounded-md border border-border-strong bg-surface px-1.5 py-1 text-xs font-medium text-text-primary focus:border-accent-primary focus:outline-none min-h-[38px] max-w-[104px] truncate"
               >
                 <option value="ALL">All ({accounts.length})</option>
                 {accounts.map((acct) => (
@@ -320,12 +347,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 {modeBadgeLabel}
               </span>
             )}
-            <span className="font-mono text-xs font-semibold tabular-nums text-text-primary truncate">
+            <span className="font-mono text-xs font-semibold tabular-nums text-text-primary whitespace-nowrap">
               {formatUsdt(totalEquity)}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <span
               className={`font-mono text-[11px] font-medium tabular-nums whitespace-nowrap ${
                 dailyPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
@@ -340,11 +367,26 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 bybitWsUp ? 'bg-semantic-green' : 'bg-semantic-red'
               }`}
             />
+            {onRefreshPortfolio && (
+              <button
+                type="button"
+                disabled={refreshingPortfolio}
+                onClick={() => void onRefreshPortfolio()}
+                aria-label="Refresh Bybit portfolio"
+                data-testid="mobile-refresh-portfolio-btn"
+                className="inline-flex items-center justify-center rounded-md text-text-secondary hover:bg-surface-hover hover:text-text-primary disabled:opacity-50 transition-colors min-h-[44px] min-w-[38px]"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${refreshingPortfolio ? 'animate-spin text-accent-primary' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenAuth}
               aria-label={authStatus.authenticated ? 'Controls unlocked' : 'Unlock write controls'}
-              className="inline-flex items-center justify-center rounded-md text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors min-h-[44px] min-w-[44px] -mr-1.5"
+              className="inline-flex items-center justify-center rounded-md text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors min-h-[44px] min-w-[38px] -mr-1"
             >
               {authStatus.authenticated ? (
                 <Unlock className="h-4 w-4 text-semantic-green" aria-hidden="true" />
