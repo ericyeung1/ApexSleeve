@@ -22,6 +22,7 @@ import type {
 } from '../../shared/schemas/trading';
 import type { MutationResult } from '../hooks/useTradingSocket';
 import { formatPct, formatUsdt } from '../utils/format';
+import { getModeBadgeClass } from '../utils/modeStyles';
 import { AccountModal } from './AccountModal';
 import type { NavTabId } from './LayoutShell';
 
@@ -157,12 +158,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     }
   };
 
-  const modeTagClass = (mode: AccountSummary['mode']) =>
-    mode === 'MAINNET'
-      ? 'bg-semantic-red-muted text-semantic-red border-semantic-red/40'
-      : mode === 'TESTNET'
-        ? 'bg-semantic-amber-muted text-semantic-amber border-semantic-amber/40'
-        : 'bg-accent-primary/15 text-accent-primary border-accent-primary/40';
+  const modeTagClass = (mode: AccountSummary['mode']) => getModeBadgeClass(mode);
 
   return (
     <div className="space-y-5">
@@ -173,15 +169,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             Bybit Accounts &amp; Independent Strategy Desks
           </h2>
           <p className="text-xs text-text-muted mt-0.5">
-            Configure multiple Bybit Mainnet, Testnet, or Paper accounts—each running its own strategy preset, risk cap, and execution algorithm.
+            Configure multiple Bybit Mainnet, Demo Trading, Testnet, or Paper accounts—each running its own strategy preset, risk cap, and execution algorithm.
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
           <button
             type="button"
             onClick={() => handleViewPortfolio('ALL')}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap shrink-0 min-h-[38px]"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[38px]"
           >
             <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
             <span>All-Accounts Portfolio</span>
@@ -189,7 +185,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           <button
             type="button"
             onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-surface hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 min-h-[38px]"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-surface hover:opacity-90 transition-opacity whitespace-nowrap min-h-[44px] sm:min-h-[38px]"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Add Bybit Account</span>

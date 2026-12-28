@@ -852,6 +852,110 @@ export class ExecutionRepository {
     };
   }
 
+  public saveSpotOverlayState(state: {
+    enabled: boolean;
+    symbol: TradingSymbol;
+    targetWeight: number;
+    btcHaircutPct: number;
+    usdtBorrowAprPct: number;
+    spotFeeBps: number;
+    paperBtcQty: number;
+    paperUsdtCash: number;
+    lastSpotRebalanceAt: number;
+    lastBorrowAccrualAt: number;
+    lastFundingSettleAt: number;
+    updatedAt?: number;
+  }): void {
+    this.db
+      .prepare(`
+        INSERT INTO account_spot_overlay_state (
+          account_id, enabled, symbol, target_weight, btc_haircut_pct, usdt_borrow_apr_pct,
+          spot_fee_bps, paper_btc_qty, paper_usdt_cash, last_spot_rebalance_at,
+          last_borrow_accrual_at, last_funding_settle_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id) DO UPDATE SET
+          enabled = excluded.enabled,
+          symbol = excluded.symbol,
+          target_weight = excluded.target_weight,
+          btc_haircut_pct = excluded.btc_haircut_pct,
+          usdt_borrow_apr_pct = excluded.usdt_borrow_apr_pct,
+          spot_fee_bps = excluded.spot_fee_bps,
+          paper_btc_qty = excluded.paper_btc_qty,
+          paper_usdt_cash = excluded.paper_usdt_cash,
+          last_spot_rebalance_at = excluded.last_spot_rebalance_at,
+          last_borrow_accrual_at = excluded.last_borrow_accrual_at,
+          last_funding_settle_at = excluded.last_funding_settle_at,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        this.accountId,
+        state.enabled ? 1 : 0,
+        state.symbol,
+        state.targetWeight,
+        state.btcHaircutPct,
+        state.usdtBorrowAprPct,
+        state.spotFeeBps,
+        state.paperBtcQty,
+        state.paperUsdtCash,
+        state.lastSpotRebalanceAt,
+        state.lastBorrowAccrualAt,
+        state.lastFundingSettleAt,
+        state.updatedAt ?? Date.now()
+      );
+  }
+
+  public getSpotOverlayState(): {
+    enabled: boolean;
+    symbol: TradingSymbol;
+    targetWeight: number;
+    btcHaircutPct: number;
+    usdtBorrowAprPct: number;
+    spotFeeBps: number;
+    paperBtcQty: number;
+    paperUsdtCash: number;
+    lastSpotRebalanceAt: number;
+    lastBorrowAccrualAt: number;
+    lastFundingSettleAt: number;
+    updatedAt: number;
+  } | null {
+    interface SpotOverlayRow {
+      enabled: number;
+      symbol: string;
+      target_weight: number;
+      btc_haircut_pct: number;
+      usdt_borrow_apr_pct: number;
+      spot_fee_bps: number;
+      paper_btc_qty: number;
+      paper_usdt_cash: number;
+      last_spot_rebalance_at: number;
+      last_borrow_accrual_at: number;
+      last_funding_settle_at: number;
+      updated_at: number;
+    }
+    const row = this.db
+      .prepare('SELECT * FROM account_spot_overlay_state WHERE account_id = ?')
+      .get(this.accountId) as SpotOverlayRow | undefined;
+    if (!row) return null;
+    return {
+      enabled: row.enabled === 1,
+      symbol: row.symbol as TradingSymbol,
+      targetWeight: row.target_weight,
+      btcHaircutPct: row.btc_haircut_pct,
+      usdtBorrowAprPct: row.usdt_borrow_apr_pct,
+      spotFeeBps: row.spot_fee_bps,
+      paperBtcQty: row.paper_btc_qty,
+      paperUsdtCash: row.paper_usdt_cash,
+      lastSpotRebalanceAt: row.last_spot_rebalance_at,
+      lastBorrowAccrualAt: row.last_borrow_accrual_at,
+      lastFundingSettleAt: row.last_funding_settle_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public clearSpotOverlayState(): void {
+    this.db.prepare('DELETE FROM account_spot_overlay_state WHERE account_id = ?').run(this.accountId);
+  }
+
   public insertTrade(trade: TradeRecord): void {
     this.db
       .prepare(`

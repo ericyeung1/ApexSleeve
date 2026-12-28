@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import type { StrategySpec } from '../../../shared/schemas/strategySpec';
 import {
   SymbolSchema,
+  type AccountProvisionResult,
+  type AccountProvisionStep,
   type AgentRun,
   type BotConfig,
   type Candle,
@@ -11,6 +13,9 @@ import {
   type OrderMode,
   type PortfolioKpis,
   type PresetName,
+  type RebalancePreviewCandidate,
+  type RebalancePreviewExit,
+  type RebalancePreviewResponse,
   type SleeveState,
   type SystemLog,
   type SystemLogLevel,
@@ -30,6 +35,7 @@ import {
 } from '../market-data/marketDataService';
 import {
   checkDailyDrawdownBreaker,
+  computeSpotCollateralRebalance,
   isSpotRebalanceDue,
 } from '../risk/riskMath';
 import {
@@ -48,9 +54,17 @@ function getUtcDateString(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
-function getNext4hCloseMs(nowMs: number): number {
-  const intervalMs = 4 * 60 * 60 * 1000;
+export function getNextCandleCloseMs(nowMs: number, timeframe: Timeframe = '4H'): number {
+  const intervalMs = timeframeToMs(timeframe);
   return (Math.floor(nowMs / intervalMs) + 1) * intervalMs;
+}
+
+function extractBaseCoinFromSymbol(symbol: string): string {
+  const upper = symbol.trim().toUpperCase();
+  if (upper.endsWith('USDT') && upper.length > 4) {
+    return upper.slice(0, -4);
+  }
+  return upper;
 }
 
 export function buildSleevesForPreset(
@@ -155,6 +169,10 @@ export class PortfolioService {
   private rebalanceTimer: NodeJS.Timeout | null = null;
   private activeCompiledSpec: CompiledStrategySpec | null = null;
   private lastSpotRebalanceAt: number = 0;
+  private dynamicTopCandidateOrder: TradingSymbol[] = [];
+  private dynamicCandidateIntervalMap = new Map<TradingSymbol, number>();
+  private lastDynamicBatchCloseTime: number = 0;
+  private lastDailyDigestDateUtc: string = '';
 
   private accountName: string;
   private onModeSwitched?: (targetMode: TradingMode) => Promise<void>;
@@ -188,6 +206,12 @@ export class PortfolioService {
       this.config = {
         ...existing.config,
         disableDrawdownAutoFlatten: existing.config.disableDrawdownAutoFlatten ?? false,
+        utaMaxMmRatePct: existing.config.utaMaxMmRatePct ?? 65,
+        utaMaxBorrowUsdt: existing.config.utaMaxBorrowUsdt ?? 0,
+        autoDeleverageEnabled: existing.config.autoDeleverageEnabled ?? true,
+        delistingGuardHours: existing.config.delistingGuardHours ?? 48,
+        maxEntrySpreadBps: existing.config.maxEntrySpreadBps ?? 50,
+        dailyDigestEnabled: existing.config.dailyDigestEnabled ?? false,
         tradingSymbols,
         activeCustomStrategyId: existing.config.activeCustomStrategyId ?? null,
       };
@@ -226,6 +250,12 @@ export class PortfolioService {
         maxDailyDrawdownPct: 10,
         disableDrawdownAutoFlatten: false,
         maxGrossLeverageCap: 6,
+        utaMaxMmRatePct: 65,
+        utaMaxBorrowUsdt: 0,
+        autoDeleverageEnabled: true,
+        delistingGuardHours: 48,
+        maxEntrySpreadBps: 50,
+        dailyDigestEnabled: false,
         botPaused: false,
         dailyDrawdownTripped: false,
         lastRebalanceAt: now,
@@ -241,6 +271,13 @@ export class PortfolioService {
 
   public setActiveCustomStrategy(spec: StrategySpec | null): void {
     this.activeCompiledSpec = spec ? compileStrategySpec(spec) : null;
+    if (spec?.spotCollateralOverlay?.enabled && this.executionService) {
+      this.executionService.syncPaperSpotOverlayConfig(spec.spotCollateralOverlay);
+      const persistedTs = this.executionService.getPersistedLastSpotRebalanceAt();
+      if (persistedTs > 0 && this.lastSpotRebalanceAt === 0) {
+        this.lastSpotRebalanceAt = persistedTs;
+      }
+    }
   }
 
   public getActiveCustomStrategy(): StrategySpec | null {
@@ -299,7 +336,7 @@ export class PortfolioService {
     this.execRepo.clearAllPositions();
     this.execRepo.replaceSleeves(customSleeves);
 
-    if (spec.spotCollateralOverlay?.enabled && this.executionService) {
+    if (this.config.mode === 'PAPER' && spec.spotCollateralOverlay?.enabled && this.executionService) {
       this.executionService.initPaperSpotCollateral(totalEq, spec.spotCollateralOverlay);
       this.lastSpotRebalanceAt = Date.now();
     } else if (this.executionService) {
@@ -336,28 +373,253 @@ export class PortfolioService {
     return { notices };
   }
 
+  public getLastSpotRebalanceAt(): number {
+    return this.lastSpotRebalanceAt;
+  }
+
+  public async provisionAccountForStrategy(
+    spec: {
+      id: string;
+      name: string;
+      risk: Pick<StrategySpec['risk'], 'marginMode'>;
+      spotCollateralOverlay?: StrategySpec['spotCollateralOverlay'];
+    },
+    options?: { executeInitialSpotRebalance?: boolean }
+  ): Promise<AccountProvisionResult> {
+    const mode = this.config.mode;
+    const accountId = this.getAccountId();
+    const executedAt = Date.now();
+    const steps: AccountProvisionStep[] = [];
+
+    if (mode === 'PAPER') {
+      if (spec.spotCollateralOverlay?.enabled && this.executionService) {
+        if (!this.executionService.getPaperSpotOverlayState()) {
+          this.executionService.initPaperSpotCollateral(
+            this.getTotalEquity(),
+            spec.spotCollateralOverlay
+          );
+          this.lastSpotRebalanceAt = Date.now();
+        }
+        steps.push({
+          step: 'Paper Spot Collateral',
+          status: 'SKIPPED',
+          detail: `PAPER mode: kept virtual ${spec.spotCollateralOverlay.symbol} spot collateral simulation (${Math.round(spec.spotCollateralOverlay.targetWeight * 100)}% target); skipped Bybit API calls.`,
+        });
+      } else {
+        steps.push({
+          step: 'Bybit UTA Provisioning',
+          status: 'SKIPPED',
+          detail: 'PAPER mode active — skipped live exchange margin, position mode, and collateral API calls.',
+        });
+      }
+
+      this.log(
+        'INFO',
+        'AccountProvision',
+        `Provisioning skipped for "${spec.name}" on ${this.accountName} (PAPER mode)`,
+        { accountId, mode, strategyId: spec.id, steps }
+      );
+      return {
+        accountId,
+        mode,
+        strategyId: spec.id,
+        strategyName: spec.name,
+        executedAt,
+        steps,
+      };
+    }
+
+    const bybit = this.executionService?.getBybitClient();
+    if (!bybit || !bybit.hasCredentials()) {
+      steps.push({
+        step: 'Bybit Credentials',
+        status: 'ERROR',
+        detail: `No Bybit API credentials configured on ${this.accountName} (${mode}).`,
+      });
+      this.log(
+        'ERROR',
+        'AccountProvision',
+        `Cannot provision ${this.accountName} (${mode}) for "${spec.name}": missing Bybit API credentials`,
+        { accountId, mode, strategyId: spec.id, steps }
+      );
+      return {
+        accountId,
+        mode,
+        strategyId: spec.id,
+        strategyName: spec.name,
+        executedAt,
+        steps,
+      };
+    }
+
+    // 1. Set UTA margin mode
+    const overlay = spec.spotCollateralOverlay;
+    const targetMarginMode =
+      overlay?.enabled || spec.risk.marginMode === 'CROSS'
+        ? 'REGULAR_MARGIN'
+        : 'ISOLATED_MARGIN';
+    const marginRes = await bybit.setAccountMarginMode(targetMarginMode);
+    steps.push({
+      step: 'UTA Margin Mode',
+      status: !marginRes.ok ? 'ERROR' : marginRes.skipped ? 'SKIPPED' : 'OK',
+      detail: marginRes.message,
+    });
+
+    // 2. Set linear USDT position mode to One-Way (mode: 0)
+    const posModeRes = await bybit.setPositionModeOneWay('USDT');
+    steps.push({
+      step: 'Position Mode (One-Way)',
+      status: !posModeRes.ok ? 'ERROR' : posModeRes.skipped ? 'SKIPPED' : 'OK',
+      detail: posModeRes.message,
+    });
+
+    // 3. Spot Collateral Overlay setup (collateral switch + balance check + optional immediate rebalance)
+    if (overlay?.enabled) {
+      const baseCoin = extractBaseCoinFromSymbol(overlay.symbol);
+      const collatRes = await bybit.setCollateralSwitch(baseCoin, true);
+      const btcCollateralRatio = Math.max(0.1, Math.min(1, 1 - (overlay.btcHaircutPct ?? 5.0) / 100));
+
+      try {
+        const wallet = await bybit.fetchWalletBalance(btcCollateralRatio);
+        this.executionService.handlePrivateWallet(wallet);
+
+        const coinEntry = wallet.coins?.find((c) => c.coin.toUpperCase() === baseCoin);
+        // On Bybit Demo, if setCollateralSwitch returned an error but wallet reports collateralSwitch === true, treat as SKIPPED
+        const effectiveCollatStatus: AccountProvisionStep['status'] =
+          collatRes.ok
+            ? collatRes.skipped
+              ? 'SKIPPED'
+              : 'OK'
+            : coinEntry?.collateralSwitch === true
+              ? 'SKIPPED'
+              : 'ERROR';
+        const effectiveCollatDetail =
+          !collatRes.ok && coinEntry?.collateralSwitch === true
+            ? `${baseCoin} collateral switch already ON in UTA wallet (${collatRes.message})`
+            : collatRes.message;
+        steps.push({
+          step: `Collateral Switch (${baseCoin})`,
+          status: effectiveCollatStatus,
+          detail: effectiveCollatDetail,
+        });
+
+        const marketPrice = this.marketData.getPrice(overlay.symbol);
+        const spotValueUsdt =
+          coinEntry && coinEntry.usdValue > 0
+            ? coinEntry.usdValue
+            : baseCoin === 'BTC' && (wallet.btcSpotValueUsdt ?? 0) > 0
+              ? (wallet.btcSpotValueUsdt ?? 0)
+              : Math.max(0, coinEntry?.walletBalance ?? (baseCoin === 'BTC' ? (wallet.btcSpotQty ?? 0) : 0)) *
+                (marketPrice > 0 ? marketPrice : 0);
+
+        const totalEquity = wallet.totalEquityUsdt;
+        const currentWeightPct =
+          totalEquity > 0 ? Number(((spotValueUsdt / totalEquity) * 100).toFixed(1)) : 0;
+        const targetWeightPct = Number((overlay.targetWeight * 100).toFixed(1));
+
+        if (options?.executeInitialSpotRebalance === true) {
+          const rebal = await this.executionService.rebalanceSpotCollateral(overlay);
+          const nowTs = Date.now();
+          this.lastSpotRebalanceAt = nowTs;
+          if (typeof this.executionService.recordSpotRebalanceTimestamp === 'function') {
+            this.executionService.recordSpotRebalanceTimestamp(nowTs, overlay);
+          }
+          steps.push({
+            step: `Initial Spot ${baseCoin} Rebalance`,
+            status: rebal.action === 'HOLD' ? 'SKIPPED' : 'OK',
+            detail: `Current ${currentWeightPct}% vs target ${targetWeightPct}% (${overlay.symbol}) -> ${rebal.reason}`,
+          });
+        } else {
+          const warnDetail = `Spot ${baseCoin} weight is ${currentWeightPct}% vs target ${targetWeightPct}% (${overlay.symbol}); initial rebalance skipped (not opted in).`;
+          steps.push({
+            step: `Initial Spot ${baseCoin} Rebalance`,
+            status: 'WARN',
+            detail: warnDetail,
+          });
+          this.log('WARN', 'AccountProvision', `[${this.accountName}] ${warnDetail}`);
+        }
+      } catch (err) {
+        steps.push({
+          step: `Collateral Switch (${baseCoin})`,
+          status: !collatRes.ok ? 'ERROR' : collatRes.skipped ? 'SKIPPED' : 'OK',
+          detail: collatRes.message,
+        });
+        const msg = err instanceof Error ? err.message : String(err);
+        steps.push({
+          step: `Initial Spot ${baseCoin} Rebalance`,
+          status: 'ERROR',
+          detail: `Failed to refresh wallet or rebalance ${overlay.symbol}: ${msg}`,
+        });
+      }
+    }
+
+    const hasError = steps.some((s) => s.status === 'ERROR');
+    const hasWarn = steps.some((s) => s.status === 'WARN');
+    const summaryLevel: SystemLogLevel = hasError ? 'ERROR' : hasWarn ? 'WARN' : 'INFO';
+    const summaryCounts = steps.map((s) => `${s.step}=${s.status}`).join(' · ');
+
+    this.log(
+      summaryLevel,
+      'AccountProvision',
+      `Provisioned ${this.accountName} (${mode}) for "${spec.name}": ${summaryCounts}`,
+      {
+        accountId,
+        mode,
+        strategyId: spec.id,
+        strategyName: spec.name,
+        steps,
+      }
+    );
+    this.onStateChanged?.();
+
+    return {
+      accountId,
+      mode,
+      strategyId: spec.id,
+      strategyName: spec.name,
+      executedAt,
+      steps,
+    };
+  }
+
+  public getDynamicTopCandidateOrder(): TradingSymbol[] {
+    return [...this.dynamicTopCandidateOrder];
+  }
+
   public async refreshDynamicScannerUniverse(spec: StrategySpec): Promise<TradingSymbol[]> {
+    const topN = Math.max(1, Math.min(200, spec.universe.topN ?? 10));
     const candidates = await this.marketData.scanDynamicUniverse({
-      topN: spec.universe.topN ?? 20,
+      topN,
       minDailyQuoteVolumeUsdt: spec.universe.minDailyQuoteVolumeUsdt ?? 10_000_000,
       minListingAgeDays: spec.universe.minListingAgeDays ?? 5,
       maxSpreadBps: spec.universe.maxSpreadBps ?? 10,
       excludeTradFi: spec.universe.excludeTradFi ?? true,
       rankBy: spec.universe.rankBy,
     });
-    const scannedSymbols = candidates.map((c) => c.symbol);
-    if (scannedSymbols.length === 0) return this.config.tradingSymbols;
+    // Strictly cap eligible entry candidates to topN (e.g. Top 10 worst 24h losers)
+    const topNCandidates = candidates.slice(0, topN);
+    const topNSymbols = topNCandidates.map((c) => c.symbol);
+    if (topNSymbols.length === 0) return this.config.tradingSymbols;
+
+    this.dynamicTopCandidateOrder = topNSymbols;
+    this.dynamicCandidateIntervalMap.clear();
+    for (const c of topNCandidates) {
+      this.dynamicCandidateIntervalMap.set(c.symbol, c.fundingIntervalHour);
+    }
 
     // Keep any currently open position symbols so active positions stay monitored until exit
     const openSymbols = this.execRepo
       .getPositions((sym) => this.marketData.getPrice(sym))
       .map((p) => p.symbol);
-    const mergedSymbols = Array.from(new Set([...openSymbols, ...scannedSymbols]));
+    const mergedSymbols = Array.from(new Set([...openSymbols, ...topNSymbols]));
 
-    const toLoad = Array.from(
-      new Set([...mergedSymbols, spec.universe.benchmarkSymbol as TradingSymbol])
-    );
-    this.marketData.ensureSymbolsLoaded(toLoad, spec.universe.timeframe);
+    const benchmarkSym = (spec.universe.benchmarkSymbol || 'BTCUSDT') as TradingSymbol;
+    const toHydrate = Array.from(new Set([...mergedSymbols, benchmarkSym]));
+    const minBarsToFetch = Math.max(260, (spec.universe.minHistoryBars ?? 60) + 60);
+
+    // Await genuine Bybit REST hydration for the strategy timeframe (e.g. '1D') & sync dynamic Public WS
+    await this.marketData.hydrateSymbolsForTimeframe(toHydrate, spec.universe.timeframe, minBarsToFetch);
+    this.marketData.syncPublicWsSubscriptions(toHydrate);
 
     const existingById = new Map(this.execRepo.getSleeves().map((s) => [s.id, s]));
     const totalEq = this.getTotalEquity();
@@ -371,7 +633,7 @@ export class PortfolioService {
     this.log(
       'INFO',
       'DynamicScanner',
-      `Scanned Bybit linear perps -> selected ${candidates.length} candidates -> tracking ${mergedSymbols.length} symbols (rankBy=${spec.universe.rankBy})`
+      `Scanned Bybit linear perps -> ${candidates.length} passed liquidity/age/spread -> capped to top ${topNSymbols.length} (rankBy=${spec.universe.rankBy}, tracking ${mergedSymbols.length} total incl. open positions)`
     );
     this.onStateChanged?.();
     return mergedSymbols;
@@ -489,6 +751,31 @@ export class PortfolioService {
     this.executionService = executionService;
     this.onStateChanged = hooks.onStateChanged;
     this.onLogAppended = hooks.onLogAppended;
+    const persistedTs =
+      typeof executionService.getPersistedLastSpotRebalanceAt === 'function'
+        ? executionService.getPersistedLastSpotRebalanceAt()
+        : 0;
+    if (persistedTs > 0) {
+      this.lastSpotRebalanceAt = persistedTs;
+    }
+    if (typeof executionService.setReentryLockoutResolver === 'function') {
+      executionService.setReentryLockoutResolver(
+        () => this.activeCompiledSpec?.spec.rules.filters.reentryLockoutAfterStop !== false
+      );
+    }
+    if (typeof executionService.setDefaultTpOrderTypeResolver === 'function') {
+      executionService.setDefaultTpOrderTypeResolver(() => {
+        const spec = this.activeCompiledSpec?.spec;
+        if (
+          spec &&
+          spec.risk.tpRMultiple !== null &&
+          (spec.risk.sizingMode === 'FIXED_NOTIONAL_PCT' || spec.risk.marginMode === 'CROSS')
+        ) {
+          return 'Limit';
+        }
+        return 'Market';
+      });
+    }
   }
 
   public getConfig(): BotConfig {
@@ -532,6 +819,14 @@ export class PortfolioService {
       const wallet = this.execRepo.getWalletSnapshot();
       if (wallet && wallet.source === 'BYBIT_UNIFIED' && wallet.totalEquityUsdt > 0) {
         return wallet.totalEquityUsdt;
+      }
+    } else {
+      const paperOverlayEq =
+        typeof this.executionService?.getPaperSpotOverlayEquityUsdt === 'function'
+          ? this.executionService.getPaperSpotOverlayEquityUsdt()
+          : null;
+      if (paperOverlayEq !== null && paperOverlayEq !== undefined && paperOverlayEq > 0) {
+        return paperOverlayEq;
       }
     }
     const sleeves = this.execRepo.getSleeves();
@@ -836,27 +1131,310 @@ export class PortfolioService {
   }
 
   /**
+   * Executes an atomic cross-sectional rebalance cycle on benchmark bar close (e.g. 00:00 UTC 1D):
+   * 1) Scan & hydrate real timeframe candles for open positions + Top-N candidates
+   * 2) Refresh trailing-24h funding snapshots (+ settle Paper funding & borrow interest)
+   * 3) Process ALL exits first (FUNDING_EXIT, TIME_STOP, SIGNAL_EXIT) to free slots/margin
+   * 4) Execute persistent Spot BTC collateral rebalance if due
+   * 5) Evaluate & enter ONLY Top-N ranked candidates worst-loser-first up to maxConcurrentPositions
+   */
+  public async runDynamicCrossSectionalRebalanceBatch(benchmarkCandle: Candle): Promise<{
+    exitsExecuted: number;
+    entriesExecuted: number;
+    topCandidates: TradingSymbol[];
+  }> {
+    const compiled = this.activeCompiledSpec;
+    if (!compiled || compiled.spec.universe.symbolMode !== 'DYNAMIC_TOP_N') {
+      return { exitsExecuted: 0, entriesExecuted: 0, topCandidates: [] };
+    }
+    if (this.lastDynamicBatchCloseTime === benchmarkCandle.closeTime) {
+      return {
+        exitsExecuted: 0,
+        entriesExecuted: 0,
+        topCandidates: [...this.dynamicTopCandidateOrder],
+      };
+    }
+    this.lastDynamicBatchCloseTime = benchmarkCandle.closeTime;
+
+    const spec = compiled.spec;
+    const tf = spec.universe.timeframe;
+    const tfMs = timeframeToMs(tf);
+    const benchmarkSym = (spec.universe.benchmarkSymbol || 'BTCUSDT') as TradingSymbol;
+
+    // 1. Scan exchange-wide linear perps, cap strictly to topN, hydrate real timeframe candles & sync WS
+    try {
+      await this.refreshDynamicScannerUniverse(spec);
+    } catch (err) {
+      this.log(
+        'WARN',
+        'DynamicScanner',
+        `Scheduled scanner refresh failed on ${benchmarkCandle.symbol} close: ${err instanceof Error ? err.message : 'unknown'}`
+      );
+    }
+
+    // 1b. Run UTA MMR / Borrow / Delisting guardrails ahead of the batch cycle
+    if (typeof this.executionService?.enforceUtaAndDelistingGuardrails === 'function') {
+      await this.executionService
+        .enforceUtaAndDelistingGuardrails(spec.spotCollateralOverlay)
+        .catch(() => undefined);
+    }
+
+    const openPositionsBefore = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    const topCandidates =
+      this.dynamicTopCandidateOrder.length > 0
+        ? [...this.dynamicTopCandidateOrder]
+        : this.config.tradingSymbols.slice(0, spec.universe.topN ?? 10);
+
+    // 2. Refresh real trailing-24h funding snapshots for open positions + Top-N candidates
+    const fundingSymbols = Array.from(
+      new Set<TradingSymbol>([
+        ...openPositionsBefore.map((p) => p.symbol),
+        ...topCandidates,
+      ])
+    );
+    await this.marketData.refreshFundingSnapshotsBatch(
+      fundingSymbols,
+      this.dynamicCandidateIntervalMap
+    );
+
+    // In PAPER mode, accrue daily borrow interest and settle historical funding through barCloseTime BEFORE exit checks
+    if (this.config.mode === 'PAPER') {
+      this.executionService.accruePaperOverlayBorrowInterest(benchmarkCandle.closeTime);
+      await this.executionService.settlePaperFundingThrough(benchmarkCandle.closeTime);
+    }
+
+    const benchmarkCandles = this.marketData.getCandles(benchmarkSym, tf, 280);
+    const sleeveById = new Map(this.execRepo.getSleeves().map((s) => [s.id, s]));
+    let exitsExecuted = 0;
+    let entriesExecuted = 0;
+
+    // 3. EXITS FIRST — free slots and collateral margin before considering new entries
+    const openPositionsFresh = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    for (const pos of openPositionsFresh) {
+      const sleeve = sleeveById.get(pos.sleeveId);
+      if (!sleeve) continue;
+      const candles = this.marketData.getCandles(pos.symbol, tf, 280);
+      const series = computeSeriesIndicators(candles);
+      const latest = series.at(-1);
+      const barsSinceStop = this.getBarsSinceLastStop(sleeve.id, tf, benchmarkCandle.closeTime);
+      const barsHeld = Math.max(
+        1,
+        Math.floor((benchmarkCandle.closeTime - pos.openedAt) / tfMs) + 1
+      );
+      const fundingSnap = this.marketData.getFundingSnapshot(pos.symbol);
+      const cumPositionFundingPct =
+        pos.notionalUsdt > 0 ? ((pos.cumulativeFundingUsdt ?? 0) / pos.notionalUsdt) * 100 : 0;
+
+      const evalRes = evaluateCustomStrategySpec({
+        spec: compiled,
+        candles,
+        benchmarkCandles,
+        currentSide: pos.side,
+        lockoutDirection: sleeve.lockoutDirection,
+        barsSinceStop,
+        fundingRate8h: fundingSnap ? fundingSnap.latestRate * 100 : null,
+        sumFunding24h: fundingSnap?.sumFunding24h ?? null,
+        fundingIntervalHour: fundingSnap?.fundingIntervalHour ?? pos.fundingIntervalHour ?? null,
+        cumPositionFundingPct,
+        barsHeld,
+      });
+
+      this.execRepo.updateSleeve({
+        ...sleeve,
+        rawSignal: evalRes.rawSignal,
+        lockoutDirection: evalRes.nextLockoutDirection,
+        lockoutReason: evalRes.nextLockoutDirection ? sleeve.lockoutReason : null,
+        ema20: latest?.ema20 ?? sleeve.ema20,
+        atr14: latest?.atr14 ?? sleeve.atr14,
+        keltnerUpper: latest?.keltnerUpper ?? sleeve.keltnerUpper,
+        keltnerLower: latest?.keltnerLower ?? sleeve.keltnerLower,
+        supertrendValue: latest?.supertrendValue ?? sleeve.supertrendValue,
+        supertrendDir: latest?.supertrendDir ?? sleeve.supertrendDir,
+        ema200: latest?.ema200 ?? sleeve.ema200,
+        lastEvaluatedCloseTime: benchmarkCandle.closeTime,
+      });
+
+      if (!sleeve.enabled || this.config.botPaused) continue;
+
+      if (evalRes.action === 'EXIT_TO_FLAT') {
+        const exitReason = evalRes.exitReason ?? 'SIGNAL_EXIT';
+        if (exitReason === 'FUNDING_EXIT') {
+          this.log(
+            'RISK',
+            'FundingGuard',
+            `${pos.symbol}: ${evalRes.reason} — forcing market close`
+          );
+        }
+        const execPrice = this.marketData.getPrice(pos.symbol);
+        await this.executionService.closeSleevePosition({
+          position: pos,
+          exitPrice: execPrice,
+          reason: exitReason,
+          timestamp: Date.now(),
+        });
+        exitsExecuted += 1;
+      }
+    }
+
+    // 4. QUARTERLY / SCHEDULED SPOT BTC COLLATERAL REBALANCE (persisted in SQLite)
+    if (
+      spec.spotCollateralOverlay?.enabled &&
+      isSpotRebalanceDue(
+        this.lastSpotRebalanceAt || this.executionService.getPersistedLastSpotRebalanceAt(),
+        benchmarkCandle.closeTime,
+        spec.spotCollateralOverlay.rebalanceFreq
+      )
+    ) {
+      try {
+        await this.executionService.rebalanceSpotCollateral(
+          spec.spotCollateralOverlay,
+          benchmarkCandle.close
+        );
+        this.lastSpotRebalanceAt = benchmarkCandle.closeTime;
+        this.executionService.recordSpotRebalanceTimestamp(
+          benchmarkCandle.closeTime,
+          spec.spotCollateralOverlay
+        );
+      } catch (err) {
+        this.log(
+          'WARN',
+          'SpotCollateral',
+          `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
+        );
+      }
+    }
+
+    // 5. ENTRIES STRICTLY FROM TOP-N CANDIDATES, WORST-LOSER-FIRST UP TO maxConcurrentPositions
+    const refreshedSleevesBySym = new Map(
+      this.execRepo.getSleeves().map((s) => [s.symbol, s])
+    );
+    const minHistoryBars = spec.universe.minHistoryBars ?? 0;
+
+    for (const candidateSym of topCandidates) {
+      const sleeve = refreshedSleevesBySym.get(candidateSym);
+      if (!sleeve) continue;
+      const existingPos = this.execRepo.getPositionBySleeveId(sleeve.id);
+      if (existingPos) continue;
+
+      const candles = this.marketData.getCandles(candidateSym, tf, 280);
+      const closedCount = candles.filter((c) => c.confirmed).length;
+      const series = computeSeriesIndicators(candles);
+      const latest = series.at(-1);
+      const barsSinceStop = this.getBarsSinceLastStop(sleeve.id, tf, benchmarkCandle.closeTime);
+      const fundingSnap = this.marketData.getFundingSnapshot(candidateSym);
+
+      if (minHistoryBars > 0 && closedCount < minHistoryBars) {
+        this.execRepo.updateSleeve({
+          ...sleeve,
+          rawSignal: 0,
+          ema20: latest?.ema20 ?? sleeve.ema20,
+          atr14: latest?.atr14 ?? sleeve.atr14,
+          lastEvaluatedCloseTime: benchmarkCandle.closeTime,
+        });
+        continue;
+      }
+
+      const evalRes = evaluateCustomStrategySpec({
+        spec: compiled,
+        candles,
+        benchmarkCandles,
+        currentSide: null,
+        lockoutDirection: sleeve.lockoutDirection,
+        barsSinceStop,
+        fundingRate8h: fundingSnap ? fundingSnap.latestRate * 100 : null,
+        sumFunding24h: fundingSnap?.sumFunding24h ?? null,
+        fundingIntervalHour: fundingSnap?.fundingIntervalHour ?? null,
+        cumPositionFundingPct: 0,
+        barsHeld: 0,
+      });
+
+      this.execRepo.updateSleeve({
+        ...sleeve,
+        rawSignal: evalRes.rawSignal,
+        lockoutDirection: evalRes.nextLockoutDirection,
+        lockoutReason: evalRes.nextLockoutDirection ? sleeve.lockoutReason : null,
+        ema20: latest?.ema20 ?? sleeve.ema20,
+        atr14: latest?.atr14 ?? sleeve.atr14,
+        keltnerUpper: latest?.keltnerUpper ?? sleeve.keltnerUpper,
+        keltnerLower: latest?.keltnerLower ?? sleeve.keltnerLower,
+        supertrendValue: latest?.supertrendValue ?? sleeve.supertrendValue,
+        supertrendDir: latest?.supertrendDir ?? sleeve.supertrendDir,
+        ema200: latest?.ema200 ?? sleeve.ema200,
+        lastEvaluatedCloseTime: benchmarkCandle.closeTime,
+      });
+
+      if (!sleeve.enabled || this.config.botPaused) continue;
+
+      if (evalRes.action === 'OPEN_LONG' || evalRes.action === 'OPEN_SHORT') {
+        const openCount = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym)).length;
+        if (openCount >= spec.universe.maxConcurrentPositions) {
+          this.log(
+            'RISK',
+            'StrategyEngine',
+            `${candidateSym}: ${spec.name} entry skipped — maxConcurrentPositions (${spec.universe.maxConcurrentPositions}) reached`
+          );
+          break;
+        }
+        const execPrice = this.marketData.getPrice(candidateSym);
+        const refreshed = this.execRepo.getSleeveById(sleeve.id);
+        const effectiveAtr = latest?.atr14 ?? execPrice * 0.02;
+        if (refreshed && (latest?.atr14 !== null || evalRes.slPct !== null)) {
+          const opened = await this.executionService.openSleevePosition({
+            sleeve: refreshed,
+            side: evalRes.action === 'OPEN_LONG' ? 'LONG' : 'SHORT',
+            entryPrice: execPrice,
+            atr14: effectiveAtr,
+            timestamp: Date.now(),
+            slDistanceOverride: evalRes.slPct !== null ? evalRes.slPct / 100 : null,
+            tpRMultipleOverride: spec.risk.tpRMultiple,
+            isolatedMarginCapPct: spec.risk.isolatedMarginCapPct,
+            combinedPlannedSlCapPct: spec.risk.pyramiding.combinedPlannedSlCapPct,
+            marginMode: spec.risk.marginMode,
+            sizingMode: spec.risk.sizingMode,
+            slotNotionalPct: spec.risk.slotNotionalPct ?? null,
+            slTriggerBy: 'MarkPrice',
+            tpOrderType:
+              spec.risk.tpRMultiple !== null &&
+              (spec.risk.sizingMode === 'FIXED_NOTIONAL_PCT' || spec.risk.marginMode === 'CROSS')
+                ? 'Limit'
+                : 'Market',
+          });
+          if (opened) {
+            entriesExecuted += 1;
+          }
+        }
+      }
+    }
+
+    this.log(
+      'INFO',
+      'DynamicRebalance',
+      `[${spec.name}] Atomic ${tf} cross-sectional cycle complete: ${exitsExecuted} exit(s), ${entriesExecuted} entry(ies) from top ${topCandidates.length} candidates`
+    );
+    this.checkAndUpdateDrawdownBreaker();
+    this.recordEquitySnapshot();
+    this.onStateChanged?.();
+
+    return { exitsExecuted, entriesExecuted, topCandidates };
+  }
+
+  /**
    * Called strictly when a confirmed closed candle arrives for (symbol, timeframe).
    */
   public async onConfirmedClosedCandle(candle: Candle): Promise<void> {
-    // Refresh DYNAMIC_TOP_N universe & Spot BTC rebalance on benchmark close BEFORE sleeve checks
-    // (benchmarkSymbol e.g. BTCUSDT may not itself be inside the scanned Top-N loser sleeves!)
+    // Coordinate DYNAMIC_TOP_N strategies atomically on benchmark bar close (e.g. BTCUSDT 1D 00:00 UTC)
     let isBenchmarkClose = false;
     if (this.activeCompiledSpec) {
       const spec = this.activeCompiledSpec.spec;
       const benchmarkSym = spec.universe.benchmarkSymbol || 'BTCUSDT';
       isBenchmarkClose =
         candle.symbol === benchmarkSym && candle.timeframe === spec.universe.timeframe;
-      if (isBenchmarkClose && spec.universe.symbolMode === 'DYNAMIC_TOP_N') {
-        try {
-          await this.refreshDynamicScannerUniverse(spec);
-        } catch (err) {
-          this.log(
-            'WARN',
-            'DynamicScanner',
-            `Scheduled scanner refresh failed on ${candle.symbol} close: ${err instanceof Error ? err.message : 'unknown'}`
-          );
+      if (spec.universe.symbolMode === 'DYNAMIC_TOP_N') {
+        if (isBenchmarkClose) {
+          await this.runDynamicCrossSectionalRebalanceBatch(candle);
         }
+        // Individual altcoin closes do not run ad-hoc entries/exits out of order when DYNAMIC_TOP_N is active
+        return;
       }
     }
 
@@ -870,12 +1448,16 @@ export class PortfolioService {
         if (
           spec.spotCollateralOverlay?.enabled &&
           isSpotRebalanceDue(
-            this.lastSpotRebalanceAt ?? 0,
+            this.lastSpotRebalanceAt || this.executionService.getPersistedLastSpotRebalanceAt(),
             candle.closeTime,
             spec.spotCollateralOverlay.rebalanceFreq
           )
         ) {
           this.lastSpotRebalanceAt = candle.closeTime;
+          this.executionService.recordSpotRebalanceTimestamp(
+            candle.closeTime,
+            spec.spotCollateralOverlay
+          );
           void this.executionService
             .rebalanceSpotCollateral(spec.spotCollateralOverlay, candle.close)
             .catch((err) => {
@@ -1402,16 +1984,29 @@ export class PortfolioService {
       const differentMonth =
         now.getUTCFullYear() !== last.getUTCFullYear() ||
         now.getUTCMonth() !== last.getUTCMonth();
-      if (isFirstOfMonth && differentMonth) {
+
+      // Suppress legacy 1st-of-month sleeve equity reset when a custom fixed-notional or spot-overlay strategy is active
+      const activeSpec = this.activeCompiledSpec?.spec;
+      const suppressLegacyMonthly = Boolean(
+        activeSpec &&
+          (activeSpec.risk.sizingMode === 'FIXED_NOTIONAL_PCT' ||
+            activeSpec.spotCollateralOverlay?.enabled)
+      );
+      if (isFirstOfMonth && differentMonth && !suppressLegacyMonthly) {
         this.rebalanceSleeves('MONTHLY_AUTO');
       }
 
-      const overlay = this.activeCompiledSpec?.spec.spotCollateralOverlay;
+      const overlay = activeSpec?.spotCollateralOverlay;
+      const lastSpotTs =
+        this.lastSpotRebalanceAt ||
+        this.executionService?.getPersistedLastSpotRebalanceAt() ||
+        this.config.lastRebalanceAt;
       if (
         overlay?.enabled &&
-        isSpotRebalanceDue(this.lastSpotRebalanceAt || this.config.lastRebalanceAt, nowMs, overlay.rebalanceFreq)
+        isSpotRebalanceDue(lastSpotTs, nowMs, overlay.rebalanceFreq)
       ) {
         this.lastSpotRebalanceAt = nowMs;
+        this.executionService.recordSpotRebalanceTimestamp(nowMs, overlay);
         void this.executionService.rebalanceSpotCollateral(overlay).catch((err) => {
           this.log(
             'WARN',
@@ -1420,7 +2015,406 @@ export class PortfolioService {
           );
         });
       }
-    }, 60 * 60 * 1000);
+
+      // Enforce live UTA MMR, USDT borrow cap, and Bybit delisting guardrails
+      if (typeof this.executionService?.enforceUtaAndDelistingGuardrails === 'function') {
+        void this.executionService
+          .enforceUtaAndDelistingGuardrails(overlay)
+          .catch(() => undefined);
+      }
+
+      // Scheduled 00:05 UTC Daily Desk Digest (runs once per UTC day when enabled)
+      const utcDate = getUtcDateString(nowMs);
+      const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+      if (
+        this.config.dailyDigestEnabled &&
+        utcMinutes >= 5 &&
+        this.lastDailyDigestDateUtc !== utcDate
+      ) {
+        this.lastDailyDigestDateUtc = utcDate;
+        void this.sendDailyDeskDigest('SCHEDULED_UTC').catch(() => undefined);
+      }
+    }, 5 * 60 * 1000);
+  }
+
+  public async sendDailyDeskDigest(
+    trigger: 'SCHEDULED_UTC' | 'MANUAL' = 'MANUAL'
+  ): Promise<{ sent: boolean; summary: string }> {
+    const kpis = this.computeKpis();
+    const wallet = this.executionService.getWalletSnapshot();
+    const positions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    const strategyName = this.activeCompiledSpec?.spec.name ?? this.config.preset;
+    const btcWeightPct =
+      wallet.totalEquityUsdt > 0 && wallet.btcSpotValueUsdt !== undefined
+        ? Number(((wallet.btcSpotValueUsdt / wallet.totalEquityUsdt) * 100).toFixed(1))
+        : 0;
+    const mmrStr =
+      wallet.accountMmRatePct !== null && wallet.accountMmRatePct !== undefined
+        ? `${wallet.accountMmRatePct.toFixed(1)}%`
+        : 'n/a';
+    const borrowStr =
+      wallet.usdtBorrowBalance && wallet.usdtBorrowBalance > 0
+        ? `$${wallet.usdtBorrowBalance.toFixed(2)}`
+        : '$0.00';
+
+    const lines = [
+      `Account: ${this.accountName} (${this.config.mode})`,
+      `Strategy: ${strategyName} (${this.getPrimaryTimeframe()})`,
+      `Equity: $${kpis.totalEquity.toFixed(2)} | Daily PnL: ${kpis.dailyPnl >= 0 ? '+' : ''}$${kpis.dailyPnl.toFixed(2)} (${kpis.dailyPnlPct >= 0 ? '+' : ''}${kpis.dailyPnlPct.toFixed(2)}%)`,
+      `Open Positions: ${positions.length} | Gross Lev: ${kpis.activeGrossLeverage.toFixed(2)}x | Cum Funding: ${kpis.cumulativeFundingUsdt >= 0 ? '+' : ''}$${kpis.cumulativeFundingUsdt.toFixed(2)}`,
+      `UTA Health: MMR ${mmrStr} | Spot BTC ${btcWeightPct}% | USDT Borrow ${borrowStr}`,
+    ];
+    const summary = lines.join('\n');
+
+    if (typeof this.executionService?.sendDeskAlert === 'function') {
+      await this.executionService.sendDeskAlert(
+        'DAILY_DIGEST',
+        `Daily Desk Digest — ${this.accountName} (${getUtcDateString(Date.now())} UTC)`,
+        summary
+      );
+    }
+    this.log(
+      'INFO',
+      'DailyDigest',
+      `Dispatched ${trigger === 'SCHEDULED_UTC' ? 'scheduled 00:05 UTC' : 'manual'} desk digest for ${this.accountName}`
+    );
+    return { sent: true, summary };
+  }
+
+  /**
+   * Computes a read-only dry-run preview of the upcoming candle close rebalance (e.g. 00:00 UTC)
+   * without placing or cancelling any exchange orders.
+   */
+  public async previewNextRebalance(): Promise<RebalancePreviewResponse> {
+    const now = Date.now();
+    const compiled = this.activeCompiledSpec;
+    const spec = compiled?.spec ?? null;
+    const tf = this.getPrimaryTimeframe();
+    const tfMs = timeframeToMs(tf);
+    const nextCloseAt = getNextCandleCloseMs(now, tf);
+    const benchmarkSym = ((spec?.universe.benchmarkSymbol || 'BTCUSDT') as TradingSymbol);
+
+    const openPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    const openBySymbol = new Map(openPositions.map((p) => [p.symbol, p]));
+    const maxConcurrent = spec?.universe.maxConcurrentPositions ?? Math.max(1, this.execRepo.getSleeves().length);
+    const minHistoryBars = spec?.universe.minHistoryBars ?? 0;
+    const maxHoldBars = spec?.risk.maxHoldBars ?? null;
+    const delistGuardHours = this.config.delistingGuardHours ?? 48;
+    const maxEntrySpreadBps = this.config.maxEntrySpreadBps ?? 50;
+
+    // Evaluate benchmark 24h return gate
+    const benchTicker = this.marketData.getTickers()[benchmarkSym];
+    const benchCandles = this.marketData.getCandles(benchmarkSym, tf, 280);
+    let benchmarkRet24hPct: number | null = benchTicker ? Number(benchTicker.change24hPct.toFixed(2)) : null;
+    if (benchmarkRet24hPct === null && benchCandles.length >= 2) {
+      const curr = benchCandles[benchCandles.length - 1];
+      const prev = benchCandles[benchCandles.length - 2];
+      if (prev.close > 0) {
+        benchmarkRet24hPct = Number((((curr.close - prev.close) / prev.close) * 100).toFixed(2));
+      }
+    }
+    const benchmarkGatePassed =
+      spec?.universe.symbolMode === 'DYNAMIC_TOP_N' && spec.universe.rankBy === 'LOSER_RET_24H'
+        ? benchmarkRet24hPct === null || benchmarkRet24hPct >= 0
+        : true;
+
+    // 1. Scan candidates (read-only) if DYNAMIC_TOP_N, else use configured tradingSymbols
+    const topN = spec?.universe.topN ?? 10;
+    let scannedList: Array<{
+      symbol: TradingSymbol;
+      lastPrice: number;
+      ret24hPct: number;
+      turnover24hUsdt: number;
+      spreadBps: number;
+      fundingIntervalHour: number;
+    }> = [];
+
+    if (spec?.universe.symbolMode === 'DYNAMIC_TOP_N') {
+      try {
+        const scanned = await this.marketData.scanDynamicUniverse({
+          minDailyQuoteVolumeUsdt: spec.universe.minDailyQuoteVolumeUsdt ?? 0,
+          maxSpreadBps: spec.universe.maxSpreadBps ?? 200,
+          minListingAgeDays: spec.universe.minListingAgeDays ?? 0,
+          excludeTradFi: spec.universe.excludeTradFi !== false,
+          rankBy: spec.universe.rankBy ?? 'LOSER_RET_24H',
+          topN,
+        });
+        scannedList = scanned.slice(0, Math.max(topN, 15)).map((c) => ({
+          symbol: c.symbol,
+          lastPrice: c.lastPrice,
+          ret24hPct: Number(c.price24hPct.toFixed(2)),
+          turnover24hUsdt: Math.round(c.turnover24h),
+          spreadBps: Number(c.spreadBps.toFixed(2)),
+          fundingIntervalHour: c.fundingIntervalHour,
+        }));
+      } catch {
+        scannedList = [];
+      }
+    }
+    if (scannedList.length === 0) {
+      const allTickers = this.marketData.getTickers();
+      scannedList = this.config.tradingSymbols.slice(0, 20).map((sym) => {
+        const t = allTickers[sym];
+        const ob = this.marketData.getOrderbook(sym);
+        const fSnap = this.marketData.getFundingSnapshot(sym);
+        return {
+          symbol: sym,
+          lastPrice: t?.price ?? this.marketData.getPrice(sym),
+          ret24hPct: Number((t?.change24hPct ?? 0).toFixed(2)),
+          turnover24hUsdt: 0,
+          spreadBps: Number((ob?.spreadBps ?? 0).toFixed(2)),
+          fundingIntervalHour: fSnap?.fundingIntervalHour ?? 8,
+        };
+      });
+    }
+
+    // Refresh funding snapshots for open positions + top scanned candidates
+    const fundingBatchSyms = Array.from(
+      new Set<TradingSymbol>([
+        ...openPositions.map((p) => p.symbol),
+        ...scannedList.slice(0, topN).map((c) => c.symbol),
+      ])
+    );
+    await this.marketData
+      .refreshFundingSnapshotsBatch(fundingBatchSyms, this.dynamicCandidateIntervalMap)
+      .catch(() => undefined);
+
+    // 2. Project Exits at next close
+    const exits: RebalancePreviewExit[] = [];
+    for (const pos of openPositions) {
+      const projectedBarsHeld = Math.max(
+        (pos.barsHeld ?? 0) + 1,
+        Math.floor(Math.max(0, nextCloseAt - pos.openedAt) / tfMs)
+      );
+      const fundingSnap = this.marketData.getFundingSnapshot(pos.symbol);
+      const sumFunding24h = fundingSnap?.sumFunding24h ?? null;
+      const fundingIntervalHour =
+        fundingSnap?.fundingIntervalHour ?? pos.fundingIntervalHour ?? null;
+      const cumFundingPct =
+        pos.notionalUsdt > 0
+          ? Number((((pos.cumulativeFundingUsdt ?? 0) / pos.notionalUsdt) * 100).toFixed(3))
+          : 0;
+      const hoursToDelisting = this.marketData.getHoursUntilDelisting(pos.symbol, now);
+
+      let exitType: RebalancePreviewExit['exitType'] | null = null;
+      let reason = '';
+
+      if (delistGuardHours > 0 && hoursToDelisting !== null && hoursToDelisting <= delistGuardHours) {
+        exitType = 'DELISTING_GUARD';
+        reason = `Scheduled Bybit delisting in ${Math.max(0, hoursToDelisting).toFixed(1)}h (<= ${delistGuardHours}h guard)`;
+      } else if (compiled && spec) {
+        const candles = this.marketData.getCandles(pos.symbol, tf, 280);
+        const evalRes = evaluateCustomStrategySpec({
+          spec: compiled,
+          candles,
+          benchmarkCandles: benchCandles,
+          currentSide: pos.side,
+          lockoutDirection: null,
+          barsHeld: projectedBarsHeld,
+          fundingRate8h: fundingSnap ? fundingSnap.latestRate * 100 : null,
+          sumFunding24h,
+          fundingIntervalHour,
+          cumPositionFundingPct: cumFundingPct,
+        });
+        if (evalRes.action === 'EXIT_TO_FLAT') {
+          exitType = evalRes.exitReason ?? 'SIGNAL_EXIT';
+          reason = evalRes.reason;
+        }
+      } else if (maxHoldBars !== null && projectedBarsHeld >= maxHoldBars) {
+        exitType = 'TIME_STOP';
+        reason = `Max hold ${maxHoldBars} bars reached`;
+      }
+
+      if (exitType) {
+        exits.push({
+          sleeveId: pos.sleeveId,
+          symbol: pos.symbol,
+          side: pos.side,
+          reason,
+          exitType,
+          barsHeld: projectedBarsHeld,
+          maxHoldBars,
+          unrealizedPnlUsdt: pos.unrealizedPnl,
+          sumFunding24hPct: sumFunding24h !== null ? Number((sumFunding24h * 100).toFixed(4)) : null,
+          cumFundingPct,
+          fundingIntervalHour,
+          hoursToDelisting,
+        });
+      }
+    }
+
+    const availableSlotsAfterExits = Math.max(0, maxConcurrent - (openPositions.length - exits.length));
+    let remainingSlots = availableSlotsAfterExits;
+
+    // 3. Evaluate ranked candidates
+    const minFunding24hSkipEntry = spec?.rules.filters.minFunding24hSkipEntry ?? null;
+    const candidates: RebalancePreviewCandidate[] = [];
+    for (let i = 0; i < scannedList.length; i += 1) {
+      const c = scannedList[i];
+      const fSnap = this.marketData.getFundingSnapshot(c.symbol);
+      const sumFunding24h = fSnap?.sumFunding24h ?? null;
+      const sumFunding24hPct = sumFunding24h !== null ? Number((sumFunding24h * 100).toFixed(4)) : null;
+      const historyBars = this.marketData.getClosedCandleCount(c.symbol, tf);
+      const hoursToDelisting = this.marketData.getHoursUntilDelisting(c.symbol, now);
+      const liveObSpread = this.marketData.getSpreadBps(c.symbol);
+      const effectiveSpreadBps = liveObSpread > 0 ? liveObSpread : c.spreadBps;
+      const isAlreadyOpen = openBySymbol.has(c.symbol);
+
+      let status: RebalancePreviewCandidate['status'] = 'SIGNAL_INACTIVE';
+      let detail = 'Waiting for signal confirmation';
+
+      if (isAlreadyOpen) {
+        status = 'ALREADY_OPEN';
+        detail = 'Active position already open';
+      } else if (delistGuardHours > 0 && hoursToDelisting !== null && hoursToDelisting <= delistGuardHours) {
+        status = 'FILTERED_DELISTING';
+        detail = `Delisting in ${Math.max(0, hoursToDelisting).toFixed(1)}h`;
+      } else if (maxEntrySpreadBps > 0 && effectiveSpreadBps > maxEntrySpreadBps) {
+        status = 'FILTERED_SPREAD';
+        detail = `Spread ${effectiveSpreadBps.toFixed(1)} bps > ${maxEntrySpreadBps} bps guard`;
+      } else if (minHistoryBars > 0 && historyBars > 0 && historyBars < minHistoryBars) {
+        status = 'FILTERED_HISTORY';
+        detail = `${historyBars}/${minHistoryBars} closed ${tf} bars`;
+      } else if (!benchmarkGatePassed) {
+        status = 'FILTERED_BENCHMARK';
+        detail = `${benchmarkSym} 24h ${benchmarkRet24hPct?.toFixed(2) ?? 'n/a'}% < 0%`;
+      } else if (
+        minFunding24hSkipEntry !== null &&
+        sumFunding24h !== null &&
+        sumFunding24h < minFunding24hSkipEntry
+      ) {
+        status = 'FILTERED_FUNDING';
+        detail = `24h funding ${sumFunding24hPct?.toFixed(3)}% < ${(minFunding24hSkipEntry * 100).toFixed(2)}%`;
+      } else if (i >= topN) {
+        status = 'SIGNAL_INACTIVE';
+        detail = `Outside Top-${topN} cutoff (rank #${i + 1})`;
+      } else if (remainingSlots <= 0) {
+        status = 'SLOTS_FULL';
+        detail = `All ${maxConcurrent} concurrent slots occupied`;
+      } else {
+        status = 'WOULD_ENTER';
+        detail =
+          spec?.universe.rankBy === 'LOSER_RET_24H'
+            ? `Top-${topN} loser · SHORT slot available`
+            : 'Eligible for entry';
+        remainingSlots -= 1;
+      }
+
+      candidates.push({
+        rank: i + 1,
+        symbol: c.symbol,
+        lastPrice: c.lastPrice,
+        ret24hPct: c.ret24hPct,
+        turnover24hUsdt: c.turnover24hUsdt,
+        spreadBps: Number(effectiveSpreadBps.toFixed(2)),
+        sumFunding24hPct,
+        fundingIntervalHour: fSnap?.fundingIntervalHour ?? c.fundingIntervalHour,
+        historyBars,
+        minHistoryBars,
+        hoursToDelisting,
+        status,
+        detail,
+      });
+    }
+
+    // 4. Project Spot BTC Collateral Overlay Rebalance
+    const wallet = this.executionService.getWalletSnapshot();
+    const overlay = spec?.spotCollateralOverlay;
+    let spotOverlayPreview: RebalancePreviewResponse['spotOverlay'] = null;
+    if (overlay?.enabled) {
+      const btcPrice = this.marketData.getPrice(overlay.symbol);
+      const lastSpotTs =
+        this.lastSpotRebalanceAt ||
+        (typeof this.executionService.getPersistedLastSpotRebalanceAt === 'function'
+          ? this.executionService.getPersistedLastSpotRebalanceAt()
+          : 0);
+      const isDueAtNextClose = isSpotRebalanceDue(lastSpotTs, nextCloseAt, overlay.rebalanceFreq);
+      const spotBtcQty = wallet.btcSpotQty ?? 0;
+      const btcValueUsdt = wallet.btcSpotValueUsdt ?? spotBtcQty * btcPrice;
+      const usdtCash = (wallet.usdtWalletBalance ?? 0) - (wallet.usdtBorrowBalance ?? 0);
+      const totalEq = wallet.totalEquityUsdt > 0 ? wallet.totalEquityUsdt : btcValueUsdt + usdtCash;
+      const currentWeightPct = totalEq > 0 ? Number(((btcValueUsdt / totalEq) * 100).toFixed(1)) : 0;
+      const plan =
+        btcPrice > 0
+          ? computeSpotCollateralRebalance({
+              spotBtcQty,
+              btcPrice,
+              usdtCashBalance: usdtCash,
+              targetWeight: overlay.targetWeight,
+              spotFeeBps: overlay.spotFeeBps ?? 10,
+            })
+          : null;
+
+      spotOverlayPreview = {
+        enabled: true,
+        symbol: overlay.symbol,
+        rebalanceFreq: overlay.rebalanceFreq,
+        isDueAtNextClose,
+        currentWeightPct,
+        targetWeightPct: Number((overlay.targetWeight * 100).toFixed(1)),
+        projectedAction: plan?.action ?? 'HOLD',
+        projectedDeltaBtc: plan?.tradeBtcQty ?? 0,
+        projectedDeltaUsdt: plan?.tradeNotionalUsdt ?? 0,
+        usdtBorrowUsdt: wallet.usdtBorrowBalance ?? 0,
+        lastRebalanceAt: lastSpotTs,
+      };
+    }
+
+    // 5. Guardrails Summary
+    const warnings: string[] = [];
+    const mmr = wallet.accountMmRatePct ?? null;
+    if (mmr !== null && mmr >= (this.config.utaMaxMmRatePct ?? 65) * 0.8) {
+      warnings.push(
+        `UTA MMR is ${mmr.toFixed(1)}% (auto-deleverage triggers at ${this.config.utaMaxMmRatePct ?? 65}%)`
+      );
+    }
+    if (
+      (this.config.utaMaxBorrowUsdt ?? 0) > 0 &&
+      (wallet.usdtBorrowBalance ?? 0) >= (this.config.utaMaxBorrowUsdt ?? 0) * 0.8
+    ) {
+      warnings.push(
+        `USDT borrow $${(wallet.usdtBorrowBalance ?? 0).toFixed(2)} approaching cap $${(this.config.utaMaxBorrowUsdt ?? 0).toFixed(2)}`
+      );
+    }
+    for (const ex of exits) {
+      if (ex.exitType === 'DELISTING_GUARD') {
+        warnings.push(`${ex.symbol} has scheduled Bybit delisting within ${delistGuardHours}h`);
+      }
+    }
+
+    return {
+      accountId: this.getAccountId(),
+      accountName: this.accountName,
+      mode: this.config.mode,
+      strategyName: spec?.name ?? this.config.preset,
+      timeframe: tf,
+      generatedAt: now,
+      nextCloseAt,
+      benchmarkSymbol: benchmarkSym,
+      benchmarkRet24hPct,
+      benchmarkGatePassed,
+      openPositionsCount: openPositions.length,
+      projectedExitsCount: exits.length,
+      maxConcurrentPositions: maxConcurrent,
+      availableSlotsAfterExits,
+      exits,
+      candidates,
+      spotOverlay: spotOverlayPreview,
+      guardrails: {
+        accountImRatePct: wallet.accountImRatePct ?? null,
+        accountMmRatePct: mmr,
+        utaMaxMmRatePct: this.config.utaMaxMmRatePct ?? 65,
+        utaMaxBorrowUsdt: this.config.utaMaxBorrowUsdt ?? 0,
+        delistingGuardHours: delistGuardHours,
+        maxEntrySpreadBps,
+        autoDeleverageEnabled: this.config.autoDeleverageEnabled !== false,
+        warnings,
+      },
+    };
+  }
+
+  public getPrimaryTimeframe(): Timeframe {
+    return this.activeCompiledSpec?.spec.universe.timeframe ?? '4H';
   }
 
   public computeKpis(): PortfolioKpis {
@@ -1459,7 +2453,7 @@ export class PortfolioService {
       totalTrades: trades.length,
       profitFactor,
       maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
-      nextCandleCloseMs: getNext4hCloseMs(Date.now()),
+      nextCandleCloseMs: getNextCandleCloseMs(Date.now(), this.getPrimaryTimeframe()),
     };
   }
 

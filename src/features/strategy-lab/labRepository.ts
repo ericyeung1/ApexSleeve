@@ -662,18 +662,74 @@ export class LabRepository {
     id: string,
     page: number = 1,
     pageSize: number = 50,
-    options?: { includeTradeSummary?: boolean }
+    options?: {
+      includeTradeSummary?: boolean;
+      symbol?: string;
+      side?: PositionSide;
+      exitReason?: LabExitReason;
+      outcome?: 'WIN' | 'LOSS';
+      sortBy?: 'EXIT_DESC' | 'EXIT_ASC' | 'PNL_DESC' | 'PNL_ASC' | 'R_DESC' | 'R_ASC';
+    }
   ): LabRunDetail | null {
     const row = this.db
       .prepare('SELECT * FROM lab_runs WHERE id = ?')
       .get(id) as LabRunRow | undefined;
     if (!row) return null;
 
-    const safePageSize = Math.max(1, Math.min(250, Math.floor(Number.isFinite(pageSize) ? pageSize : 50)));
+    const safePageSize = Math.max(
+      1,
+      Math.min(250, Math.floor(Number.isFinite(pageSize) ? pageSize : 50))
+    );
+
+    const whereClauses: string[] = ['run_id = ?'];
+    const whereParams: Array<string | number> = [id];
+
+    const symbolFilter = options?.symbol?.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (symbolFilter) {
+      whereClauses.push('symbol LIKE ?');
+      whereParams.push(`%${symbolFilter}%`);
+    }
+    if (options?.side === 'LONG' || options?.side === 'SHORT') {
+      whereClauses.push('side = ?');
+      whereParams.push(options.side);
+    }
+    if (options?.exitReason) {
+      whereClauses.push('exit_reason = ?');
+      whereParams.push(options.exitReason);
+    }
+    if (options?.outcome === 'WIN') {
+      whereClauses.push('net_pnl > 0');
+    } else if (options?.outcome === 'LOSS') {
+      whereClauses.push('net_pnl < 0');
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+
+    let orderBySql = 'exit_time DESC, entry_time DESC, id DESC';
+    switch (options?.sortBy) {
+      case 'EXIT_ASC':
+        orderBySql = 'exit_time ASC, entry_time ASC, id ASC';
+        break;
+      case 'PNL_DESC':
+        orderBySql = 'net_pnl DESC, exit_time DESC, id DESC';
+        break;
+      case 'PNL_ASC':
+        orderBySql = 'net_pnl ASC, exit_time DESC, id DESC';
+        break;
+      case 'R_DESC':
+        orderBySql = 'r_multiple DESC, exit_time DESC, id DESC';
+        break;
+      case 'R_ASC':
+        orderBySql = 'r_multiple ASC, exit_time DESC, id DESC';
+        break;
+      default:
+        orderBySql = 'exit_time DESC, entry_time DESC, id DESC';
+        break;
+    }
 
     const countRow = this.db
-      .prepare('SELECT COUNT(*) AS total FROM lab_trades WHERE run_id = ?')
-      .get(id) as { total: number };
+      .prepare(`SELECT COUNT(*) AS total FROM lab_trades WHERE ${whereSql}`)
+      .get(...whereParams) as { total: number };
     const totalTradesCount = countRow?.total ?? 0;
 
     const maxPages = Math.max(1, Math.ceil(totalTradesCount / safePageSize));
@@ -684,11 +740,11 @@ export class LabRepository {
     const tradeRows = this.db
       .prepare(
         `SELECT * FROM lab_trades
-         WHERE run_id = ?
-         ORDER BY exit_time DESC, entry_time DESC, id DESC
+         WHERE ${whereSql}
+         ORDER BY ${orderBySql}
          LIMIT ? OFFSET ?`
       )
-      .all(id, safePageSize, offset) as LabTradeRow[];
+      .all(...whereParams, safePageSize, offset) as LabTradeRow[];
 
     const summary = mapRunSummary(row);
     const equityCurve = parseJsonSafe<BacktestEquityPoint[]>(row.equity_curve_json) ?? [];
@@ -698,6 +754,7 @@ export class LabRepository {
       const statsRows = this.db
         .prepare(
           `SELECT
+             symbol,
              side,
              exit_reason,
              entry_time,
@@ -713,6 +770,7 @@ export class LabRepository {
            ORDER BY exit_time ASC, entry_time ASC, id ASC`
         )
         .all(id) as Array<{
+          symbol: TradingSymbol;
           side: PositionSide;
           exit_reason: LabExitReason;
           entry_time: number;
@@ -725,6 +783,7 @@ export class LabRepository {
           r_multiple: number;
         }>;
       const summaryInputs: LabTradeSummaryInput[] = statsRows.map((r) => ({
+        symbol: r.symbol,
         side: r.side,
         exitReason: r.exit_reason,
         entryTime: r.entry_time,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AccountConnectionTestResult,
+  AccountProvisionResult,
   AuthStatus,
   CreateAlertRuleInput,
   CreateBybitAccountInput,
@@ -542,6 +543,18 @@ export function useTradingSocket() {
     [authorizedRequest, withScopeQuery]
   );
 
+  const syncAccountToStrategy = useCallback(
+    (accountId: string, options?: { executeInitialSpotRebalance?: boolean }) =>
+      authorizedRequest<{ accountId: string; provisioning: AccountProvisionResult }>(
+        withScopeQuery(`/api/accounts/${encodeURIComponent(accountId)}/sync-strategy`),
+        'POST',
+        options?.executeInitialSpotRebalance !== undefined
+          ? { executeInitialSpotRebalance: options.executeInitialSpotRebalance }
+          : {}
+      ),
+    [authorizedRequest, withScopeQuery]
+  );
+
   // Uploadable Strategy Engine actions
   const validateStrategySpec = useCallback(
     (specJson: string) =>
@@ -562,11 +575,20 @@ export function useTradingSocket() {
   );
 
   const activateStrategySpec = useCallback(
-    (id: string, targetAccountId?: string) =>
-      authorizedRequest<{ notices?: string[] }>(
+    (
+      id: string,
+      targetAccountId?: string,
+      options?: { executeInitialSpotRebalance?: boolean }
+    ) =>
+      authorizedRequest<{ notices?: string[]; provisioning?: AccountProvisionResult }>(
         `/api/strategies/${encodeURIComponent(id)}/activate`,
         'POST',
-        targetAccountId ? { accountId: targetAccountId } : {}
+        {
+          ...(targetAccountId ? { accountId: targetAccountId } : {}),
+          ...(options?.executeInitialSpotRebalance !== undefined
+            ? { executeInitialSpotRebalance: options.executeInitialSpotRebalance }
+            : {}),
+        }
       ),
     [authorizedRequest]
   );
@@ -628,6 +650,7 @@ export function useTradingSocket() {
     toggleAccountPause,
     copyStrategyFrom,
     resetPaperAccount,
+    syncAccountToStrategy,
     validateStrategySpec,
     uploadStrategySpec,
     updateStrategySpec,

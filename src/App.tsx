@@ -194,8 +194,17 @@ export default function App() {
   );
 
   const handleActivateStrategySpec = useCallback(
-    (id: string, accountId?: string) =>
-      guardWrite(() => socket.activateStrategySpec(id, accountId)),
+    (
+      id: string,
+      accountId?: string,
+      options?: { executeInitialSpotRebalance?: boolean }
+    ) => guardWrite(() => socket.activateStrategySpec(id, accountId, options)),
+    [guardWrite, socket]
+  );
+
+  const handleSyncAccountToStrategy = useCallback(
+    (accountId: string, options?: { executeInitialSpotRebalance?: boolean }) =>
+      guardWrite(() => socket.syncAccountToStrategy(accountId, options)),
     [guardWrite, socket]
   );
 
@@ -216,6 +225,18 @@ export default function App() {
       method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
       body?: Record<string, unknown>
     ) => guardWrite(() => socket.authorizedRequest<T>(url, method, body)),
+    [guardWrite, socket]
+  );
+
+  const handleSendDigest = useCallback(
+    (accountId?: string) =>
+      guardWrite(() =>
+        socket.authorizedRequest<{ ok: boolean; sent: boolean; message: string }>(
+          '/api/portfolio/send-digest',
+          'POST',
+          accountId ? { accountId } : { accountId: socket.selectedAccountId }
+        )
+      ),
     [guardWrite, socket]
   );
 
@@ -307,6 +328,7 @@ export default function App() {
               onActivateStrategySpec={handleActivateStrategySpec}
               onDeactivateStrategySpec={handleDeactivateStrategySpec}
               onDeleteStrategySpec={handleDeleteStrategySpec}
+              onSyncAccountToStrategy={handleSyncAccountToStrategy}
               onLabWriteRequest={handleLabWriteRequest}
             />
           )}
@@ -339,6 +361,7 @@ export default function App() {
               onLockSession={socket.lockSession}
               onUpdateConfig={handleUpdateConfig}
               onTestAlert={handleTestAlert}
+              onSendDigest={handleSendDigest}
               onCreateAlertRule={handleCreateAlertRule}
               onUpdateAlertRule={handleUpdateAlertRule}
               onDeleteAlertRule={handleDeleteAlertRule}

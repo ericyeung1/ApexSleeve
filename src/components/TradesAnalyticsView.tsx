@@ -28,6 +28,7 @@ import {
   shiftCalendarMonth,
 } from '../utils/returnCalendar';
 import { computePerformanceAttribution } from '../utils/tradeAttribution';
+import { LiveParityPanel } from './LiveParityPanel';
 import { EmptyPanelState } from './StateViews';
 
 const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -298,6 +299,108 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
         f.fundingRate,
         f.feeUsdt,
       ])
+    );
+  };
+
+  const handleExportAccountingLedgerCsv = () => {
+    const scopeSlug = state.selectedAccountName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const dateSlug = new Date().toISOString().slice(0, 10);
+
+    type AccountingRow = {
+      timestamp: number;
+      cells: (string | number)[];
+    };
+
+    const rows: AccountingRow[] = [];
+
+    for (const t of filteredTrades) {
+      rows.push({
+        timestamp: t.closedAt,
+        cells: [
+          new Date(t.closedAt).toISOString(),
+          t.accountName ?? state.selectedAccountName,
+          'PERP_TRADE',
+          t.symbol,
+          t.side,
+          t.qty,
+          t.entryPrice,
+          t.exitPrice,
+          t.grossPnl,
+          -Math.abs(t.fees),
+          0,
+          t.netPnl,
+          t.exitReason,
+        ],
+      });
+    }
+
+    for (const f of filteredFunding) {
+      rows.push({
+        timestamp: f.timestamp,
+        cells: [
+          new Date(f.timestamp).toISOString(),
+          f.accountName ?? state.selectedAccountName,
+          'FUNDING',
+          f.symbol,
+          f.side,
+          f.positionQty,
+          '',
+          '',
+          0,
+          0,
+          f.feeUsdt,
+          f.feeUsdt,
+          `Rate ${(f.fundingRate * 100).toFixed(4)}%`,
+        ],
+      });
+    }
+
+    if (
+      state.wallet.btcSpotQty !== undefined &&
+      (state.wallet.btcSpotQty > 0 || (state.wallet.usdtBorrowBalance ?? 0) > 0)
+    ) {
+      rows.push({
+        timestamp: state.wallet.updatedAt,
+        cells: [
+          new Date(state.wallet.updatedAt).toISOString(),
+          state.selectedAccountName,
+          'SPOT_COLLATERAL_SNAPSHOT',
+          'BTCUSDT',
+          'LONG',
+          state.wallet.btcSpotQty,
+          '',
+          state.wallet.btcSpotQty > 0 && state.wallet.btcSpotValueUsdt
+            ? state.wallet.btcSpotValueUsdt / state.wallet.btcSpotQty
+            : '',
+          0,
+          0,
+          0,
+          state.wallet.btcSpotValueUsdt ?? 0,
+          `UTA Borrow: ${(state.wallet.usdtBorrowBalance ?? 0).toFixed(2)} USDT · MMR ${(state.wallet.accountMmRatePct ?? 0).toFixed(2)}%`,
+        ],
+      });
+    }
+
+    rows.sort((a, b) => a.timestamp - b.timestamp);
+
+    downloadCsv(
+      `apexsleeve-accounting-ledger-${scopeSlug}-${dateSlug}.csv`,
+      [
+        'Timestamp UTC',
+        'Account',
+        'Category',
+        'Symbol',
+        'Side',
+        'Qty',
+        'Entry Price',
+        'Exit / Mark Price',
+        'Gross PnL (USDT)',
+        'Fees (USDT)',
+        'Funding (USDT)',
+        'Net Cashflow / Value (USDT)',
+        'Reference / Notes',
+      ],
+      rows.map((r) => r.cells)
     );
   };
 
@@ -850,6 +953,12 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
         )}
       </section>
 
+      {/* Live vs. Strategy Lab Parity Monitor */}
+      <LiveParityPanel
+        accountId={state.selectedAccountId}
+        isConsolidated={isConsolidated}
+      />
+
       {/* Live L1 Orderbook Strip (Best Bid / Ask, Spread bps, Book Imbalance) */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
@@ -914,11 +1023,11 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
       {/* Unified Execution Ledger: Closed Trades · Orders Blotter · Execution Quality · Funding Fees */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3.5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-0">
             <div
               role="tablist"
               aria-label="Execution ledger views"
-              className="inline-flex flex-wrap items-center rounded-md border border-border-strong bg-surface p-0.5"
+              className="flex flex-nowrap items-center overflow-x-auto no-scrollbar rounded-md border border-border-strong bg-surface p-0.5 w-full lg:w-auto"
             >
               {(
                 [
@@ -934,7 +1043,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                   aria-selected={ledgerTab === tab.id}
                   type="button"
                   onClick={() => setLedgerTab(tab.id)}
-                  className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap min-h-[36px] ${
+                  className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[44px] sm:min-h-[36px] ${
                     ledgerTab === tab.id
                       ? 'bg-accent-primary text-text-primary'
                       : 'text-text-muted hover:text-text-primary'
@@ -952,7 +1061,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                 aria-label="Filter ledger by account"
                 value={accountFilter}
                 onChange={(e) => setAccountFilter(e.target.value)}
-                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs text-text-primary min-h-[40px]"
+                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs text-text-primary min-h-[44px] sm:min-h-[40px]"
               >
                 <option value="ALL">All Accounts ({accounts.length})</option>
                 {accounts.map((a) => (
@@ -967,7 +1076,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
               aria-label="Filter ledger by symbol"
               value={symbolFilter}
               onChange={(e) => setSymbolFilter(e.target.value as 'ALL' | TradingSymbol)}
-              className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono text-text-primary min-h-[40px]"
+              className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono text-text-primary min-h-[44px] sm:min-h-[40px]"
             >
               <option value="ALL">All Symbols</option>
               {activeSymbols.map((sym) => (
@@ -983,7 +1092,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                   key={side}
                   type="button"
                   onClick={() => setSideFilter(side)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors min-h-[36px] ${
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors min-h-[42px] sm:min-h-[36px] ${
                     sideFilter === side
                       ? 'bg-accent-primary text-text-primary'
                       : 'text-text-muted hover:text-text-primary'
@@ -997,10 +1106,20 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
             <button
               type="button"
               onClick={handleExportActiveLedgerCsv}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[40px]"
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[40px]"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Export CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportAccountingLedgerCsv}
+              data-testid="export-accounting-csv-btn"
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-accent-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[40px]"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Tax Ledger CSV</span>
             </button>
           </div>
         </div>

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildD34St34Iso1PctExampleSpec,
   buildIdlsV2FullNeutralExampleSpec,
+  buildIdlsV2FullNeutralQuarterlyExampleSpec,
   parseAndValidateStrategySpec,
 } from '../../../shared/schemas/strategySpec';
 import {
@@ -21,7 +22,11 @@ import { StrategyRepository } from '../strategy-engine/strategyRepository';
 import { LabDataService, timeframeToMs } from './labDataService';
 import { LabRepository, type LabFundingRate } from './labRepository';
 import { runIsolatedLabBacktest } from './labRunner';
-import { computeLabTradeSummary } from './labTradeSummary';
+import {
+  computeLabTradeSummary,
+  computeMonthlyReturnsHeatmap,
+  detectPartialUtcYear,
+} from './labTradeSummary';
 
 function makeSyntheticTrendCandles(params: {
   symbol: TradingSymbol;
@@ -1003,15 +1008,377 @@ test('Strategy Lab: LabRepository.getRunDetail returns distinct paginated pages 
   ]);
   assert.equal(seenIds.size, 120);
 
-  // Verify tradeSummary is attached and accurate
+  // Verify tradeSummary is attached and accurate (including symbol attribution)
   assert.ok(page1.tradeSummary);
   assert.equal(page1.tradeSummary.totalTrades, 120);
   assert.equal(page1.tradeSummary.winCount, 80);
   assert.equal(page1.tradeSummary.lossCount, 40);
   assert.equal(page1.tradeSummary.netPnlUsdt, 80 * 150 - 40 * 75);
+  assert.equal(page1.tradeSummary.uniqueSymbolsTraded, 2);
+  assert.equal(page1.tradeSummary.topSymbols?.length, 2);
+
+  // Verify server-side filters (symbol, side, outcome, exitReason) and sortBy
+  const shortLosers = repo.getRunDetail(runId, 1, 50, {
+    side: 'SHORT',
+    outcome: 'LOSS',
+    sortBy: 'PNL_ASC',
+  });
+  assert.ok(shortLosers);
+  assert.ok(shortLosers.totalTradesCount > 0 && shortLosers.totalTradesCount < 120);
+  assert.ok(shortLosers.trades.every((t) => t.side === 'SHORT' && t.netPnl < 0));
+
+  const btcOnly = repo.getRunDetail(runId, 1, 50, {
+    symbol: 'btc',
+    sortBy: 'PNL_DESC',
+  });
+  assert.ok(btcOnly);
+  assert.equal(btcOnly.totalTradesCount, 60);
+  assert.ok(btcOnly.trades.every((t) => t.symbol === 'BTCUSDT'));
+  assert.ok(btcOnly.trades[0].netPnl >= btcOnly.trades[btcOnly.trades.length - 1].netPnl);
 
   db.close();
 });
+
+test('Strategy Lab: computeLabTradeSummary aggregates yearlyStats, enhanced exitReasons, and topWorst/topBest trades', () => {
+  const empty = computeLabTradeSummary([]);
+  assert.equal(empty.totalTrades, 0);
+  assert.equal(empty.avgPctEquity, 0);
+  assert.deepEqual(empty.yearlyStats, []);
+  assert.deepEqual(empty.topWorstTrades, []);
+  assert.deepEqual(empty.topBestTrades, []);
+
+  const trades = [
+    // 2024: 1 big win + 1 funding-bleed loss
+    {
+      symbol: 'SOLUSDT' as TradingSymbol,
+      side: 'SHORT' as const,
+      exitReason: 'TAKE_PROFIT' as const,
+      entryTime: Date.UTC(2024, 2, 10, 0, 0, 0),
+      exitTime: Date.UTC(2024, 2, 12, 0, 0, 0), // 48h
+      grossPnl: 620,
+      feesUsdt: 15,
+      fundingUsdt: 25,
+      netPnl: 630,
+      pnlPctEquity: 6.3,
+      rMultiple: 3.15,
+    },
+    {
+      symbol: 'MEMEUSDT' as TradingSymbol,
+      side: 'SHORT' as const,
+      exitReason: 'FUNDING_EXIT' as const,
+      entryTime: Date.UTC(2024, 5, 1, 0, 0, 0),
+      exitTime: Date.UTC(2024, 5, 4, 0, 0, 0), // 72h
+      grossPnl: 120,
+      feesUsdt: 20,
+      fundingUsdt: -1400, // severe funding bleed (-13% eq)
+      netPnl: -1300,
+      pnlPctEquity: -13.0,
+      rMultiple: -6.5,
+    },
+    // 2025: 5 trades across multiple exit reasons to test top-5 truncation and PF
+    {
+      symbol: 'DOGEUSDT' as TradingSymbol,
+      side: 'SHORT' as const,
+      exitReason: 'TIME_STOP' as const,
+      entryTime: Date.UTC(2025, 0, 5, 0, 0, 0),
+      exitTime: Date.UTC(2025, 0, 6, 0, 0, 0), // 24h
+      grossPnl: 410,
+      feesUsdt: 10,
+      fundingUsdt: 10,
+      netPnl: 410,
+      pnlPctEquity: 4.1,
+      rMultiple: 2.05,
+    },
+    {
+      symbol: 'XRPUSDT' as TradingSymbol,
+      side: 'SHORT' as const,
+      exitReason: 'STOP_LOSS' as const,
+      entryTime: Date.UTC(2025, 1, 10, 0, 0, 0),
+      exitTime: Date.UTC(2025, 1, 10, 12, 0, 0), // 12h
+      grossPnl: -180,
+      feesUsdt: 10,
+      fundingUsdt: -10,
+      netPnl: -200,
+      pnlPctEquity: -2.0,
+      rMultiple: -1.0,
+    },
+    {
+      symbol: 'AVAXUSDT' as TradingSymbol,
+      side: 'LONG' as const,
+      exitReason: 'TAKE_PROFIT' as const,
+      entryTime: Date.UTC(2025, 3, 1, 0, 0, 0),
+      exitTime: Date.UTC(2025, 3, 2, 0, 0, 0), // 24h
+      grossPnl: 250,
+      feesUsdt: 10,
+      fundingUsdt: 0,
+      netPnl: 240,
+      pnlPctEquity: 2.4,
+      rMultiple: 1.2,
+    },
+    {
+      symbol: 'LINKUSDT' as TradingSymbol,
+      side: 'SHORT' as const,
+      exitReason: 'STOP_LOSS' as const,
+      entryTime: Date.UTC(2025, 4, 1, 0, 0, 0),
+      exitTime: Date.UTC(2025, 4, 1, 6, 0, 0), // 6h
+      grossPnl: -90,
+      feesUsdt: 10,
+      fundingUsdt: 0,
+      netPnl: -100,
+      pnlPctEquity: -1.0,
+      rMultiple: -0.5,
+    },
+    {
+      symbol: 'SUIUSDT' as TradingSymbol,
+      side: 'SHORT' as const,
+      exitReason: 'TAKE_PROFIT' as const,
+      entryTime: Date.UTC(2025, 6, 1, 0, 0, 0),
+      exitTime: Date.UTC(2025, 6, 2, 12, 0, 0), // 36h
+      grossPnl: 820,
+      feesUsdt: 20,
+      fundingUsdt: 50,
+      netPnl: 850,
+      pnlPctEquity: 8.5,
+      rMultiple: 4.25,
+    },
+  ];
+
+  const summary = computeLabTradeSummary(trades);
+  assert.equal(summary.totalTrades, 7);
+  assert.ok(summary.yearlyStats && summary.yearlyStats.length === 2);
+
+  const y2024 = summary.yearlyStats[0];
+  assert.equal(y2024.year, '2024');
+  assert.equal(y2024.trades, 2);
+  assert.equal(y2024.winCount, 1);
+  assert.equal(y2024.lossCount, 1);
+  assert.equal(y2024.winRatePct, 50);
+  assert.equal(y2024.profitFactor, Number((630 / 1300).toFixed(2)));
+  assert.equal(y2024.netPnlUsdt, -670);
+  assert.equal(y2024.feesUsdt, 35);
+  assert.equal(y2024.fundingUsdt, -1375);
+  assert.equal(y2024.avgHoldHours, 60);
+  assert.equal(y2024.exitCounts.tp, 1);
+  assert.equal(y2024.exitCounts.fund, 1);
+
+  const y2025 = summary.yearlyStats[1];
+  assert.equal(y2025.year, '2025');
+  assert.equal(y2025.trades, 5);
+  assert.equal(y2025.winCount, 3);
+  assert.equal(y2025.lossCount, 2);
+  assert.equal(y2025.profitFactor, Number(((410 + 240 + 850) / 300).toFixed(2)));
+  assert.equal(y2025.exitCounts.sl, 2);
+  assert.equal(y2025.exitCounts.tp, 2);
+  assert.equal(y2025.exitCounts.time, 1);
+  assert.equal(y2025.avgHoldHours, Number(((24 + 12 + 24 + 6 + 36) / 5).toFixed(2)));
+
+  // Enhanced exitReasons include avgPctEquity, avgR, avgHoldHours
+  const tpStat = summary.exitReasons.find((r) => r.reason === 'TAKE_PROFIT');
+  assert.ok(tpStat);
+  assert.equal(tpStat.count, 3);
+  assert.equal(tpStat.avgHoldHours, Number(((48 + 24 + 36) / 3).toFixed(2)));
+  assert.equal(tpStat.avgPctEquity, Number(((6.3 + 2.4 + 8.5) / 3).toFixed(3)));
+  assert.equal(tpStat.avgR, Number(((3.15 + 1.2 + 4.25) / 3).toFixed(2)));
+
+  // Top 5 worst & top 5 best trades sorted by pnlPctEquity
+  assert.equal(summary.topWorstTrades?.length, 5);
+  assert.equal(summary.topBestTrades?.length, 5);
+  assert.equal(summary.topWorstTrades?.[0].symbol, 'MEMEUSDT');
+  assert.equal(summary.topWorstTrades?.[0].pnlPctEquity, -13);
+  assert.equal(summary.topWorstTrades?.[0].fundingUsdt, -1400);
+  assert.equal(summary.topWorstTrades?.[1].symbol, 'XRPUSDT');
+  assert.equal(summary.topBestTrades?.[0].symbol, 'SUIUSDT');
+  assert.equal(summary.topBestTrades?.[0].pnlPctEquity, 8.5);
+  assert.equal(summary.topBestTrades?.[1].symbol, 'SOLUSDT');
+});
+
+test('Strategy Lab: detectPartialUtcYear flags late starts (> Jan 2) and early ends (< Dec 28)', () => {
+  const full = detectPartialUtcYear('2024', Date.UTC(2024, 0, 1, 0, 0), Date.UTC(2024, 11, 31, 23, 59));
+  assert.equal(full.isPartial, false);
+  assert.equal(full.reason, null);
+
+  const lateStart = detectPartialUtcYear('2024', Date.UTC(2024, 2, 15, 0, 0), Date.UTC(2025, 5, 1, 0, 0));
+  assert.equal(lateStart.isPartial, true);
+  assert.match(lateStart.reason ?? '', /started 2024-03-15/);
+
+  const earlyEnd = detectPartialUtcYear('2025', Date.UTC(2024, 0, 1, 0, 0), Date.UTC(2025, 8, 10, 0, 0));
+  assert.equal(earlyEnd.isPartial, true);
+  assert.match(earlyEnd.reason ?? '', /ended 2025-09-10/);
+
+  const midYear = detectPartialUtcYear('2024', Date.UTC(2023, 5, 1), Date.UTC(2025, 5, 1));
+  assert.equal(midYear.isPartial, false);
+
+  const invalid = detectPartialUtcYear('not-a-year', Date.UTC(2024, 0, 1), Date.UTC(2024, 11, 31));
+  assert.equal(invalid.isPartial, false);
+});
+
+test('Strategy Lab: computeMonthlyReturnsHeatmap computes Year x Month matrix, YTD, and summary stats', () => {
+  const empty = computeMonthlyReturnsHeatmap([], 10_000);
+  assert.equal(empty.rows.length, 0);
+  assert.equal(empty.totalMonths, 0);
+  assert.equal(empty.medianPct, null);
+  assert.equal(empty.bestMonth, null);
+
+  // Initial equity = 10,000
+  // 2024-01 end = 11,000 (+10%)
+  // 2024-02 end = 10,450 (-5%)
+  // 2024-03 skipped (missing month -> null)
+  // 2024-12 end = 12,540 (+20% vs 10,450); 2024 YTD = (12,540 - 10,000) / 10,000 = +25.4%
+  // 2025-01 end = 13,167 (+5% vs 12,540); 2025 YTD = +5.0%
+  const heatmap = computeMonthlyReturnsHeatmap(
+    [
+      { timestamp: Date.UTC(2024, 0, 10), equity: 10_500, drawdownPct: 0 },
+      { timestamp: Date.UTC(2024, 0, 31, 23, 0), equity: 11_000, drawdownPct: 0 },
+      { timestamp: Date.UTC(2024, 1, 28, 23, 0), equity: 10_450, drawdownPct: 5 },
+      { timestamp: Date.UTC(2024, 11, 31, 23, 0), equity: 12_540, drawdownPct: 0 },
+      { timestamp: Date.UTC(2025, 0, 31, 23, 0), equity: 13_167, drawdownPct: 0 },
+    ],
+    10_000
+  );
+
+  assert.equal(heatmap.rows.length, 2);
+  assert.equal(heatmap.rows[0].year, '2024');
+  assert.equal(heatmap.rows[0].months[0], 10);
+  assert.equal(heatmap.rows[0].months[1], -5);
+  assert.equal(heatmap.rows[0].months[2], null);
+  assert.equal(heatmap.rows[0].months[11], 20);
+  assert.equal(heatmap.rows[0].ytdPct, 25.4);
+
+  assert.equal(heatmap.rows[1].year, '2025');
+  assert.equal(heatmap.rows[1].months[0], 5);
+  assert.equal(heatmap.rows[1].ytdPct, 5);
+
+  assert.equal(heatmap.totalMonths, 4);
+  assert.equal(heatmap.positiveMonths, 3);
+  assert.equal(heatmap.positivePct, 75);
+  assert.equal(heatmap.meanPct, 7.5);
+  // Sorted monthly returns: [-5, 5, 10, 20] -> median = (5 + 10) / 2 = 7.5
+  assert.equal(heatmap.medianPct, 7.5);
+  assert.deepEqual(heatmap.bestMonth, { year: '2024', month: 11, retPct: 20 });
+  assert.deepEqual(heatmap.worstMonth, { year: '2024', month: 1, retPct: -5 });
+});
+
+test('Strategy Lab: runIsolatedLabBacktest populates optional BTC benchmarkRetPct and yearlyBenchmarkRetPct', async () => {
+  // Build a multi-year daily BTC candle series spanning 2024-12-01 through 2025-01-30
+  const startTs = Date.UTC(2024, 11, 1, 0, 0, 0);
+  const closes: number[] = [];
+  // 31 days in Dec 2024: rise from 50,000 to 60,000 (+20%)
+  for (let i = 0; i < 31; i += 1) {
+    closes.push(50_000 + (10_000 * (i + 1)) / 31);
+  }
+  // 30 days in Jan 2025: drop from 60,000 to 54,000 (-10%)
+  for (let i = 0; i < 30; i += 1) {
+    closes.push(60_000 - (6_000 * (i + 1)) / 30);
+  }
+  const btcCandles = makeDailyLabCandles({
+    symbol: 'BTCUSDT',
+    closes,
+    startTs,
+  });
+
+  const config = makeBaseConfig({
+    timeframe: '1D',
+    symbols: ['BTCUSDT'],
+    benchmarkSymbol: 'BTCUSDT',
+    initialEquity: 25_000,
+  });
+
+  const result = await runIsolatedLabBacktest({
+    runId: 'lab-bench-telemetry-test',
+    config,
+    candlesBySymbol: { BTCUSDT: btcCandles },
+  });
+
+  assert.equal(result.status, 'COMPLETED');
+  assert.equal(result.metrics.barsSimulated, closes.length);
+  assert.equal(result.metrics.symbolsEvaluated, 1);
+  assert.equal(result.metrics.startTime, btcCandles[0].openTime);
+  assert.equal(typeof result.metrics.benchmarkRetPct, 'number');
+  assert.ok(result.metrics.yearlyBenchmarkRetPct);
+  assert.ok(typeof result.metrics.yearlyBenchmarkRetPct['2024'] === 'number');
+  assert.ok(typeof result.metrics.yearlyBenchmarkRetPct['2025'] === 'number');
+  // 2024 BTC rose ~20%, 2025 BTC fell ~10%
+  assert.ok(result.metrics.yearlyBenchmarkRetPct['2024'] > 15);
+  assert.ok(result.metrics.yearlyBenchmarkRetPct['2025'] < -5);
+});
+
+test('Strategy Lab parity: Quarterly IDLS-v2 charges maker fee on TAKE_PROFIT in MARKET mode and enforces minHistoryBars', async () => {
+  const startTs = Date.UTC(2025, 0, 1, 0, 0, 0);
+  const dayMs = timeframeToMs('1D');
+  const barCount = 95;
+  const spec = buildIdlsV2FullNeutralQuarterlyExampleSpec();
+
+  // BTC steadily drifts up (+0.3%/day)
+  const btcCloses = Array.from({ length: barCount }, (_, i) => 50_000 * Math.pow(1.003, i));
+
+  // MATUREUSDT has all 95 bars, drops -5% on day 60, then plunges -35% on day 62 -> hits -25% TP!
+  const matureCloses = Array.from({ length: barCount }, (_, i) => 100 * Math.pow(0.996, i));
+  matureCloses[60] = matureCloses[59] * 0.95;
+  matureCloses[61] = matureCloses[60] * 0.99;
+  for (let i = 62; i < barCount; i += 1) {
+    matureCloses[i] = matureCloses[61] * 0.65;
+  }
+
+  // YOUNGUSDT only starts on day 40 (only 21 bars available at day 60 < minHistoryBars 60), drops -20% on day 60
+  const youngCloses = Array.from({ length: barCount - 40 }, (_, i) => 50 * Math.pow(0.995, i));
+  youngCloses[20] = youngCloses[19] * 0.80;
+
+  const candlesBySymbol: Record<TradingSymbol, Candle[]> = {
+    BTCUSDT: makeDailyLabCandles({ symbol: 'BTCUSDT', closes: btcCloses, startTs }),
+    MATUREUSDT: makeDailyLabCandles({ symbol: 'MATUREUSDT', closes: matureCloses, startTs }),
+    YOUNGUSDT: makeDailyLabCandles({
+      symbol: 'YOUNGUSDT',
+      closes: youngCloses,
+      startTs: startTs + 40 * dayMs,
+    }),
+  };
+
+  const cfg = makeBaseConfig({
+    sourceType: 'CUSTOM_SPEC',
+    preset: null,
+    symbols: ['BTCUSDT', 'MATUREUSDT', 'YOUNGUSDT'],
+    benchmarkSymbol: 'BTCUSDT',
+    timeframe: '1D',
+    initialEquity: 25_000,
+    feeBpsTaker: 5.5,
+    feeBpsMaker: 2.0,
+    slippageBps: 0,
+    includeFunding: false,
+    orderMode: 'MARKET',
+    maxConcurrentPositions: 10,
+    isolatedMarginCapPct: null,
+  });
+
+  const res = await runIsolatedLabBacktest({
+    runId: 'lab-q-maker-tp-minhist',
+    config: cfg,
+    candlesBySymbol,
+    customSpec: spec,
+  });
+
+  assert.equal(res.status, 'COMPLETED');
+  const tpTrade = res.trades.find((t) => t.symbol === 'MATUREUSDT' && t.exitReason === 'TAKE_PROFIT');
+  assert.ok(tpTrade, 'Expected MATUREUSDT SHORT to hit TAKE_PROFIT');
+
+  // Verify entry used taker (5.5 bps) and TAKE_PROFIT exit used maker (2.0 bps)
+  const expectedEntryFee = tpTrade.qty * tpTrade.entryPrice * (5.5 / 10_000);
+  const expectedExitFeeMaker = tpTrade.qty * tpTrade.exitPrice * (2.0 / 10_000);
+  const expectedTotalMakerTp = expectedEntryFee + expectedExitFeeMaker;
+  assert.ok(
+    Math.abs(tpTrade.feesUsdt - expectedTotalMakerTp) < 0.05,
+    `Expected TP trade fees ~${expectedTotalMakerTp.toFixed(4)} (taker entry + maker TP), got ${tpTrade.feesUsdt}`
+  );
+
+  // Verify YOUNGUSDT was never entered before it reached 60 bars of history (day 40 + 59 = day 99 > barCount)
+  const earlyYoungTrades = res.trades.filter((t) => t.symbol === 'YOUNGUSDT');
+  assert.equal(
+    earlyYoungTrades.length,
+    0,
+    `YOUNGUSDT had <60 bars throughout test window and must not be entered, got ${earlyYoungTrades.length} trades`
+  );
+});
+
+
 
 
 

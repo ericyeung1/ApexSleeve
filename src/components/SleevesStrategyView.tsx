@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Copy, Save } from 'lucide-react';
+import { Copy, RefreshCw, Save } from 'lucide-react';
 import {
   parseAndValidateStrategySpec,
   type StrategySpec,
 } from '../../shared/schemas/strategySpec';
 import {
+  type AccountProvisionResult,
   type DashboardState,
   type PresetName,
+  type TradingMode,
   type UpdateBotConfigInput,
 } from '../../shared/schemas/trading';
 import { formatPrice, formatUsdt } from '../utils/format';
+import { getModeTextClass } from '../utils/modeStyles';
 import {
   applyDraftToStrategySpec,
   applySpecToSetupDraft,
@@ -19,6 +22,7 @@ import {
   type StrategySetupDraft,
 } from '../utils/strategySetup';
 import { BacktestPanel, type AppliedOptimizationParams } from './BacktestPanel';
+import { ProvisioningChecklistCard } from './ProvisioningChecklistCard';
 import { StrategyLabPanel, type LabWriteRequestFn } from './StrategyLabPanel';
 import { StrategySetupForm } from './StrategySetupForm';
 import {
@@ -68,13 +72,26 @@ interface SleevesStrategyViewProps {
   onUpdateStrategySpec: (id: string, specJson: string) => Promise<{ ok: boolean; error?: string }>;
   onActivateStrategySpec: (
     id: string,
-    accountId?: string
-  ) => Promise<{ ok: boolean; error?: string; data?: { notices?: string[] } }>;
+    accountId?: string,
+    options?: { executeInitialSpotRebalance?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: { notices?: string[]; provisioning?: AccountProvisionResult };
+  }>;
   onDeactivateStrategySpec: (
     id: string,
     accountId?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   onDeleteStrategySpec: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  onSyncAccountToStrategy: (
+    accountId: string,
+    options?: { executeInitialSpotRebalance?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: { accountId: string; provisioning: AccountProvisionResult };
+  }>;
   onLabWriteRequest: LabWriteRequestFn;
 }
 
@@ -90,6 +107,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   onActivateStrategySpec,
   onDeactivateStrategySpec,
   onDeleteStrategySpec,
+  onSyncAccountToStrategy,
   onLabWriteRequest,
 }) => {
   const { config, sleeves, accounts, isConsolidated, selectedAccountId, selectedAccountName, kpis } =
@@ -106,12 +124,23 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   const [loadingSpec, setLoadingSpec] = useState(false);
 
   const [saving, setSaving] = useState(false);
+  const [syncingAccount, setSyncingAccount] = useState(false);
   const [copying, setCopying] = useState(false);
   const [copySourceId, setCopySourceId] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [provisioningResult, setProvisioningResult] = useState<AccountProvisionResult | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const targetAccountId = isConsolidated ? (accounts[0]?.id ?? 'default') : selectedAccountId;
+  const targetAccountMode: TradingMode =
+    accounts.find((a) => a.id === targetAccountId)?.mode ?? config.mode;
+  const [executeInitialSpotRebalance, setExecuteInitialSpotRebalance] = useState<boolean>(
+    targetAccountMode === 'TESTNET' || targetAccountMode === 'DEMO'
+  );
+
+  useEffect(() => {
+    setExecuteInitialSpotRebalance(targetAccountMode === 'TESTNET' || targetAccountMode === 'DEMO');
+  }, [targetAccountMode, targetAccountId]);
 
   const liveAvailableSymbols = useMemo(
     () =>
@@ -295,12 +324,14 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   }, []);
 
   const handleLoadExampleSpec = useCallback(
-    async (template: 'idls-v2' | 'd34') => {
+    async (template: 'idls-v2' | 'idls-v2-q' | 'd34') => {
       try {
         const res = await fetch(
-          template === 'idls-v2'
-            ? '/api/strategies/example?template=idls-v2'
-            : '/api/strategies/example'
+          template === 'idls-v2-q'
+            ? '/api/strategies/example?template=idls-v2-q'
+            : template === 'idls-v2'
+              ? '/api/strategies/example?template=idls-v2'
+              : '/api/strategies/example'
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as { spec?: StrategySpec };
@@ -376,10 +407,16 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         return;
       }
 
-      const activateRes = await onActivateStrategySpec(updatedSpec.id, targetAccountId);
+      const activateRes = await onActivateStrategySpec(updatedSpec.id, targetAccountId, {
+        executeInitialSpotRebalance:
+          targetAccountMode !== 'PAPER' ? executeInitialSpotRebalance : undefined,
+      });
       if (!activateRes.ok) {
         setFeedback({ type: 'err', text: activateRes.error ?? 'Failed to activate strategy spec.' });
         return;
+      }
+      if (activateRes.data?.provisioning) {
+        setProvisioningResult(activateRes.data.provisioning);
       }
 
       // Persist execution algo sub-settings (timeout, fallback, chase, TWAP) onto account config
@@ -406,6 +443,28 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSyncAccountToStrategy = async () => {
+    setSyncingAccount(true);
+    setFeedback(null);
+    try {
+      const res = await onSyncAccountToStrategy(targetAccountId, {
+        executeInitialSpotRebalance:
+          targetAccountMode !== 'PAPER' ? executeInitialSpotRebalance : undefined,
+      });
+      if (res.ok && res.data?.provisioning) {
+        setProvisioningResult(res.data.provisioning);
+        setFeedback({
+          type: 'ok',
+          text: `Synced ${targetAccountLabel} to active strategy (${res.data.provisioning.strategyName}).`,
+        });
+      } else if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      }
+    } finally {
+      setSyncingAccount(false);
     }
   };
 
@@ -443,7 +502,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
       <div
         role="tablist"
         aria-label="Strategy workspace sections"
-        className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated p-1.5"
+        className="flex flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar rounded-lg border border-border-subtle bg-surface-elevated p-1.5"
       >
         {(
           [
@@ -462,7 +521,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
               aria-selected={active}
               data-testid={`strategy-tab-${tab.id}`}
               onClick={() => setWorkspaceTab(tab.id)}
-              className={`rounded-md px-3.5 py-2 text-xs font-semibold transition-colors min-h-[38px] whitespace-nowrap ${
+              className={`rounded-md px-3.5 py-2 text-xs font-semibold transition-colors min-h-[44px] sm:min-h-[38px] whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-accent-primary text-text-primary'
                   : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
@@ -476,7 +535,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
 
       {isConsolidated && accounts.length > 1 && workspaceTab !== 'strategy-lab' && (
         <section className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="text-xs text-text-secondary">
+          <div className="text-xs text-text-secondary min-w-0">
             Viewing{' '}
             <span className="font-semibold text-text-primary">
               All Accounts ({accounts.length})
@@ -487,7 +546,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
             </span>{' '}
             — switch account to configure another strategy independently.
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto sm:shrink-0 min-w-0">
             <label
               htmlFor="strategy-account-picker"
               className="text-xs text-text-muted whitespace-nowrap"
@@ -498,7 +557,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
               id="strategy-account-picker"
               value={accounts[0]?.id ?? ''}
               onChange={(e) => onSelectAccount(e.target.value)}
-              className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary min-h-[38px]"
+              className="w-full sm:w-auto sm:max-w-[260px] min-w-0 rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs font-medium text-text-primary min-h-[44px] sm:min-h-[38px]"
             >
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -513,68 +572,103 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
       {/* LIVE SLEEVES — Unified 5-Section StrategySetupForm (1:1 Parity with Strategy Lab) */}
       {workspaceTab === 'live-sleeves' && (
         <form onSubmit={handleSave} className="space-y-4" data-testid="live-sleeves-setup-form">
-          <div className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-text-primary">
-                  Live Strategy Setup &amp; Execution Rules
-                </h2>
-                <span className="font-mono text-[11px] text-accent-primary">
-                  {targetAccountLabel}
-                </span>
-                {config.preset === 'CUSTOM_STRATEGY' && config.activeCustomStrategyId && (
-                  <span
-                    data-testid="live-active-custom-badge"
-                    className="rounded bg-accent-primary/20 px-1.5 py-0.5 font-mono text-[10px] text-accent-primary"
-                  >
-                    Active Spec: {config.activeCustomStrategyId}
+          <div className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 space-y-3">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-text-primary">
+                    Live Strategy Setup &amp; Execution Rules
+                  </h2>
+                  <span className={`font-mono text-[11px] font-semibold ${getModeTextClass(targetAccountMode)}`}>
+                    {targetAccountLabel}
                   </span>
-                )}
-              </div>
-              <p className="text-xs text-text-muted mt-0.5">
-                Identical 5-section layout to Strategy Lab. Deploying a validated Lab run transfers every live setting 1:1 without manual re-entry.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {copyCandidates.length > 0 && (
-                <div className="flex items-center gap-1.5">
-                  <select
-                    aria-label="Source account to copy strategy from"
-                    value={copySourceId || copyCandidates[0]?.id || ''}
-                    onChange={(e) => setCopySourceId(e.target.value)}
-                    className="rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs text-text-primary min-h-[40px]"
-                  >
-                    {copyCandidates.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        From {a.name} ({a.preset})
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={copying}
-                    onClick={() => void handleCopyStrategy()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[40px]"
-                  >
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{copying ? 'Copying...' : 'Copy'}</span>
-                  </button>
+                  {config.preset === 'CUSTOM_STRATEGY' && config.activeCustomStrategyId && (
+                    <span
+                      data-testid="live-active-custom-badge"
+                      className="rounded bg-accent-primary/20 px-1.5 py-0.5 font-mono text-[10px] text-accent-primary"
+                    >
+                      Active Spec: {config.activeCustomStrategyId}
+                    </span>
+                  )}
                 </div>
-              )}
-              <button
-                type="submit"
-                disabled={saving || loadingSpec}
-                data-testid="live-save-strategy-btn"
-                className="inline-flex items-center justify-center gap-2 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[40px]"
-              >
-                <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                {saving
-                  ? 'Saving...'
-                  : liveDraft.sourceMode === 'PRESET'
-                    ? 'Save Strategy Config'
-                    : 'Save & Activate Spec'}
-              </button>
+                <p className="text-xs text-text-muted mt-0.5">
+                  Identical 5-section layout to Strategy Lab. Deploying a validated Lab run transfers every live setting 1:1 without manual re-entry.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full xl:w-auto min-w-0">
+                {copyCandidates.length > 0 && (
+                  <div className="flex items-center gap-1.5 w-full sm:w-auto min-w-0">
+                    <select
+                      aria-label="Source account to copy strategy from"
+                      value={copySourceId || copyCandidates[0]?.id || ''}
+                      onChange={(e) => setCopySourceId(e.target.value)}
+                      className="flex-1 min-w-0 max-w-full sm:flex-initial sm:max-w-[240px] rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs text-text-primary min-h-[44px] sm:min-h-[40px]"
+                    >
+                      {copyCandidates.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          From {a.name} ({a.preset})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={copying}
+                      onClick={() => void handleCopyStrategy()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 min-h-[44px] sm:min-h-[40px]"
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{copying ? 'Copying...' : 'Copy'}</span>
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={syncingAccount || saving || loadingSpec}
+                  onClick={() => void handleSyncAccountToStrategy()}
+                  data-testid="sync-account-to-strategy-btn"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[40px]"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-accent-primary ${syncingAccount ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{syncingAccount ? 'Syncing Account...' : 'Sync Account to Strategy'}</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || loadingSpec}
+                  data-testid="live-save-strategy-btn"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[40px]"
+                >
+                  <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  {saving
+                    ? 'Saving...'
+                    : liveDraft.sourceMode === 'PRESET'
+                      ? 'Save Strategy Config'
+                      : 'Save & Activate Spec'}
+                </button>
+              </div>
             </div>
+
+            {targetAccountMode !== 'PAPER' && (
+              <div className="pt-2.5 border-t border-border-subtle flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="live-execute-spot-rebalance-checkbox"
+                    checked={executeInitialSpotRebalance}
+                    onChange={(e) => setExecuteInitialSpotRebalance(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-accent-primary rounded"
+                  />
+                  <span className="font-medium text-text-primary">
+                    Execute initial Spot BTC rebalance now
+                  </span>
+                  <span className="text-[11px] text-text-muted">
+                    (applies when strategy enables Spot Collateral Overlay on {targetAccountMode})
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
 
           {feedback && (
@@ -588,6 +682,13 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
             >
               {feedback.text}
             </p>
+          )}
+
+          {provisioningResult && (
+            <ProvisioningChecklistCard
+              result={provisioningResult}
+              onDismiss={() => setProvisioningResult(null)}
+            />
           )}
 
           <StrategySetupForm
@@ -614,12 +715,14 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
           strategies={customStrategies}
           targetAccountId={targetAccountId}
           targetAccountLabel={targetAccountLabel}
+          targetAccountMode={targetAccountMode}
           onValidateSpec={onValidateStrategySpec}
           onUploadSpec={onUploadStrategySpec}
           onUpdateSpec={onUpdateStrategySpec}
           onActivateSpec={onActivateStrategySpec}
           onDeactivateSpec={onDeactivateStrategySpec}
           onDeleteSpec={onDeleteStrategySpec}
+          onSyncAccountToStrategy={onSyncAccountToStrategy}
         />
       )}
 
@@ -660,9 +763,12 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
           customStrategies={customStrategies}
           defaultEquity={kpis.totalEquity > 0 ? kpis.totalEquity : 25000}
           onLabWriteRequest={onLabWriteRequest}
-          onDeployedToAccount={(deployedAccountId) => {
+          onDeployedToAccount={(deployedAccountId, provisioning) => {
             if (deployedAccountId !== selectedAccountId) {
               onSelectAccount(deployedAccountId);
+            }
+            if (provisioning) {
+              setProvisioningResult(provisioning);
             }
             setWorkspaceTab('live-sleeves');
             setFeedback({

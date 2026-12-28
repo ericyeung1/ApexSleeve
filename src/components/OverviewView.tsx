@@ -21,9 +21,11 @@ import {
   formatUsdt,
   getChartPalette,
 } from '../utils/format';
+import { getModeTextClass } from '../utils/modeStyles';
 import { EditStopsModal } from './EditStopsModal';
 import { ManualOrderModal } from './ManualOrderModal';
 import { PartialCloseModal } from './PartialCloseModal';
+import { RebalancePreviewPanel } from './RebalancePreviewPanel';
 import { EmptyPanelState } from './StateViews';
 import type { NavTabId } from './LayoutShell';
 
@@ -311,7 +313,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               {wallet.source === 'BYBIT_UNIFIED' ? 'Bybit Unified Account' : 'Paper Collateral Ledger'}
             </span>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
             <div className="rounded-md border border-border-subtle bg-surface p-2.5">
               <span className="block text-[11px] text-text-muted">Spot BTC Collateral</span>
               <span className="mt-0.5 block font-mono font-semibold text-text-primary tabular-nums">
@@ -333,6 +335,28 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
 
             <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+              <span className="block text-[11px] text-text-muted">UTA Margin (MMR / IMR)</span>
+              <span
+                className={`mt-0.5 block font-mono font-semibold tabular-nums ${
+                  (wallet.accountMmRatePct ?? 0) >= config.utaMaxMmRatePct
+                    ? 'text-semantic-red'
+                    : (wallet.accountMmRatePct ?? 0) >= config.utaMaxMmRatePct * 0.75
+                      ? 'text-semantic-amber'
+                      : 'text-semantic-green'
+                }`}
+              >
+                {wallet.accountMmRatePct != null ? `${wallet.accountMmRatePct.toFixed(1)}%` : '0.0%'}
+                <span className="text-text-muted font-normal">
+                  {' '}
+                  / {wallet.accountImRatePct != null ? `${wallet.accountImRatePct.toFixed(1)}%` : '0.0%'}
+                </span>
+              </span>
+              <span className="block text-[11px] font-mono text-text-muted tabular-nums">
+                Guardrail cap {config.utaMaxMmRatePct}% MMR
+              </span>
+            </div>
+
+            <div className="rounded-md border border-border-subtle bg-surface p-2.5">
               <span className="block text-[11px] text-text-muted">USDT Wallet / Borrow</span>
               <span
                 className={`mt-0.5 block font-mono font-semibold tabular-nums ${
@@ -348,7 +372,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </span>
             </div>
 
-            <div className="rounded-md border border-border-subtle bg-surface p-2.5">
+            <div className="col-span-2 md:col-span-1 rounded-md border border-border-subtle bg-surface p-2.5">
               <span className="block text-[11px] text-text-muted">Estimated Borrow APR</span>
               <span
                 className={`mt-0.5 block font-mono font-semibold tabular-nums ${
@@ -364,6 +388,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </section>
       )}
+
+      {/* Pre-Close 00:00 UTC Rebalance Dry-Run Preview */}
+      <RebalancePreviewPanel
+        accountId={state.selectedAccountId}
+        isConsolidated={isConsolidated}
+        nowMs={nowMs}
+      />
 
       {/* Equity Curve */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
@@ -444,15 +475,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     <td className="py-2.5 pr-2 truncate">
                       <div className="font-semibold text-text-primary truncate">{acct.name}</div>
                       <div className="text-[11px] font-mono text-text-muted truncate">
-                        <span
-                          className={
-                            acct.mode === 'MAINNET'
-                              ? 'text-semantic-red'
-                              : acct.mode === 'TESTNET'
-                                ? 'text-semantic-amber'
-                                : 'text-accent-primary'
-                          }
-                        >
+                        <span className={getModeTextClass(acct.mode)}>
                           {acct.mode}
                         </span>
                         {' · '}
@@ -519,7 +542,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <div className="min-w-0">
                     <div className="font-semibold text-text-primary truncate">{acct.name}</div>
                     <div className="text-[11px] font-mono text-text-muted">
-                      {acct.mode} · {acct.preset} · {acct.botPaused ? 'Paused' : 'Active'}
+                      <span className={getModeTextClass(acct.mode)}>{acct.mode}</span> · {acct.preset} · {acct.botPaused ? 'Paused' : 'Active'}
                     </div>
                   </div>
                   <div className="text-right font-mono tabular-nums shrink-0">

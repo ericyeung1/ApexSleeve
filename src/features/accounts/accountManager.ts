@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type Database from 'better-sqlite3';
 import type {
   AccountConnectionTestResult,
+  AccountProvisionResult,
   AccountSummary,
   AlertRule,
   BybitAccount,
@@ -88,8 +89,10 @@ export interface AccountManagerHooks {
   onLogAppended: (log: SystemLog) => void;
 }
 
-function getNext4hCloseMs(nowMs: number): number {
-  const intervalMs = 4 * 60 * 60 * 1000;
+function getNextCloseMsForTimeframe(nowMs: number, timeframe: string): number {
+  const hours =
+    timeframe === '1H' ? 1 : timeframe === '2H' ? 2 : timeframe === '4H' ? 4 : timeframe === '12H' ? 12 : 24;
+  const intervalMs = hours * 60 * 60 * 1000;
   return (Math.floor(nowMs / intervalMs) + 1) * intervalMs;
 }
 
@@ -138,10 +141,16 @@ export class AccountManager {
     this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
   }
 
-  public activateCustomStrategy(
+  public async activateCustomStrategy(
     strategyId: string,
-    accountId?: string
-  ): { strategy: CustomStrategySummary; notices: string[]; accountId: string } {
+    accountId?: string,
+    options?: { executeInitialSpotRebalance?: boolean }
+  ): Promise<{
+    strategy: CustomStrategySummary;
+    notices: string[];
+    accountId: string;
+    provisioning: AccountProvisionResult;
+  }> {
     const stored = this.strategyRepo.getById(strategyId);
     if (!stored) {
       throw new Error(`Strategy "${strategyId}" not found`);
@@ -160,12 +169,46 @@ export class AccountManager {
 
     const { notices } = runtime.portfolioService.activateCustomStrategy(stored.spec);
     const active = this.strategyRepo.setActive(strategyId);
+    const provisioning = await runtime.portfolioService.provisionAccountForStrategy(
+      stored.spec,
+      options
+    );
     this.hooks.onStateChanged(targetId);
     return {
       strategy: this.strategyRepo.toSummary(active),
       notices,
       accountId: targetId,
+      provisioning,
     };
+  }
+
+  public async syncAccountToStrategy(
+    accountId?: string,
+    options?: { executeInitialSpotRebalance?: boolean }
+  ): Promise<{ accountId: string; provisioning: AccountProvisionResult }> {
+    const targetId =
+      accountId && accountId !== CONSOLIDATED_ACCOUNT_ID && this.runtimes.has(accountId)
+        ? accountId
+        : this.getDefaultAccountId();
+    const runtime = this.getRuntime(targetId);
+    const cfg = runtime.portfolioService.getConfig();
+    const activeSpec = runtime.portfolioService.getActiveCustomStrategy();
+
+    const specForProvision = activeSpec ?? {
+      id: cfg.activeCustomStrategyId ?? cfg.preset,
+      name: cfg.preset,
+      risk: {
+        marginMode: cfg.preset === 'D34_ST34_ISO1Pct' ? ('ISOLATED' as const) : ('CROSS' as const),
+      },
+      spotCollateralOverlay: undefined,
+    };
+
+    const provisioning = await runtime.portfolioService.provisionAccountForStrategy(
+      specForProvision,
+      options
+    );
+    this.hooks.onStateChanged(targetId);
+    return { accountId: targetId, provisioning };
   }
 
   public deactivateCustomStrategy(strategyId?: string, accountId?: string): string {
@@ -698,12 +741,19 @@ export class AccountManager {
       200
     );
 
+    const nowMs = Date.now();
+    const activeTimeframes = runtimes.map((rt) => rt.portfolioService.getPrimaryTimeframe());
+    const nextCandleCloseMs =
+      activeTimeframes.length > 0
+        ? Math.min(...activeTimeframes.map((tf) => getNextCloseMsForTimeframe(nowMs, tf)))
+        : getNextCloseMsForTimeframe(nowMs, '4H');
+
     const kpis = computeConsolidatedKpis({
       summaries,
       allPositions,
       allTrades,
       mergedHistory,
-      nextCandleCloseMs: getNext4hCloseMs(Date.now()),
+      nextCandleCloseMs,
     });
 
     const wallets = runtimes.map((rt) => rt.executionService.getWalletSnapshot());

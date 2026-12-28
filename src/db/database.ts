@@ -586,6 +586,27 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_lab_symbol_meta_status ON lab_symbol_metadata(status);
     `,
   },
+  {
+    id: 10,
+    name: 'v10_spot_overlay_persistence',
+    sql: `
+      CREATE TABLE IF NOT EXISTS account_spot_overlay_state (
+        account_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        symbol TEXT NOT NULL DEFAULT 'BTCUSDT',
+        target_weight REAL NOT NULL DEFAULT 1.0,
+        btc_haircut_pct REAL NOT NULL DEFAULT 5.0,
+        usdt_borrow_apr_pct REAL NOT NULL DEFAULT 12.0,
+        spot_fee_bps REAL NOT NULL DEFAULT 10.0,
+        paper_btc_qty REAL NOT NULL DEFAULT 0,
+        paper_usdt_cash REAL NOT NULL DEFAULT 0,
+        last_spot_rebalance_at INTEGER NOT NULL DEFAULT 0,
+        last_borrow_accrual_at INTEGER NOT NULL DEFAULT 0,
+        last_funding_settle_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

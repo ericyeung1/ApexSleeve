@@ -12,6 +12,9 @@ const AccountIdParamSchema = z.string().trim().min(1).max(64);
 const TogglePauseSchema = z.object({
   paused: z.boolean(),
 });
+const SyncStrategyInputSchema = z.object({
+  executeInitialSpotRebalance: z.boolean().optional(),
+});
 
 function resolveViewScope(req: { query?: Record<string, unknown> }): string {
   const raw = req.query?.viewAccountId ?? req.query?.accountId;
@@ -214,6 +217,39 @@ export function createAccountRoutes(deps: {
           : 400;
       res.status(status).json({
         error: err instanceof Error ? err.message : 'Failed to reset PAPER account',
+      });
+    }
+  });
+
+  router.post('/accounts/:accountId/sync-strategy', auth.requireAuth, async (req, res) => {
+    const idCheck = AccountIdParamSchema.safeParse(req.params.accountId);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid account ID' });
+      return;
+    }
+    const parsed = SyncStrategyInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid sync strategy payload' });
+      return;
+    }
+    try {
+      const result = await accountManager.syncAccountToStrategy(idCheck.data, {
+        executeInitialSpotRebalance: parsed.data.executeInitialSpotRebalance,
+      });
+      const scope = resolveViewScope(req);
+      res.json({
+        ok: true,
+        accountId: result.accountId,
+        provisioning: result.provisioning,
+        state: accountManager.getDashboardState(scope),
+      });
+    } catch (err) {
+      const status =
+        err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
+          ? err.statusCode
+          : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to sync account to active strategy',
       });
     }
   });

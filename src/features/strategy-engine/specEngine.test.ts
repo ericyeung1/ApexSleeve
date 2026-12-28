@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   buildD34St34Iso1PctExampleSpec,
   buildIdlsV2FullNeutralExampleSpec,
+  buildIdlsV2FullNeutralQuarterlyExampleSpec,
   getStrategySpecJsonSchema,
   parseAndValidateStrategySpec,
   STRATEGY_SPEC_SCHEMA_VERSION,
@@ -642,4 +645,58 @@ test('IDLS-v2 enforces TIME_STOP at maxHoldBars and signed FUNDING_EXIT rules', 
   assert.equal(fundingExit1h.action, 'EXIT_TO_FLAT');
   assert.equal(fundingExit1h.exitReason, 'FUNDING_EXIT');
 });
+
+test('Quarterly IDLS-v2 template & uploaded spec validate cleanly and enforce minHistoryBars gating', () => {
+  const quarterly = buildIdlsV2FullNeutralQuarterlyExampleSpec();
+  const parsedQ = parseAndValidateStrategySpec(quarterly);
+  assert.equal(parsedQ.valid, true, `Expected valid Quarterly IDLS-v2 spec: ${JSON.stringify(parsedQ.errors)}`);
+  assert.ok(parsedQ.spec);
+  assert.equal(parsedQ.spec.id, 'idls-v2-1xl-btc-neutral-q-v1');
+  assert.equal(parsedQ.spec.spotCollateralOverlay?.rebalanceFreq, 'QUARTERLY');
+  assert.equal(parsedQ.spec.spotCollateralOverlay?.spotFeeBps, 10);
+  assert.equal(parsedQ.spec.spotCollateralOverlay?.usdtBorrowAprPct, 12);
+  assert.equal(parsedQ.spec.universe.minHistoryBars, 60);
+  assert.equal(parsedQ.spec.rules.filters.reentryLockoutAfterStop, false);
+  assert.equal(collectPhase2Notices(parsedQ.spec).notices.length, 0);
+
+  // Also verify the uploaded strategy spec file if present in workspace
+  const uploadedPath = path.resolve(process.cwd(), 'public/assets/aistudio/strategy_spec_733e5bf0.json');
+  if (fs.existsSync(uploadedPath)) {
+    const raw = JSON.parse(fs.readFileSync(uploadedPath, 'utf8'));
+    const parsedUploaded = parseAndValidateStrategySpec(raw);
+    assert.equal(parsedUploaded.valid, true, `Uploaded spec errors: ${JSON.stringify(parsedUploaded.errors)}`);
+    assert.equal(collectPhase2Notices(parsedUploaded.spec!).notices.length, 0);
+  }
+
+  // minHistoryBars=60 blocks entries at barIndex 58 (59 bars) and allows entry at barIndex 59 (60 bars)
+  const compiled = compileStrategySpec(parsedQ.spec);
+  const btcCloses = Array.from({ length: 70 }, (_, i) => 50000 * Math.pow(1.005, i));
+  const altCloses = Array.from({ length: 70 }, (_, i) => 100 * Math.pow(0.99, i));
+  const btcCandles = makeDailyCandles('BTCUSDT', btcCloses);
+  const altCandles = makeDailyCandles('WIFUSDT', altCloses);
+
+  const tooYoung = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 58,
+    sumFunding24h: 0.0002,
+  });
+  assert.equal(tooYoung.action, 'HOLD');
+  assert.match(tooYoung.reason, /minHistoryBars/i);
+
+  const matureEnough = evaluateCustomStrategySpec({
+    spec: compiled,
+    candles: altCandles,
+    benchmarkCandles: btcCandles,
+    currentSide: null,
+    lockoutDirection: null,
+    barIndex: 59,
+    sumFunding24h: 0.0002,
+  });
+  assert.equal(matureEnough.action, 'OPEN_SHORT');
+});
+
 

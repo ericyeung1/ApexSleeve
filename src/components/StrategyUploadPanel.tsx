@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   FolderInput,
   Play,
   Power,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Upload,
@@ -16,8 +17,13 @@ import type {
   CustomStrategySummary,
   StrategySemanticIssue,
 } from '../../shared/schemas/strategySpec';
-import type { TradingSymbol } from '../../shared/schemas/trading';
+import type {
+  AccountProvisionResult,
+  TradingMode,
+  TradingSymbol,
+} from '../../shared/schemas/trading';
 import { formatPrice } from '../utils/format';
+import { ProvisioningChecklistCard } from './ProvisioningChecklistCard';
 
 export interface StrategyDryRunPreviewItem {
   symbol: TradingSymbol;
@@ -69,6 +75,7 @@ interface StrategyUploadPanelProps {
   strategies: CustomStrategySummary[];
   targetAccountId: string;
   targetAccountLabel: string;
+  targetAccountMode: TradingMode;
   onValidateSpec: (specJson: string) => Promise<{
     ok: boolean;
     error?: string;
@@ -78,10 +85,23 @@ interface StrategyUploadPanelProps {
   onUpdateSpec: (id: string, specJson: string) => Promise<{ ok: boolean; error?: string }>;
   onActivateSpec: (
     id: string,
-    accountId?: string
-  ) => Promise<{ ok: boolean; error?: string; data?: { notices?: string[] } }>;
+    accountId?: string,
+    options?: { executeInitialSpotRebalance?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: { notices?: string[]; provisioning?: AccountProvisionResult };
+  }>;
   onDeactivateSpec: (id: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteSpec: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  onSyncAccountToStrategy: (
+    accountId: string,
+    options?: { executeInitialSpotRebalance?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: { accountId: string; provisioning: AccountProvisionResult };
+  }>;
 }
 
 const MAX_PAYLOAD_BYTES = 256 * 1024;
@@ -90,12 +110,14 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
   strategies,
   targetAccountId,
   targetAccountLabel,
+  targetAccountMode,
   onValidateSpec,
   onUploadSpec,
   onUpdateSpec,
   onActivateSpec,
   onDeactivateSpec,
   onDeleteSpec,
+  onSyncAccountToStrategy,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [editorText, setEditorText] = useState('');
@@ -103,12 +125,21 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [validating, setValidating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [syncingAccount, setSyncingAccount] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [validation, setValidation] = useState<StrategyValidationResponse | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [provisioningResult, setProvisioningResult] = useState<AccountProvisionResult | null>(null);
+  const [executeInitialSpotRebalance, setExecuteInitialSpotRebalance] = useState<boolean>(
+    targetAccountMode === 'TESTNET' || targetAccountMode === 'DEMO'
+  );
   const [copiedSchema, setCopiedSchema] = useState(false);
   const [runIdInput, setRunIdInput] = useState('');
   const [importingRun, setImportingRun] = useState(false);
+
+  useEffect(() => {
+    setExecuteInitialSpotRebalance(targetAccountMode === 'TESTNET' || targetAccountMode === 'DEMO');
+  }, [targetAccountMode, targetAccountId]);
 
   const byteSize = new TextEncoder().encode(editorText).length;
   const overLimit = byteSize > MAX_PAYLOAD_BYTES;
@@ -148,13 +179,15 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
     }
   };
 
-  const handleDownloadExample = async (template: 'd34' | 'idls-v2' = 'd34') => {
+  const handleDownloadExample = async (template: 'd34' | 'idls-v2' | 'idls-v2-q' = 'd34') => {
     setFeedback(null);
     try {
       const urlPath =
-        template === 'idls-v2'
-          ? '/api/strategies/example?template=idls-v2'
-          : '/api/strategies/example';
+        template === 'idls-v2-q'
+          ? '/api/strategies/example?template=idls-v2-q'
+          : template === 'idls-v2'
+            ? '/api/strategies/example?template=idls-v2'
+            : '/api/strategies/example';
       const res = await fetch(urlPath);
       if (!res.ok) throw new Error(`Failed to fetch example (${res.status})`);
       const data = (await res.json()) as { spec: Record<string, unknown> };
@@ -168,9 +201,11 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
       const a = document.createElement('a');
       a.href = url;
       a.download =
-        template === 'idls-v2'
-          ? 'idls-v2-btc-spot-full-neutral.strategy.json'
-          : 'd34-st34-iso-1pct-v1.strategy.json';
+        template === 'idls-v2-q'
+          ? 'idls-v2-btc-spot-full-neutral-quarterly.strategy.json'
+          : template === 'idls-v2'
+            ? 'idls-v2-btc-spot-full-neutral.strategy.json'
+            : 'd34-st34-iso-1pct-v1.strategy.json';
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -179,9 +214,11 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
       setFeedback({
         type: 'ok',
         text:
-          template === 'idls-v2'
-            ? 'Loaded IDLS-v2 + 1xL BTC Spot Full Neutral example JSON into the editor.'
-            : 'Downloaded D34/ST3.4 ISO 1% example JSON and loaded it into the editor.',
+          template === 'idls-v2-q'
+            ? 'Loaded IDLS-v2 + 1xL BTC Spot Full Neutral (Quarterly) example JSON into the editor.'
+            : template === 'idls-v2'
+              ? 'Loaded IDLS-v2 + 1xL BTC Spot Full Neutral (Monthly) example JSON into the editor.'
+              : 'Downloaded D34/ST3.4 ISO 1% example JSON and loaded it into the editor.',
       });
     } catch (err) {
       setFeedback({
@@ -333,10 +370,16 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
   const handleActivate = async (id: string) => {
     setBusyId(id);
     setFeedback(null);
-    const res = await onActivateSpec(id, targetAccountId);
+    const res = await onActivateSpec(id, targetAccountId, {
+      executeInitialSpotRebalance:
+        targetAccountMode !== 'PAPER' ? executeInitialSpotRebalance : undefined,
+    });
     setBusyId(null);
     if (res.ok) {
       const notices = res.data?.notices ?? [];
+      if (res.data?.provisioning) {
+        setProvisioningResult(res.data.provisioning);
+      }
       setFeedback({
         type: 'ok',
         text:
@@ -346,6 +389,28 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
       });
     } else if (res.error) {
       setFeedback({ type: 'err', text: res.error });
+    }
+  };
+
+  const handleSyncAccount = async () => {
+    setSyncingAccount(true);
+    setFeedback(null);
+    try {
+      const res = await onSyncAccountToStrategy(targetAccountId, {
+        executeInitialSpotRebalance:
+          targetAccountMode !== 'PAPER' ? executeInitialSpotRebalance : undefined,
+      });
+      if (res.ok && res.data?.provisioning) {
+        setProvisioningResult(res.data.provisioning);
+        setFeedback({
+          type: 'ok',
+          text: `Synced ${targetAccountLabel} to active strategy (${res.data.provisioning.strategyName}).`,
+        });
+      } else if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      }
+    } finally {
+      setSyncingAccount(false);
     }
   };
 
@@ -407,12 +472,22 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
         <div className="flex flex-wrap xl:flex-nowrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void handleDownloadExample('idls-v2')}
-            data-testid="load-idls-v2-example-btn"
-            className="inline-flex items-center gap-1.5 rounded-md border border-accent-primary/50 bg-accent-primary/10 px-3 py-2 text-xs font-medium text-text-primary hover:bg-accent-primary/20 transition-colors whitespace-nowrap min-h-[38px]"
+            onClick={() => void handleDownloadExample('idls-v2-q')}
+            data-testid="load-idls-v2-quarterly-example-btn"
+            className="inline-flex items-center gap-1.5 rounded-md border border-accent-primary/60 bg-accent-primary/15 px-3 py-2 text-xs font-medium text-text-primary hover:bg-accent-primary/25 transition-colors whitespace-nowrap min-h-[38px]"
           >
             <Download className="h-3.5 w-3.5 text-accent-primary shrink-0" aria-hidden="true" />
-            <span>Example (IDLS-v2 + 1xL BTC)</span>
+            <span>Example (IDLS-v2 Quarterly)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleDownloadExample('idls-v2')}
+            data-testid="load-idls-v2-example-btn"
+            className="inline-flex items-center gap-1.5 rounded-md border border-accent-primary/40 bg-accent-primary/10 px-3 py-2 text-xs font-medium text-text-primary hover:bg-accent-primary/20 transition-colors whitespace-nowrap min-h-[38px]"
+          >
+            <Download className="h-3.5 w-3.5 text-accent-primary shrink-0" aria-hidden="true" />
+            <span>Example (IDLS-v2 Monthly)</span>
           </button>
 
           <button
@@ -763,12 +838,46 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
       )}
 
       {/* Uploaded Strategies Library */}
-      <div className="space-y-2.5 pt-2 border-t border-border-subtle">
-        <div className="flex items-center justify-between">
+      <div className="space-y-3 pt-2 border-t border-border-subtle">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-text-secondary">
             Uploaded Strategies ({strategies.length})
           </h3>
+          <div className="flex flex-wrap items-center gap-3">
+            {targetAccountMode !== 'PAPER' && (
+              <label className="inline-flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  data-testid="library-execute-spot-rebalance-checkbox"
+                  checked={executeInitialSpotRebalance}
+                  onChange={(e) => setExecuteInitialSpotRebalance(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-accent-primary rounded"
+                />
+                <span>Execute initial Spot BTC rebalance now</span>
+              </label>
+            )}
+            <button
+              type="button"
+              disabled={syncingAccount}
+              onClick={() => void handleSyncAccount()}
+              data-testid="library-sync-account-btn"
+              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[34px]"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-accent-primary ${syncingAccount ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{syncingAccount ? 'Syncing Account...' : 'Sync Account to Strategy'}</span>
+            </button>
+          </div>
         </div>
+
+        {provisioningResult && (
+          <ProvisioningChecklistCard
+            result={provisioningResult}
+            onDismiss={() => setProvisioningResult(null)}
+          />
+        )}
 
         {strategies.length === 0 ? (
           <div className="rounded-md border border-border-subtle bg-surface px-4 py-6 text-center text-xs text-text-muted">

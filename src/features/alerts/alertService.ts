@@ -43,7 +43,7 @@ export class AlertService {
   ) {}
 
   public async sendAlert(
-    category: 'TRADE_OPEN' | 'SL_TP_HIT' | 'ERROR' | 'KILL_SWITCH' | 'RISK',
+    category: 'TRADE_OPEN' | 'SL_TP_HIT' | 'ERROR' | 'KILL_SWITCH' | 'RISK' | 'DAILY_DIGEST',
     title: string,
     details: string
   ): Promise<void> {

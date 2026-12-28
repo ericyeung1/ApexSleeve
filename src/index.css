@@ -46,12 +46,25 @@ body {
   overflow-x: clip;
 }
 
+select {
+  max-width: 100%;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Custom subtle scrollbars for matte-grey workspace */

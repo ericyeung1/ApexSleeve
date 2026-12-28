@@ -61,9 +61,19 @@ export interface BybitSpotCollateralInfo {
   estimatedBorrowAprPct: number;
 }
 
+export interface BybitSpotInstrumentInfo {
+  symbol: TradingSymbol;
+  basePrecision: number;
+  quotePrecision: number;
+  minOrderQty: number;
+  minOrderAmt: number;
+  maxOrderAmt: number;
+}
+
 export interface BybitLinearInstrument extends InstrumentInfo {
   launchTime: number;
   fundingIntervalHour: number;
+  deliveryTime: number;
   status: string;
   contractType: string;
   quoteCoin: string;
@@ -100,6 +110,9 @@ export interface BybitWalletBalance {
   usdtWalletBalance?: number;
   usdtBorrowBalance?: number;
   estimatedBorrowAprPct?: number | null;
+  accountImRatePct?: number | null;
+  accountMmRatePct?: number | null;
+  totalMaintenanceMarginUsdt?: number | null;
   timestamp: number;
 }
 
@@ -187,6 +200,102 @@ interface BybitApiResponse<T> {
   time: number;
 }
 
+export type BybitAccountMarginMode =
+  | 'REGULAR_MARGIN'
+  | 'ISOLATED_MARGIN'
+  | 'PORTFOLIO_MARGIN';
+
+export interface BybitAccountSettingResult {
+  ok: boolean;
+  changed: boolean;
+  skipped: boolean;
+  message: string;
+}
+
+class BybitRequestError extends Error {
+  public readonly httpStatus?: number;
+  public readonly retCode?: number;
+  public readonly retMsg?: string;
+  public readonly nonRetryable: boolean;
+
+  constructor(
+    message: string,
+    opts?: {
+      httpStatus?: number;
+      retCode?: number;
+      retMsg?: string;
+      nonRetryable?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'BybitRequestError';
+    this.httpStatus = opts?.httpStatus;
+    this.retCode = opts?.retCode;
+    this.retMsg = opts?.retMsg;
+    this.nonRetryable = Boolean(opts?.nonRetryable);
+  }
+}
+
+const DEFAULT_COLLATERAL_COINS = new Set(['USDT', 'USDC']);
+
+function isBybitAlreadySetError(retCode: number | undefined, message: string): boolean {
+  if (retCode !== undefined && (retCode === 110025 || retCode === 110026 || retCode === 110043)) {
+    return true;
+  }
+  return /already|not modified|no modification|no need to modify|same margin mode|same mode/i.test(
+    message
+  );
+}
+
+function isBybitDemoBenignSettingError(
+  mode: TradingMode,
+  retCode: number | undefined,
+  message: string
+): boolean {
+  if (mode !== 'DEMO') return false;
+  if (retCode === 10032 || retCode === 170007 || retCode === 110090) {
+    return true;
+  }
+  return /demo|not support|unsupported|not allowed in demo|unified trading account/i.test(message);
+}
+
+export function isBybitSymbolUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
+  if (retCode === 110001 || retCode === 110075 || retCode === 10029) {
+    return true;
+  }
+  if (
+    retCode === 10001 &&
+    /symbol|instrument|contract|not exist|invalid|unsupported|not open/i.test(msg)
+  ) {
+    return true;
+  }
+  return /symbol.*(invalid|not found|not exist|not supported|unavailable|delist)|instrument.*(not found|invalid)|contract.*not exist/i.test(
+    msg
+  );
+}
+
+export function roundDownToStep(value: number, step: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (!Number.isFinite(step) || step <= 0) return value;
+  const decimals = Math.max(0, Math.min(10, Math.round(-Math.log10(step))));
+  const scaled = Math.floor((value + 1e-12) / step) * step;
+  return Number(scaled.toFixed(decimals));
+}
+
+export function formatOrderNumber(value: number, step?: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (step && Number.isFinite(step) && step > 0) {
+    const decimals = Math.max(0, Math.min(10, Math.round(-Math.log10(step))));
+    const rounded = roundDownToStep(value, step);
+    return rounded.toFixed(decimals).replace(/\.?0+$/, '') || '0';
+  }
+  return value.toFixed(8).replace(/\.?0+$/, '') || '0';
+}
+
+const DEFAULT_PUBLIC_WS_CORE_SYMBOLS = new Set<string>(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+
 const USDT_SYMBOL_RE = /^[A-Z0-9]{2,20}USDT$/;
 
 const TRADFI_BASE_PATTERNS = [
@@ -232,6 +341,8 @@ export class BybitV5Client {
   private privateReconnectCount = 0;
   private stopped = false;
   private privateListeners: BybitPrivateListeners = {};
+  private publicSubscribedSymbols = new Set<TradingSymbol>();
+  private spotInstrumentCache = new Map<string, BybitSpotInstrumentInfo>();
 
   private apiKey: string;
   private apiSecret: string;
@@ -248,6 +359,10 @@ export class BybitV5Client {
     this.apiKey = apiKey;
     this.apiSecret = apiSecret;
     this.recvWindow = recvWindow;
+  }
+
+  public getMode(): TradingMode {
+    return this.mode;
   }
 
   public setMode(mode: TradingMode): void {
@@ -282,20 +397,40 @@ export class BybitV5Client {
     this.privateListeners = listeners;
   }
 
-  private getRestBaseUrl(): string {
-    return this.mode === 'TESTNET' ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
+  public getPublicRestBaseUrl(): string {
+    return this.mode === 'TESTNET'
+      ? 'https://api-testnet.bybit.com'
+      : 'https://api.bybit.com';
   }
 
-  private getPublicWsUrl(): string {
+  public getPrivateRestBaseUrl(): string {
+    if (this.mode === 'TESTNET') {
+      return 'https://api-testnet.bybit.com';
+    }
+    if (this.mode === 'DEMO') {
+      return 'https://api-demo.bybit.com';
+    }
+    return 'https://api.bybit.com';
+  }
+
+  public getRestBaseUrl(): string {
+    return this.getPrivateRestBaseUrl();
+  }
+
+  public getPublicWsUrl(): string {
     return this.mode === 'TESTNET'
       ? 'wss://stream-testnet.bybit.com/v5/public/linear'
       : 'wss://stream.bybit.com/v5/public/linear';
   }
 
-  private getPrivateWsUrl(): string {
-    return this.mode === 'TESTNET'
-      ? 'wss://stream-testnet.bybit.com/v5/private'
-      : 'wss://stream.bybit.com/v5/private';
+  public getPrivateWsUrl(): string {
+    if (this.mode === 'TESTNET') {
+      return 'wss://stream-testnet.bybit.com/v5/private';
+    }
+    if (this.mode === 'DEMO') {
+      return 'wss://stream-demo.bybit.com/v5/private';
+    }
+    return 'wss://stream.bybit.com/v5/private';
   }
 
   public timeframeToBybitInterval(tf: Timeframe): string {
@@ -345,6 +480,21 @@ export class BybitV5Client {
     return this.clockSkewMs;
   }
 
+  private formatHttpErrorSnippet(rawText: string, maxLen: number = 200): string {
+    let normalized = rawText.replace(/\s+/g, ' ').trim();
+    if (!normalized) return '';
+    if (this.apiKey && this.apiKey.length >= 4) {
+      normalized = normalized.split(this.apiKey).join('[REDACTED]');
+    }
+    if (this.apiSecret && this.apiSecret.length >= 4) {
+      normalized = normalized.split(this.apiSecret).join('[REDACTED]');
+    }
+    if (normalized.length > maxLen) {
+      return `${normalized.slice(0, maxLen - 3)}...`;
+    }
+    return normalized;
+  }
+
   private async requestWithBackoff<T>(fn: () => Promise<T>, maxRetries: number = 3): Promise<T> {
     let attempt = 0;
     let delayMs = 350;
@@ -352,6 +502,9 @@ export class BybitV5Client {
       try {
         return await fn();
       } catch (err) {
+        if (err instanceof BybitRequestError && err.nonRetryable) {
+          throw err;
+        }
         attempt += 1;
         if (attempt >= maxRetries) {
           throw err;
@@ -364,7 +517,7 @@ export class BybitV5Client {
 
   private async publicGet<T>(endpoint: string, params: Record<string, string> = {}): Promise<T> {
     const query = new URLSearchParams(params).toString();
-    const url = `${this.getRestBaseUrl()}${endpoint}${query ? `?${query}` : ''}`;
+    const url = `${this.getPublicRestBaseUrl()}${endpoint}${query ? `?${query}` : ''}`;
 
     return this.requestWithBackoff(async () => {
       const response = await fetch(url, {
@@ -373,11 +526,26 @@ export class BybitV5Client {
         signal: AbortSignal.timeout(7000),
       });
       if (!response.ok) {
-        throw new Error(`Bybit HTTP ${response.status} on ${endpoint}`);
+        const errBody = await response.text().catch(() => '');
+        const snippet = this.formatHttpErrorSnippet(errBody, 200);
+        const nonRetryable =
+          response.status === 400 ||
+          response.status === 401 ||
+          response.status === 403 ||
+          response.status === 404;
+        throw new BybitRequestError(
+          `Bybit HTTP ${response.status} on ${endpoint}${snippet ? `: ${snippet}` : ''}`,
+          { httpStatus: response.status, nonRetryable }
+        );
       }
       const body = (await response.json()) as BybitApiResponse<T>;
       if (body.retCode !== 0) {
-        throw new Error(`Bybit API error ${body.retCode}: ${body.retMsg}`);
+        const isRateLimit = body.retCode === 10006 || body.retCode === 10018;
+        throw new BybitRequestError(`Bybit API error ${body.retCode}: ${body.retMsg}`, {
+          retCode: body.retCode,
+          retMsg: body.retMsg,
+          nonRetryable: !isRateLimit,
+        });
       }
       return body.result;
     });
@@ -394,7 +562,7 @@ export class BybitV5Client {
 
     return this.requestWithBackoff(async () => {
       const timestamp = String(Date.now() + this.clockSkewMs);
-      let url = `${this.getRestBaseUrl()}${endpoint}`;
+      let url = `${this.getPrivateRestBaseUrl()}${endpoint}`;
       let payload = '';
       let body: string | undefined;
 
@@ -428,11 +596,26 @@ export class BybitV5Client {
       });
 
       if (!response.ok) {
-        throw new Error(`Bybit private HTTP ${response.status} on ${endpoint}`);
+        const errBody = await response.text().catch(() => '');
+        const snippet = this.formatHttpErrorSnippet(errBody, 200);
+        const nonRetryable =
+          response.status === 400 ||
+          response.status === 401 ||
+          response.status === 403 ||
+          response.status === 404;
+        throw new BybitRequestError(
+          `Bybit private HTTP ${response.status} on ${endpoint}${snippet ? `: ${snippet}` : ''}`,
+          { httpStatus: response.status, nonRetryable }
+        );
       }
       const parsed = (await response.json()) as BybitApiResponse<T>;
       if (parsed.retCode !== 0) {
-        throw new Error(`Bybit private error ${parsed.retCode}: ${parsed.retMsg}`);
+        const isRateLimit = parsed.retCode === 10006 || parsed.retCode === 10018;
+        throw new BybitRequestError(`Bybit private error ${parsed.retCode}: ${parsed.retMsg}`, {
+          retCode: parsed.retCode,
+          retMsg: parsed.retMsg,
+          nonRetryable: !isRateLimit,
+        });
       }
       return parsed.result;
     });
@@ -447,6 +630,7 @@ export class BybitV5Client {
       contractType?: string;
       quoteCoin?: string;
       launchTime?: string;
+      deliveryTime?: string;
       fundingInterval?: number | string;
       lotSizeFilter: { qtyStep: string; minOrderQty: string };
       priceFilter: { tickSize: string };
@@ -484,6 +668,7 @@ export class BybitV5Client {
           continue;
         }
         const launchTime = Number(item.launchTime ?? 0);
+        const deliveryTime = Number(item.deliveryTime ?? 0);
         const fundingIntervalMinutes = Number(item.fundingInterval ?? 480);
         const fundingIntervalHour =
           Number.isFinite(fundingIntervalMinutes) && fundingIntervalMinutes > 0
@@ -496,6 +681,7 @@ export class BybitV5Client {
           tickSize,
           maxLeverage: Number.isFinite(maxLeverage) && maxLeverage > 0 ? maxLeverage : 20,
           launchTime: Number.isFinite(launchTime) && launchTime > 0 ? launchTime : 0,
+          deliveryTime: Number.isFinite(deliveryTime) && deliveryTime > 0 ? deliveryTime : 0,
           fundingIntervalHour,
           status: item.status ?? 'Trading',
           contractType: item.contractType ?? 'LinearPerpetual',
@@ -519,6 +705,7 @@ export class BybitV5Client {
         minOrderQty: item.minOrderQty,
         tickSize: item.tickSize,
         maxLeverage: item.maxLeverage,
+        deliveryTime: item.deliveryTime > 0 ? item.deliveryTime : undefined,
       }));
   }
 
@@ -698,27 +885,29 @@ export class BybitV5Client {
     leverage: number,
     marginMode: 'CROSS' | 'ISOLATED' = 'ISOLATED'
   ): Promise<void> {
-    const tradeMode = marginMode === 'CROSS' ? 0 : 1;
-    try {
-      await this.privateRequest('POST', '/v5/position/switch-isolated', {
-        category: 'linear',
-        symbol,
-        tradeMode,
-        buyLeverage: String(leverage),
-        sellLeverage: String(leverage),
-      });
-    } catch {
-      // Bybit returns retCode 110026 when already in requested tradeMode — set leverage cleanly next
+    const safeLeverage = Math.max(1, Math.floor(Number.isFinite(leverage) ? leverage : 1));
+    if (marginMode === 'ISOLATED') {
+      try {
+        await this.privateRequest('POST', '/v5/position/switch-isolated', {
+          category: 'linear',
+          symbol,
+          tradeMode: 1,
+          buyLeverage: String(safeLeverage),
+          sellLeverage: String(safeLeverage),
+        });
+      } catch {
+        // Bybit UTA 2.0 / Demo ignores per-symbol switch-isolated or returns 110026 when already set
+      }
     }
     try {
       await this.privateRequest('POST', '/v5/position/set-leverage', {
         category: 'linear',
         symbol,
-        buyLeverage: String(leverage),
-        sellLeverage: String(leverage),
+        buyLeverage: String(safeLeverage),
+        sellLeverage: String(safeLeverage),
       });
     } catch {
-      // Ignore leverage-not-modified error code
+      // Ignore leverage-not-modified error code (110043)
     }
   }
 
@@ -727,6 +916,175 @@ export class BybitV5Client {
     leverage: number
   ): Promise<void> {
     return this.ensureMarginModeAndLeverage(symbol, leverage, 'ISOLATED');
+  }
+
+  public async setAccountMarginMode(
+    setMarginMode: BybitAccountMarginMode
+  ): Promise<BybitAccountSettingResult> {
+    try {
+      const result = await this.privateRequest<{
+        reasons?: Array<{ reasonCode?: string; reasonMsg?: string }>;
+      }>('POST', '/v5/account/set-margin-mode', {
+        setMarginMode,
+      });
+
+      const reasons = Array.isArray(result?.reasons) ? result.reasons : [];
+      if (reasons.length > 0) {
+        const reasonSummary = reasons
+          .map((r) => [r.reasonCode, r.reasonMsg].filter(Boolean).join(': '))
+          .filter(Boolean)
+          .join('; ');
+        if (isBybitAlreadySetError(undefined, reasonSummary)) {
+          return {
+            ok: true,
+            changed: false,
+            skipped: true,
+            message: `UTA margin mode already ${setMarginMode} (${reasonSummary})`,
+          };
+        }
+        return {
+          ok: false,
+          changed: false,
+          skipped: false,
+          message: `Failed to set UTA margin mode to ${setMarginMode}: ${reasonSummary || 'rejected by Bybit'}`,
+        };
+      }
+
+      return {
+        ok: true,
+        changed: true,
+        skipped: false,
+        message: `Set UTA margin mode to ${setMarginMode}`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
+      if (isBybitAlreadySetError(retCode, msg)) {
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          message: `UTA margin mode already ${setMarginMode} (${msg})`,
+        };
+      }
+      if (isBybitDemoBenignSettingError(this.mode, retCode, msg)) {
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          message: `Demo UTA margin mode managed by Bybit Demo (${msg})`,
+        };
+      }
+      return {
+        ok: false,
+        changed: false,
+        skipped: false,
+        message: msg,
+      };
+    }
+  }
+
+  public async setPositionModeOneWay(coin: string = 'USDT'): Promise<BybitAccountSettingResult> {
+    const normalizedCoin = coin.trim().toUpperCase() || 'USDT';
+    try {
+      await this.privateRequest('POST', '/v5/position/switch-mode', {
+        category: 'linear',
+        coin: normalizedCoin,
+        mode: 0,
+      });
+      return {
+        ok: true,
+        changed: true,
+        skipped: false,
+        message: `Set linear ${normalizedCoin} position mode to One-Way (mode=0)`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
+      if (isBybitAlreadySetError(retCode, msg)) {
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          message: `Linear ${normalizedCoin} position mode already One-Way (${msg})`,
+        };
+      }
+      if (isBybitDemoBenignSettingError(this.mode, retCode, msg)) {
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          message: `Demo linear ${normalizedCoin} position mode managed by Bybit Demo (${msg})`,
+        };
+      }
+      return {
+        ok: false,
+        changed: false,
+        skipped: false,
+        message: msg,
+      };
+    }
+  }
+
+  public async setCollateralSwitch(
+    coin: string,
+    enabled: boolean
+  ): Promise<BybitAccountSettingResult> {
+    const normalizedCoin = coin.trim().toUpperCase();
+    if (!normalizedCoin) {
+      return {
+        ok: false,
+        changed: false,
+        skipped: false,
+        message: 'Collateral coin symbol is required',
+      };
+    }
+    if (DEFAULT_COLLATERAL_COINS.has(normalizedCoin)) {
+      return {
+        ok: true,
+        changed: false,
+        skipped: true,
+        message: `${normalizedCoin} is a default UTA collateral coin (switch skipped)`,
+      };
+    }
+    const collateralSwitch = enabled ? 'ON' : 'OFF';
+    try {
+      await this.privateRequest('POST', '/v5/account/set-collateral-switch', {
+        coin: normalizedCoin,
+        collateralSwitch,
+      });
+      return {
+        ok: true,
+        changed: true,
+        skipped: false,
+        message: `Set UTA collateral switch for ${normalizedCoin} to ${collateralSwitch}`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
+      if (isBybitAlreadySetError(retCode, msg)) {
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          message: `UTA collateral switch for ${normalizedCoin} already ${collateralSwitch} (${msg})`,
+        };
+      }
+      if (isBybitDemoBenignSettingError(this.mode, retCode, msg)) {
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          message: `Demo UTA collateral switch for ${normalizedCoin} managed by Bybit Demo (${msg})`,
+        };
+      }
+      return {
+        ok: false,
+        changed: false,
+        skipped: false,
+        message: msg,
+      };
+    }
   }
 
   public async placeOrder(params: {
@@ -761,7 +1119,16 @@ export class BybitV5Client {
     }
 
     if (!params.reduceOnly && params.stopLoss !== undefined) {
-      if ((params.tpslMode ?? 'Partial') === 'Partial') {
+      const wantsLimitTp =
+        params.takeProfit !== undefined &&
+        params.takeProfit !== null &&
+        params.tpOrderType === 'Limit';
+      // Bybit V5 rejects tpOrderType='Limit' in Full tpslMode (retCode 10001) — always use Partial for Limit TP
+      const effectiveTpslMode: 'Partial' | 'Full' = wantsLimitTp
+        ? 'Partial'
+        : (params.tpslMode ?? 'Partial');
+
+      if (effectiveTpslMode === 'Partial') {
         Object.assign(
           body,
           buildPartialTpslPayload({
@@ -771,7 +1138,7 @@ export class BybitV5Client {
           })
         );
         body.slTriggerBy = params.slTriggerBy ?? 'MarkPrice';
-        if (params.takeProfit !== undefined && params.takeProfit !== null && params.tpOrderType === 'Limit') {
+        if (wantsLimitTp) {
           body.tpOrderType = 'Limit';
           body.tpLimitPrice = String(params.tpLimitPrice ?? params.takeProfit);
         }
@@ -782,10 +1149,6 @@ export class BybitV5Client {
         body.slTriggerBy = params.slTriggerBy ?? 'MarkPrice';
         if (params.takeProfit !== undefined && params.takeProfit !== null) {
           body.takeProfit = String(params.takeProfit);
-          if (params.tpOrderType === 'Limit') {
-            body.tpOrderType = 'Limit';
-            body.tpLimitPrice = String(params.tpLimitPrice ?? params.takeProfit);
-          }
         }
       }
     }
@@ -793,20 +1156,74 @@ export class BybitV5Client {
     return this.privateRequest<BybitOrderResult>('POST', '/v5/order/create', body);
   }
 
+  public async fetchSpotInstrumentInfo(symbol: TradingSymbol): Promise<BybitSpotInstrumentInfo> {
+    const cached = this.spotInstrumentCache.get(symbol);
+    if (cached) return cached;
+
+    const fallback: BybitSpotInstrumentInfo = {
+      symbol,
+      basePrecision: symbol === 'BTCUSDT' ? 0.000001 : 0.0001,
+      quotePrecision: 0.01,
+      minOrderQty: symbol === 'BTCUSDT' ? 0.00001 : 0.001,
+      minOrderAmt: 5,
+      maxOrderAmt: 2_000_000,
+    };
+
+    interface RawSpotInst {
+      symbol: string;
+      lotSizeFilter?: {
+        basePrecision?: string;
+        quotePrecision?: string;
+        minOrderQty?: string;
+        minOrderAmt?: string;
+        maxOrderAmt?: string;
+      };
+    }
+
+    try {
+      const result = await this.publicGet<{ list: RawSpotInst[] }>('/v5/market/instruments-info', {
+        category: 'spot',
+        symbol,
+      });
+      const raw = result.list?.[0];
+      if (!raw?.lotSizeFilter) {
+        this.spotInstrumentCache.set(symbol, fallback);
+        return fallback;
+      }
+      const parsed: BybitSpotInstrumentInfo = {
+        symbol,
+        basePrecision: Number(raw.lotSizeFilter.basePrecision) || fallback.basePrecision,
+        quotePrecision: Number(raw.lotSizeFilter.quotePrecision) || fallback.quotePrecision,
+        minOrderQty: Number(raw.lotSizeFilter.minOrderQty) || fallback.minOrderQty,
+        minOrderAmt: Number(raw.lotSizeFilter.minOrderAmt) || fallback.minOrderAmt,
+        maxOrderAmt: Number(raw.lotSizeFilter.maxOrderAmt) || fallback.maxOrderAmt,
+      };
+      this.spotInstrumentCache.set(symbol, parsed);
+      return parsed;
+    } catch {
+      this.spotInstrumentCache.set(symbol, fallback);
+      return fallback;
+    }
+  }
+
   public async placeSpotMarketOrder(params: {
     symbol: TradingSymbol;
     side: 'Buy' | 'Sell';
     qty: number;
     marketUnit?: 'baseCoin' | 'quoteCoin';
+    qtyPrecisionStep?: number;
     orderLinkId: string;
   }): Promise<BybitOrderResult> {
+    const marketUnit = params.marketUnit ?? (params.side === 'Buy' ? 'quoteCoin' : 'baseCoin');
+    const formattedQty = formatOrderNumber(params.qty, params.qtyPrecisionStep);
     const body: Record<string, unknown> = {
       category: 'spot',
       symbol: params.symbol,
       side: params.side,
       orderType: 'Market',
-      qty: String(params.qty),
-      marketUnit: params.marketUnit ?? (params.side === 'Buy' ? 'quoteCoin' : 'baseCoin'),
+      qty: formattedQty,
+      marketUnit,
+      isLeverage: 0,
       orderLinkId: params.orderLinkId,
     };
     return this.privateRequest<BybitOrderResult>('POST', '/v5/order/create', body);
@@ -945,15 +1362,27 @@ export class BybitV5Client {
     symbol: TradingSymbol,
     stopLoss: number,
     takeProfit: number | null,
-    opts?: { tpslMode?: 'Partial' | 'Full'; size?: number }
+    opts?: {
+      tpslMode?: 'Partial' | 'Full';
+      size?: number;
+      slTriggerBy?: 'MarkPrice' | 'LastPrice' | 'IndexPrice';
+      tpOrderType?: 'Market' | 'Limit';
+      tpLimitPrice?: number;
+    }
   ): Promise<void> {
-    const mode = opts?.tpslMode ?? (opts?.size && opts.size > 0 ? 'Partial' : 'Full');
+    const hasSize = Boolean(opts?.size && opts.size > 0);
+    const wantsLimitTp = takeProfit !== null && opts?.tpOrderType === 'Limit';
+    const mode =
+      wantsLimitTp && hasSize
+        ? 'Partial'
+        : (opts?.tpslMode ?? (hasSize ? 'Partial' : 'Full'));
     const body: Record<string, unknown> = {
       category: 'linear',
       symbol,
       positionIdx: 0,
+      slTriggerBy: opts?.slTriggerBy ?? 'MarkPrice',
     };
-    if (mode === 'Partial' && opts?.size && opts.size > 0) {
+    if (mode === 'Partial' && hasSize && opts?.size) {
       Object.assign(
         body,
         buildPartialTpslPayload({
@@ -962,6 +1391,10 @@ export class BybitV5Client {
           takeProfit,
         })
       );
+      if (wantsLimitTp) {
+        body.tpOrderType = 'Limit';
+        body.tpLimitPrice = String(opts?.tpLimitPrice ?? takeProfit);
+      }
     } else {
       body.tpslMode = 'Full';
       body.stopLoss = String(stopLoss);
@@ -1008,7 +1441,7 @@ export class BybitV5Client {
     return out;
   }
 
-  public async fetchWalletBalance(): Promise<BybitWalletBalance> {
+  public async fetchWalletBalance(fallbackBtcCollateralRatio: number = 0.95): Promise<BybitWalletBalance> {
     interface RawCoin {
       coin: string;
       equity: string;
@@ -1022,6 +1455,9 @@ export class BybitV5Client {
       totalEquity: string;
       totalAvailableBalance: string;
       totalMarginBalance: string;
+      totalMaintenanceMargin?: string;
+      accountIMRate?: string;
+      accountMMRate?: string;
       coin?: RawCoin[];
     }
     const result = await this.privateRequest<{ list: RawAccount[] }>(
@@ -1049,6 +1485,17 @@ export class BybitV5Client {
       acct?.totalAvailableBalance ?? usdtCoin?.availableToWithdraw ?? usdtCoin?.walletBalance ?? 0
     );
     const totalMarginBalanceUsdt = Number(acct?.totalMarginBalance ?? totalEquityUsdt);
+    const rawImRate = acct?.accountIMRate !== undefined && acct.accountIMRate !== '' ? Number(acct.accountIMRate) : NaN;
+    const rawMmRate = acct?.accountMMRate !== undefined && acct.accountMMRate !== '' ? Number(acct.accountMMRate) : NaN;
+    const rawMaintMargin =
+      acct?.totalMaintenanceMargin !== undefined && acct.totalMaintenanceMargin !== ''
+        ? Number(acct.totalMaintenanceMargin)
+        : NaN;
+    const accountImRatePct = Number.isFinite(rawImRate) ? Number((Math.max(0, rawImRate) * 100).toFixed(2)) : null;
+    const accountMmRatePct = Number.isFinite(rawMmRate) ? Number((Math.max(0, rawMmRate) * 100).toFixed(2)) : null;
+    const totalMaintenanceMarginUsdt = Number.isFinite(rawMaintMargin)
+      ? Number(Math.max(0, rawMaintMargin).toFixed(2))
+      : null;
 
     const usdtWalletBalance = usdtCoin?.walletBalance ?? 0;
     const usdtBorrowBalance = Math.max(
@@ -1067,8 +1514,11 @@ export class BybitV5Client {
       ]);
       if (btcCollat && btcCollat.collateralRatio > 0) {
         collateralValueRatio = btcCollat.collateralRatio;
-      } else if (totalEquityUsdt > 0 && btcSpotValueUsdt > 0) {
-        collateralValueRatio = Number(Math.min(1, btcSpotValueUsdt / totalEquityUsdt).toFixed(4));
+      } else if (btcSpotQty > 0) {
+        // Demo /v5/spot-margin-trade/collateral may be unavailable; fall back to collateral haircut ratio (NOT portfolio weight)
+        collateralValueRatio = Number(
+          Math.max(0.1, Math.min(1, fallbackBtcCollateralRatio)).toFixed(4)
+        );
       }
       if (usdtCollat && usdtCollat.estimatedBorrowAprPct >= 0) {
         estimatedBorrowAprPct = usdtCollat.estimatedBorrowAprPct;
@@ -1086,13 +1536,74 @@ export class BybitV5Client {
       usdtWalletBalance: Number(usdtWalletBalance.toFixed(2)),
       usdtBorrowBalance: Number(usdtBorrowBalance.toFixed(2)),
       estimatedBorrowAprPct,
+      accountImRatePct,
+      accountMmRatePct,
+      totalMaintenanceMarginUsdt,
       timestamp: Date.now(),
     };
+  }
+
+  private buildPublicTopicsForSymbols(symbols: readonly TradingSymbol[]): string[] {
+    const topics: string[] = [];
+    for (const symbol of symbols) {
+      topics.push(`tickers.${symbol}`);
+      topics.push(`orderbook.1.${symbol}`);
+      topics.push(`kline.240.${symbol}`);
+      topics.push(`kline.D.${symbol}`);
+      if (symbol === 'BTCUSDT') {
+        topics.push(`kline.720.${symbol}`);
+      }
+    }
+    return topics;
+  }
+
+  private sendPublicWsOp(op: 'subscribe' | 'unsubscribe', topics: readonly string[]): void {
+    const ws = this.publicWs;
+    if (!ws || ws.readyState !== WebSocket.OPEN || topics.length === 0) return;
+    // Bybit v5 caps subscribe/unsubscribe args at 10 topics per message
+    for (let i = 0; i < topics.length; i += 10) {
+      ws.send(JSON.stringify({ op, args: topics.slice(i, i + 10) }));
+    }
+  }
+
+  public getSubscribedPublicSymbols(): TradingSymbol[] {
+    return Array.from(this.publicSubscribedSymbols);
+  }
+
+  public subscribePublicSymbols(symbols: readonly TradingSymbol[]): TradingSymbol[] {
+    const newlyAdded: TradingSymbol[] = [];
+    for (const sym of symbols) {
+      if (!this.publicSubscribedSymbols.has(sym)) {
+        this.publicSubscribedSymbols.add(sym);
+        newlyAdded.push(sym);
+      }
+    }
+    if (newlyAdded.length > 0) {
+      this.sendPublicWsOp('subscribe', this.buildPublicTopicsForSymbols(newlyAdded));
+    }
+    return newlyAdded;
+  }
+
+  public unsubscribePublicSymbols(symbols: readonly TradingSymbol[]): TradingSymbol[] {
+    const removed: TradingSymbol[] = [];
+    for (const sym of symbols) {
+      if (DEFAULT_PUBLIC_WS_CORE_SYMBOLS.has(sym)) continue;
+      if (this.publicSubscribedSymbols.delete(sym)) {
+        removed.push(sym);
+      }
+    }
+    if (removed.length > 0) {
+      this.sendPublicWsOp('unsubscribe', this.buildPublicTopicsForSymbols(removed));
+    }
+    return removed;
   }
 
   public connectPublicWs(symbols: readonly TradingSymbol[]): void {
     this.stopped = false;
     this.closePublicWs();
+    for (const sym of symbols) {
+      this.publicSubscribedSymbols.add(sym);
+    }
 
     const ws = new WebSocket(this.getPublicWsUrl());
     this.publicWs = ws;
@@ -1101,20 +1612,8 @@ export class BybitV5Client {
       this.callbacks.onWsHealthChange({ publicWsConnected: true });
       this.callbacks.onLog('INFO', 'BybitWS', `Connected to ${this.getPublicWsUrl()}`);
 
-      const topics: string[] = [];
-      for (const symbol of symbols) {
-        topics.push(`tickers.${symbol}`);
-        topics.push(`orderbook.1.${symbol}`);
-        topics.push(`kline.240.${symbol}`);
-        topics.push(`kline.D.${symbol}`);
-        if (symbol === 'BTCUSDT') {
-          topics.push(`kline.720.${symbol}`);
-        }
-      }
-      // Bybit v5 caps subscribe args at 10 topics per message
-      for (let i = 0; i < topics.length; i += 10) {
-        ws.send(JSON.stringify({ op: 'subscribe', args: topics.slice(i, i + 10) }));
-      }
+      const topics = this.buildPublicTopicsForSymbols(Array.from(this.publicSubscribedSymbols));
+      this.sendPublicWsOp('subscribe', topics);
 
       this.publicPingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -1214,7 +1713,10 @@ export class BybitV5Client {
         this.reconnectCount += 1;
         this.callbacks.onWsHealthChange({ reconnectCount: this.reconnectCount });
         const backoff = Math.min(30_000, 2000 * Math.pow(2, Math.min(4, this.reconnectCount)));
-        this.reconnectTimer = setTimeout(() => this.connectPublicWs(symbols), backoff);
+        this.reconnectTimer = setTimeout(
+          () => this.connectPublicWs(Array.from(this.publicSubscribedSymbols)),
+          backoff
+        );
       }
     });
 
@@ -1390,6 +1892,12 @@ export class BybitV5Client {
             );
             const btcSpotQty = Math.max(0, btcCoin?.walletBalance ?? 0);
             const btcSpotValueUsdt = Math.max(0, btcCoin?.usdValue ?? 0);
+            const rawImRate = acct.accountIMRate !== undefined && acct.accountIMRate !== '' ? Number(acct.accountIMRate) : NaN;
+            const rawMmRate = acct.accountMMRate !== undefined && acct.accountMMRate !== '' ? Number(acct.accountMMRate) : NaN;
+            const rawMaintMargin =
+              acct.totalMaintenanceMargin !== undefined && acct.totalMaintenanceMargin !== ''
+                ? Number(acct.totalMaintenanceMargin)
+                : NaN;
             if (Number.isFinite(totalEquity) && totalEquity > 0) {
               this.privateListeners.onPrivateWallet?.({
                 totalEquityUsdt: Number(totalEquity.toFixed(2)),
@@ -1400,6 +1908,11 @@ export class BybitV5Client {
                 btcSpotValueUsdt: Number(btcSpotValueUsdt.toFixed(2)),
                 usdtWalletBalance: Number(usdtWalletBalance.toFixed(2)),
                 usdtBorrowBalance: Number(usdtBorrowBalance.toFixed(2)),
+                accountImRatePct: Number.isFinite(rawImRate) ? Number((Math.max(0, rawImRate) * 100).toFixed(2)) : undefined,
+                accountMmRatePct: Number.isFinite(rawMmRate) ? Number((Math.max(0, rawMmRate) * 100).toFixed(2)) : undefined,
+                totalMaintenanceMarginUsdt: Number.isFinite(rawMaintMargin)
+                  ? Number(Math.max(0, rawMaintMargin).toFixed(2))
+                  : undefined,
                 timestamp: now,
               });
             }

@@ -48,7 +48,7 @@ export const PresetNameSchema = z.enum([
 ]);
 export type PresetName = z.infer<typeof PresetNameSchema>;
 
-export const TradingModeSchema = z.enum(['PAPER', 'TESTNET', 'MAINNET']);
+export const TradingModeSchema = z.enum(['PAPER', 'TESTNET', 'DEMO', 'MAINNET']);
 export type TradingMode = z.infer<typeof TradingModeSchema>;
 
 export const OrderModeSchema = z.enum([
@@ -75,6 +75,8 @@ export const ExitReasonSchema = z.enum([
   'TRAILING_STOP',
   'TIME_STOP',
   'FUNDING_EXIT',
+  'DELISTING_GUARD',
+  'AUTO_DELEVERAGE',
   'KILL_SWITCH',
   'MANUAL_CLOSE',
   'RECONCILE',
@@ -87,6 +89,7 @@ export const InstrumentInfoSchema = z.object({
   minOrderQty: z.number().positive(),
   tickSize: z.number().positive(),
   maxLeverage: z.number().positive(),
+  deliveryTime: z.number().int().nonnegative().optional(),
 });
 export type InstrumentInfo = z.infer<typeof InstrumentInfoSchema>;
 
@@ -148,6 +151,12 @@ export const BotConfigSchema = z.object({
   maxDailyDrawdownPct: z.number().min(1).max(50),
   disableDrawdownAutoFlatten: z.boolean().default(false),
   maxGrossLeverageCap: z.number().min(1).max(25),
+  utaMaxMmRatePct: z.number().min(20).max(95).default(65),
+  utaMaxBorrowUsdt: z.number().min(0).max(10_000_000).default(0),
+  autoDeleverageEnabled: z.boolean().default(true),
+  delistingGuardHours: z.number().int().min(0).max(168).default(48),
+  maxEntrySpreadBps: z.number().min(0).max(500).default(50),
+  dailyDigestEnabled: z.boolean().default(false),
   botPaused: z.boolean(),
   dailyDrawdownTripped: z.boolean(),
   lastRebalanceAt: z.number().int(),
@@ -172,6 +181,12 @@ export const UpdateBotConfigInputSchema = BotConfigSchema.partial()
     tradingSymbols: z.array(SymbolSchema).min(1).max(1500).optional(),
     activeCustomStrategyId: z.string().nullable().optional(),
     disableDrawdownAutoFlatten: z.boolean().optional(),
+    utaMaxMmRatePct: z.number().min(20).max(95).optional(),
+    utaMaxBorrowUsdt: z.number().min(0).max(10_000_000).optional(),
+    autoDeleverageEnabled: z.boolean().optional(),
+    delistingGuardHours: z.number().int().min(0).max(168).optional(),
+    maxEntrySpreadBps: z.number().min(0).max(500).optional(),
+    dailyDigestEnabled: z.boolean().optional(),
   });
 export type UpdateBotConfigInput = z.infer<typeof UpdateBotConfigInputSchema>;
 
@@ -500,6 +515,9 @@ export const WalletSnapshotSchema = z.object({
   usdtWalletBalance: z.number().optional(),
   usdtBorrowBalance: z.number().nonnegative().optional(),
   estimatedBorrowAprPct: z.number().nonnegative().nullable().optional(),
+  accountImRatePct: z.number().min(0).max(500).nullable().optional(),
+  accountMmRatePct: z.number().min(0).max(500).nullable().optional(),
+  totalMaintenanceMarginUsdt: z.number().nonnegative().nullable().optional(),
   updatedAt: z.number().int(),
 });
 export type WalletSnapshot = z.infer<typeof WalletSnapshotSchema>;
@@ -542,7 +560,7 @@ export const WsHealthSchema = z.object({
   publicWsConnected: z.boolean(),
   privateWsConnected: z.boolean(),
   privateWsAuthenticated: z.boolean(),
-  feedSource: z.enum(['BYBIT_LIVE', 'BYBIT_TESTNET', 'SIMULATED_FALLBACK']),
+  feedSource: z.enum(['BYBIT_LIVE', 'BYBIT_TESTNET', 'BYBIT_DEMO', 'SIMULATED_FALLBACK']),
   lastTickAt: z.number().int().nullable(),
   lastPrivateEventAt: z.number().int().nullable(),
   clockSkewMs: z.number(),
@@ -699,6 +717,26 @@ export const AccountConnectionTestResultSchema = z.object({
   message: z.string(),
 });
 export type AccountConnectionTestResult = z.infer<typeof AccountConnectionTestResultSchema>;
+
+export const AccountProvisionStatusSchema = z.enum(['OK', 'SKIPPED', 'WARN', 'ERROR']);
+export type AccountProvisionStatus = z.infer<typeof AccountProvisionStatusSchema>;
+
+export const AccountProvisionStepSchema = z.object({
+  step: z.string(),
+  status: AccountProvisionStatusSchema,
+  detail: z.string(),
+});
+export type AccountProvisionStep = z.infer<typeof AccountProvisionStepSchema>;
+
+export const AccountProvisionResultSchema = z.object({
+  accountId: z.string(),
+  mode: TradingModeSchema,
+  strategyId: z.string().nullable(),
+  strategyName: z.string(),
+  executedAt: z.number().int(),
+  steps: z.array(AccountProvisionStepSchema),
+});
+export type AccountProvisionResult = z.infer<typeof AccountProvisionResultSchema>;
 
 export const DashboardStateSchema = z.object({
   selectedAccountId: z.string(),
@@ -1074,6 +1112,12 @@ export const LabRunMetricsSchema = z.object({
   shortCompoundingMode: LabShortCompoundingModeSchema.optional(),
   parityNotes: z.array(z.string()).optional(),
   yearlyRetPct: z.record(z.string(), z.number()),
+  benchmarkRetPct: z.number().optional(),
+  yearlyBenchmarkRetPct: z.record(z.string(), z.number()).optional(),
+  barsSimulated: z.number().int().nonnegative().optional(),
+  startTime: z.number().int().optional(),
+  endTime: z.number().int().optional(),
+  symbolsEvaluated: z.number().int().nonnegative().optional(),
 });
 export type LabRunMetrics = z.infer<typeof LabRunMetricsSchema>;
 
@@ -1139,6 +1183,9 @@ export const LabExitReasonStatSchema = z.object({
   count: z.number().int().nonnegative(),
   winCount: z.number().int().nonnegative(),
   netPnlUsdt: z.number(),
+  avgPctEquity: z.number().optional(),
+  avgR: z.number().optional(),
+  avgHoldHours: z.number().optional(),
 });
 export type LabExitReasonStat = z.infer<typeof LabExitReasonStatSchema>;
 
@@ -1150,6 +1197,61 @@ export const LabSideStatSchema = z.object({
   avgR: z.number(),
 });
 export type LabSideStat = z.infer<typeof LabSideStatSchema>;
+
+export const LabSymbolStatSchema = z.object({
+  symbol: SymbolSchema,
+  count: z.number().int().nonnegative(),
+  winCount: z.number().int().nonnegative(),
+  winRatePct: z.number(),
+  netPnlUsdt: z.number(),
+  avgR: z.number(),
+});
+export type LabSymbolStat = z.infer<typeof LabSymbolStatSchema>;
+
+export const LabYearlyExitCountsSchema = z.object({
+  sl: z.number().int().nonnegative(),
+  tp: z.number().int().nonnegative(),
+  time: z.number().int().nonnegative(),
+  fund: z.number().int().nonnegative(),
+  signal: z.number().int().nonnegative(),
+  trail: z.number().int().nonnegative(),
+  isoLiq: z.number().int().nonnegative(),
+  endOfTest: z.number().int().nonnegative(),
+});
+export type LabYearlyExitCounts = z.infer<typeof LabYearlyExitCountsSchema>;
+
+export const LabYearlyTradeStatSchema = z.object({
+  year: z.string(),
+  trades: z.number().int().nonnegative(),
+  winCount: z.number().int().nonnegative(),
+  lossCount: z.number().int().nonnegative(),
+  breakevenCount: z.number().int().nonnegative(),
+  winRatePct: z.number(),
+  profitFactor: z.number(),
+  avgPctEquity: z.number(),
+  grossPnlUsdt: z.number(),
+  feesUsdt: z.number(),
+  fundingUsdt: z.number(),
+  netPnlUsdt: z.number(),
+  avgHoldHours: z.number(),
+  exitCounts: LabYearlyExitCountsSchema,
+});
+export type LabYearlyTradeStat = z.infer<typeof LabYearlyTradeStatSchema>;
+
+export const LabHighlightTradeSchema = z.object({
+  symbol: SymbolSchema,
+  side: PositionSideSchema,
+  entryTime: z.number().int(),
+  exitTime: z.number().int(),
+  exitReason: LabExitReasonSchema,
+  grossPnl: z.number(),
+  feesUsdt: z.number(),
+  fundingUsdt: z.number(),
+  netPnl: z.number(),
+  pnlPctEquity: z.number(),
+  rMultiple: z.number(),
+});
+export type LabHighlightTrade = z.infer<typeof LabHighlightTradeSchema>;
 
 export const LabTradeSummarySchema = z.object({
   totalTrades: z.number().int().nonnegative(),
@@ -1165,6 +1267,7 @@ export const LabTradeSummarySchema = z.object({
   expectancyUsdt: z.number(),
   avgR: z.number(),
   medianR: z.number().nullable().optional(),
+  avgPctEquity: z.number().optional(),
   payoffRatio: z.number(),
   bestTradeUsdt: z.number(),
   worstTradeUsdt: z.number(),
@@ -1176,6 +1279,12 @@ export const LabTradeSummarySchema = z.object({
   longStats: LabSideStatSchema,
   shortStats: LabSideStatSchema,
   exitReasons: z.array(LabExitReasonStatSchema),
+  uniqueSymbolsTraded: z.number().int().nonnegative().optional(),
+  topSymbols: z.array(LabSymbolStatSchema).optional(),
+  worstSymbols: z.array(LabSymbolStatSchema).optional(),
+  yearlyStats: z.array(LabYearlyTradeStatSchema).optional(),
+  topWorstTrades: z.array(LabHighlightTradeSchema).optional(),
+  topBestTrades: z.array(LabHighlightTradeSchema).optional(),
 });
 export type LabTradeSummary = z.infer<typeof LabTradeSummarySchema>;
 
@@ -1245,6 +1354,309 @@ export const LabDeployInputSchema = z.object({
     .trim()
     .regex(/^[a-zA-Z0-9._-]{2,80}$/)
     .optional(),
+  executeInitialSpotRebalance: z.boolean().optional(),
 });
 export type LabDeployInput = z.infer<typeof LabDeployInputSchema>;
+
+// ============================================================================
+// Pre-Close 00:00 UTC Rebalance Dry-Run Preview
+// ============================================================================
+export const RebalancePreviewExitSchema = z.object({
+  sleeveId: z.string(),
+  symbol: SymbolSchema,
+  side: PositionSideSchema,
+  reason: z.string(),
+  exitType: ExitReasonSchema,
+  barsHeld: z.number().int().nonnegative(),
+  maxHoldBars: z.number().int().positive().nullable(),
+  unrealizedPnlUsdt: z.number(),
+  sumFunding24hPct: z.number().nullable(),
+  cumFundingPct: z.number(),
+  fundingIntervalHour: z.number().int().positive().nullable(),
+  hoursToDelisting: z.number().nullable(),
+});
+export type RebalancePreviewExit = z.infer<typeof RebalancePreviewExitSchema>;
+
+export const RebalanceCandidateStatusSchema = z.enum([
+  'WOULD_ENTER',
+  'ALREADY_OPEN',
+  'SLOTS_FULL',
+  'FILTERED_BENCHMARK',
+  'FILTERED_FUNDING',
+  'FILTERED_HISTORY',
+  'FILTERED_SPREAD',
+  'FILTERED_DELISTING',
+  'SIGNAL_INACTIVE',
+]);
+export type RebalanceCandidateStatus = z.infer<typeof RebalanceCandidateStatusSchema>;
+
+export const RebalancePreviewCandidateSchema = z.object({
+  rank: z.number().int().positive(),
+  symbol: SymbolSchema,
+  lastPrice: z.number(),
+  ret24hPct: z.number(),
+  turnover24hUsdt: z.number(),
+  spreadBps: z.number(),
+  sumFunding24hPct: z.number().nullable(),
+  fundingIntervalHour: z.number().int().positive(),
+  historyBars: z.number().int().nonnegative(),
+  minHistoryBars: z.number().int().nonnegative(),
+  hoursToDelisting: z.number().nullable(),
+  status: RebalanceCandidateStatusSchema,
+  detail: z.string(),
+});
+export type RebalancePreviewCandidate = z.infer<typeof RebalancePreviewCandidateSchema>;
+
+export const RebalancePreviewResponseSchema = z.object({
+  accountId: z.string(),
+  accountName: z.string(),
+  mode: TradingModeSchema,
+  strategyName: z.string(),
+  timeframe: TimeframeSchema,
+  generatedAt: z.number().int(),
+  nextCloseAt: z.number().int(),
+  benchmarkSymbol: SymbolSchema,
+  benchmarkRet24hPct: z.number().nullable(),
+  benchmarkGatePassed: z.boolean(),
+  openPositionsCount: z.number().int().nonnegative(),
+  projectedExitsCount: z.number().int().nonnegative(),
+  maxConcurrentPositions: z.number().int().positive(),
+  availableSlotsAfterExits: z.number().int().nonnegative(),
+  exits: z.array(RebalancePreviewExitSchema),
+  candidates: z.array(RebalancePreviewCandidateSchema),
+  spotOverlay: z
+    .object({
+      enabled: z.boolean(),
+      symbol: SymbolSchema,
+      rebalanceFreq: z.enum(['MONTHLY', 'QUARTERLY', 'NONE']),
+      isDueAtNextClose: z.boolean(),
+      currentWeightPct: z.number(),
+      targetWeightPct: z.number(),
+      projectedAction: z.enum(['BUY_BTC', 'SELL_BTC', 'HOLD']),
+      projectedDeltaBtc: z.number(),
+      projectedDeltaUsdt: z.number(),
+      usdtBorrowUsdt: z.number(),
+      lastRebalanceAt: z.number().int(),
+    })
+    .nullable(),
+  guardrails: z.object({
+    accountImRatePct: z.number().nullable(),
+    accountMmRatePct: z.number().nullable(),
+    utaMaxMmRatePct: z.number(),
+    utaMaxBorrowUsdt: z.number(),
+    delistingGuardHours: z.number().int(),
+    maxEntrySpreadBps: z.number(),
+    autoDeleverageEnabled: z.boolean(),
+    warnings: z.array(z.string()),
+  }),
+});
+export type RebalancePreviewResponse = z.infer<typeof RebalancePreviewResponseSchema>;
+
+// ============================================================================
+// Live vs. Strategy Lab Parity & Drift Attribution
+// ============================================================================
+export const LiveParityAttributionSchema = z.object({
+  accountId: z.string(),
+  accountName: z.string(),
+  mode: TradingModeSchema,
+  runId: z.string(),
+  runName: z.string(),
+  windowStartTs: z.number().int(),
+  windowEndTs: z.number().int(),
+  live: z.object({
+    returnPct: z.number(),
+    tradeCount: z.number().int(),
+    realizedPnlUsdt: z.number(),
+    feesUsdt: z.number(),
+    fundingUsdt: z.number(),
+    avgSlippageBps: z.number(),
+    makerFillRatePct: z.number(),
+    btcSpotValueUsdt: z.number(),
+    usdtBorrowUsdt: z.number(),
+  }),
+  lab: z.object({
+    returnPct: z.number(),
+    tradeCount: z.number().int(),
+    realizedPnlUsdt: z.number(),
+    feesUsdt: z.number(),
+    fundingUsdt: z.number(),
+    expectedSlippageBps: z.number(),
+    borrowInterestUsdt: z.number(),
+  }),
+  drift: z.object({
+    returnDriftPct: z.number(),
+    tradeCountDiff: z.number().int(),
+    feeDiffUsdt: z.number(),
+    fundingDiffUsdt: z.number(),
+    slippageDiffBps: z.number(),
+    status: z.enum(['ALIGNED', 'MODERATE_DRIFT', 'HIGH_DRIFT']),
+    notes: z.array(z.string()),
+  }),
+});
+export type LiveParityAttribution = z.infer<typeof LiveParityAttributionSchema>;
+
+// ============================================================================
+// Strategy Lab Research Suite (Walk-Forward, Parameter Sweep, Stress, Combiner)
+// ============================================================================
+export const LabWalkForwardInputSchema = z.object({
+  runId: z.string().trim().min(1).max(80),
+  folds: z.coerce.number().int().min(2).max(6).default(4),
+  inSampleRatio: z.coerce.number().min(0.5).max(0.85).default(0.7),
+});
+export type LabWalkForwardInput = z.infer<typeof LabWalkForwardInputSchema>;
+
+export const LabWalkForwardFoldSchema = z.object({
+  fold: z.number().int(),
+  inSampleStart: z.number().int(),
+  inSampleEnd: z.number().int(),
+  outOfSampleStart: z.number().int(),
+  outOfSampleEnd: z.number().int(),
+  isReturnPct: z.number(),
+  isSharpe: z.number(),
+  isMaxDdPct: z.number(),
+  isTrades: z.number().int(),
+  oosReturnPct: z.number(),
+  oosSharpe: z.number(),
+  oosMaxDdPct: z.number(),
+  oosWinRatePct: z.number(),
+  oosTrades: z.number().int(),
+});
+export type LabWalkForwardFold = z.infer<typeof LabWalkForwardFoldSchema>;
+
+export const LabWalkForwardResultSchema = z.object({
+  runId: z.string(),
+  runName: z.string(),
+  folds: z.array(LabWalkForwardFoldSchema),
+  avgIsSharpe: z.number(),
+  avgOosSharpe: z.number(),
+  oosSharpeRetentionPct: z.number(),
+  avgOosReturnPct: z.number(),
+  worstOosMaxDdPct: z.number(),
+  verdict: z.enum(['ROBUST', 'BORDERLINE', 'OVERFIT_RISK']),
+});
+export type LabWalkForwardResult = z.infer<typeof LabWalkForwardResultSchema>;
+
+export const LabSweepParamKeySchema = z.enum([
+  'slAtrMultiplier',
+  'tpRMultiple',
+  'maxConcurrentPositions',
+  'riskPerTradePct',
+  'maxHoldBars',
+  'slotNotionalPct',
+  'feeBpsTaker',
+  'slippageBps',
+]);
+export type LabSweepParamKey = z.infer<typeof LabSweepParamKeySchema>;
+
+export const LabParameterSweepInputSchema = z.object({
+  runId: z.string().trim().min(1).max(80),
+  paramX: LabSweepParamKeySchema,
+  valuesX: z.array(z.coerce.number().finite()).min(2).max(5),
+  paramY: LabSweepParamKeySchema,
+  valuesY: z.array(z.coerce.number().finite()).min(2).max(5),
+});
+export type LabParameterSweepInput = z.infer<typeof LabParameterSweepInputSchema>;
+
+export const LabParameterSweepCellSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  totalReturnPct: z.number(),
+  sharpeRatio: z.number(),
+  maxDrawdownPct: z.number(),
+  profitFactor: z.number(),
+  totalTrades: z.number().int(),
+});
+export type LabParameterSweepCell = z.infer<typeof LabParameterSweepCellSchema>;
+
+export const LabParameterSweepResultSchema = z.object({
+  runId: z.string(),
+  runName: z.string(),
+  paramX: LabSweepParamKeySchema,
+  valuesX: z.array(z.number()),
+  paramY: LabSweepParamKeySchema,
+  valuesY: z.array(z.number()),
+  cells: z.array(LabParameterSweepCellSchema),
+  bestCell: LabParameterSweepCellSchema.nullable(),
+});
+export type LabParameterSweepResult = z.infer<typeof LabParameterSweepResultSchema>;
+
+export const LabStressTestInputSchema = z.object({
+  runId: z.string().trim().min(1).max(80),
+  iterations: z.coerce.number().int().min(100).max(1000).default(400),
+  btcCrashPct: z.coerce.number().min(10).max(60).default(30),
+});
+export type LabStressTestInput = z.infer<typeof LabStressTestInputSchema>;
+
+export const LabStressScenarioSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  totalReturnPct: z.number(),
+  maxDrawdownPct: z.number(),
+  sharpeRatio: z.number(),
+  deltaReturnPct: z.number(),
+});
+export type LabStressScenario = z.infer<typeof LabStressScenarioSchema>;
+
+export const LabStressTestResultSchema = z.object({
+  runId: z.string(),
+  runName: z.string(),
+  baselineReturnPct: z.number(),
+  baselineMaxDdPct: z.number(),
+  baselineSharpe: z.number(),
+  monteCarlo: z.object({
+    iterations: z.number().int(),
+    p5ReturnPct: z.number(),
+    p50ReturnPct: z.number(),
+    p95ReturnPct: z.number(),
+    p50MaxDdPct: z.number(),
+    p95MaxDdPct: z.number(),
+    probProfitablePct: z.number(),
+  }),
+  scenarios: z.array(LabStressScenarioSchema),
+});
+export type LabStressTestResult = z.infer<typeof LabStressTestResultSchema>;
+
+export const LabPortfolioCombineInputSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        runId: z.string().trim().min(1).max(80),
+        weight: z.coerce.number().positive().max(100),
+      })
+    )
+    .min(2)
+    .max(5),
+  initialEquity: z.coerce.number().min(100).max(100_000_000).default(25_000),
+});
+export type LabPortfolioCombineInput = z.infer<typeof LabPortfolioCombineInputSchema>;
+
+export const LabPortfolioCombineResultSchema = z.object({
+  components: z.array(
+    z.object({
+      runId: z.string(),
+      name: z.string(),
+      normalizedWeightPct: z.number(),
+      standaloneReturnPct: z.number(),
+      standaloneMaxDdPct: z.number(),
+      standaloneSharpe: z.number(),
+    })
+  ),
+  overlapStartTs: z.number().int(),
+  overlapEndTs: z.number().int(),
+  daysAligned: z.number().int(),
+  blended: z.object({
+    initialEquity: z.number(),
+    finalEquity: z.number(),
+    totalReturnPct: z.number(),
+    cagrPct: z.number(),
+    maxDrawdownPct: z.number(),
+    sharpeRatio: z.number(),
+    netBtcBeta: z.number().nullable(),
+    diversificationRatio: z.number(),
+  }),
+  correlationMatrix: z.array(z.array(z.number())),
+  equityCurve: z.array(BacktestEquityPointSchema),
+});
+export type LabPortfolioCombineResult = z.infer<typeof LabPortfolioCombineResultSchema>;
+
 

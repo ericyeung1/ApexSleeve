@@ -872,6 +872,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     config.feeBpsMaker,
     config.feeBpsTaker
   );
+  const makerFeeRate = config.feeBpsMaker / 10_000;
   const takerFeeRate = config.feeBpsTaker / 10_000;
 
   const getInstrument = (symbol: TradingSymbol): InstrumentInfo =>
@@ -930,7 +931,12 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     useTakerFee: boolean,
     barIndexForSymbol: number | null
   ) => {
-    const feeRate = useTakerFee ? takerFeeRate : entryFeeRate;
+    const feeRate =
+      exitReason === 'TAKE_PROFIT'
+        ? makerFeeRate
+        : useTakerFee
+          ? takerFeeRate
+          : entryFeeRate;
     const exitNotional = pos.qty * rawExitPrice;
     const exitFeeUsdt = exitNotional * feeRate;
     const totalTradeFees = pos.entryFeeUsdt + exitFeeUsdt;
@@ -1444,6 +1450,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     ) {
       const minQv = compiledCustom.spec.universe.minDailyQuoteVolumeUsdt ?? 0;
       const minAgeMs = (compiledCustom.spec.universe.minListingAgeDays ?? 0) * 24 * 60 * 60 * 1000;
+      const minHistoryBars = compiledCustom.spec.universe.minHistoryBars ?? 0;
       const barsPer24h =
         config.timeframe === '1D'
           ? 1
@@ -1459,6 +1466,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       for (const sleeve of sleeveDefs) {
         const sIdx = openTimeToIdxBySymbol.get(sleeve.symbol)?.get(barOpenTime);
         if (sIdx === undefined || sIdx < barsPer24h) continue;
+        if (minHistoryBars > 0 && sIdx + 1 < minHistoryBars) continue;
         const series = closedBySymbol.get(sleeve.symbol)!;
         const curBar = series[sIdx];
         const prevBar = series[sIdx - barsPer24h];
@@ -1788,6 +1796,49 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     prevYearEnd = bounds.endEq;
   }
 
+  // Optional benchmark telemetry over the exact simulated timeline [timeline[0], lastTimestamp]
+  const simBenchmarkCandles = benchmarkCandles.filter(
+    (c) => c.openTime >= timeline[0] && c.openTime <= lastTimestamp
+  );
+  let benchmarkRetPct: number | undefined;
+  let yearlyBenchmarkRetPct: Record<string, number> | undefined;
+
+  if (simBenchmarkCandles.length > 0) {
+    const firstBench = simBenchmarkCandles[0];
+    const lastBench = simBenchmarkCandles[simBenchmarkCandles.length - 1];
+    const startPx = firstBench.open > 0 ? firstBench.open : firstBench.close;
+    const endPx = lastBench.close;
+    if (startPx > 0 && Number.isFinite(endPx)) {
+      benchmarkRetPct = Number((((endPx - startPx) / startPx) * 100).toFixed(2));
+    }
+
+    const benchYearlyBounds = new Map<string, { startPx: number; endPx: number }>();
+    for (const c of simBenchmarkCandles) {
+      const yKey = String(new Date(c.closeTime).getUTCFullYear());
+      const existing = benchYearlyBounds.get(yKey);
+      const pxOpen = c.open > 0 ? c.open : c.close;
+      if (!existing) {
+        benchYearlyBounds.set(yKey, { startPx: pxOpen, endPx: c.close });
+      } else {
+        existing.endPx = c.close;
+      }
+    }
+
+    const yrBench: Record<string, number> = {};
+    let prevBenchEnd = startPx;
+    for (const [year, bounds] of Array.from(benchYearlyBounds.entries()).sort((a, b) =>
+      a[0].localeCompare(b[0])
+    )) {
+      const denom = prevBenchEnd > 0 ? prevBenchEnd : bounds.startPx;
+      yrBench[year] =
+        denom > 0 ? Number((((bounds.endPx - denom) / denom) * 100).toFixed(2)) : 0;
+      prevBenchEnd = bounds.endPx;
+    }
+    if (Object.keys(yrBench).length > 0) {
+      yearlyBenchmarkRetPct = yrBench;
+    }
+  }
+
   const clampFinite = (val: number, fallback: number = 0): number =>
     Number.isFinite(val) ? Number(val.toFixed(2)) : fallback;
 
@@ -1848,6 +1899,12 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
     shortCompoundingMode: effectiveShortCompoundingMode,
     ...(parityNotes.length > 0 ? { parityNotes } : {}),
     yearlyRetPct,
+    ...(benchmarkRetPct !== undefined ? { benchmarkRetPct } : {}),
+    ...(yearlyBenchmarkRetPct ? { yearlyBenchmarkRetPct } : {}),
+    barsSimulated: timeline.length,
+    startTime: timeline[0],
+    endTime: finalCloseTime,
+    symbolsEvaluated: allSymbols.length,
   };
 
   const frozenSpec = buildFrozenRunStrategySpec({

@@ -230,6 +230,14 @@ export interface MarketDataListeners {
   onLog: (level: 'INFO' | 'WARN' | 'ERROR', component: string, message: string) => void;
 }
 
+export function resolveFeedSourceForMode(
+  mode: TradingMode
+): 'BYBIT_LIVE' | 'BYBIT_TESTNET' | 'BYBIT_DEMO' {
+  if (mode === 'DEMO') return 'BYBIT_DEMO';
+  if (mode === 'TESTNET') return 'BYBIT_TESTNET';
+  return 'BYBIT_LIVE';
+}
+
 export class MarketDataService {
   private readonly tickers: Record<TradingSymbol, TickerPrice>;
   private readonly orderbooks: Record<TradingSymbol, OrderbookQuote>;
@@ -238,6 +246,8 @@ export class MarketDataService {
   private readonly wsHealth: WsHealth;
   private fallbackTimer: NodeJS.Timeout | null = null;
   private readonly lastClosedOpenTime = new Map<string, number>();
+  private readonly hydratedRealCandleKeys = new Set<string>();
+  private readonly deliveryTimeBySymbol = new Map<TradingSymbol, number>();
 
   private readonly activeSymbols = new Set<TradingSymbol>(DEFAULT_TRADING_SYMBOLS);
 
@@ -271,7 +281,7 @@ export class MarketDataService {
       publicWsConnected: false,
       privateWsConnected: false,
       privateWsAuthenticated: false,
-      feedSource: initialMode === 'TESTNET' ? 'BYBIT_TESTNET' : 'BYBIT_LIVE',
+      feedSource: resolveFeedSourceForMode(initialMode),
       lastTickAt: null,
       lastPrivateEventAt: null,
       clockSkewMs: 0,
@@ -387,6 +397,68 @@ export class MarketDataService {
     }
   }
 
+  public async refreshFundingSnapshotsBatch(
+    symbols: readonly TradingSymbol[],
+    knownIntervalBySymbol?: ReadonlyMap<TradingSymbol, number>,
+    concurrency: number = 6
+  ): Promise<Map<TradingSymbol, SymbolFundingSnapshot>> {
+    const unique = Array.from(new Set(symbols));
+    const results = new Map<TradingSymbol, SymbolFundingSnapshot>();
+    const step = Math.max(1, Math.floor(concurrency));
+    for (let i = 0; i < unique.length; i += step) {
+      const chunk = unique.slice(i, i + step);
+      const batch = await Promise.all(
+        chunk.map(async (sym) => {
+          const snap = await this.refreshFundingSnapshot(sym, knownIntervalBySymbol?.get(sym));
+          return { sym, snap };
+        })
+      );
+      for (const { sym, snap } of batch) {
+        if (snap) results.set(sym, snap);
+      }
+    }
+    return results;
+  }
+
+  public async fetchFundingHistoryRange(
+    symbol: TradingSymbol,
+    startTime: number,
+    endTime: number,
+    limit: number = 200
+  ): Promise<BybitFundingHistoryPoint[]> {
+    try {
+      const points = await this.bybit.fetchFundingHistory(symbol, limit, startTime, endTime);
+      if (points.length > 0) {
+        const existing = this.fundingSnapshots.get(symbol);
+        const byTime = new Map<number, BybitFundingHistoryPoint>();
+        for (const p of existing?.history ?? []) byTime.set(p.fundingTime, p);
+        for (const p of points) byTime.set(p.fundingTime, p);
+        const merged = Array.from(byTime.values()).sort((a, b) => a.fundingTime - b.fundingTime);
+        const now = Date.now();
+        const cutoff24h = now - 24 * 3600 * 1000;
+        const recent24h = merged.filter((p) => p.fundingTime > cutoff24h && p.fundingTime <= now);
+        const interval = existing?.fundingIntervalHour ?? 8;
+        const latestRate = merged.at(-1)?.fundingRate ?? existing?.latestRate ?? 0;
+        const sumFunding24h =
+          recent24h.length > 0
+            ? recent24h.reduce((acc, p) => acc + p.fundingRate, 0)
+            : (existing?.sumFunding24h ?? latestRate * Math.max(1, Math.round(24 / Math.max(1, interval))));
+        this.fundingSnapshots.set(symbol, {
+          symbol,
+          latestRate,
+          fundingIntervalHour: interval,
+          sumFunding24h,
+          history: merged.slice(-200),
+          updatedAt: now,
+        });
+      }
+      return points;
+    } catch {
+      const existing = this.fundingSnapshots.get(symbol)?.history ?? [];
+      return existing.filter((p) => p.fundingTime > startTime && p.fundingTime <= endTime);
+    }
+  }
+
   /**
    * Exchange-wide linear perpetual scanner for DYNAMIC_TOP_N strategies (e.g. IDLS-v2).
    * Queries Bybit v5 instruments-info + tickers, filters by listing age, 24h quote turnover,
@@ -426,6 +498,9 @@ export class MarketDataService {
         if (ticker.turnover24h < minQuoteVol) continue;
         if (ticker.spreadBps > maxSpreadBps) continue;
 
+        if (inst.deliveryTime > 0) {
+          this.deliveryTimeBySymbol.set(inst.symbol, inst.deliveryTime);
+        }
         const fundingIntervalHour = ticker.fundingIntervalHour ?? inst.fundingIntervalHour ?? 8;
         candidates.push({
           symbol: ticker.symbol,
@@ -443,6 +518,7 @@ export class MarketDataService {
             minOrderQty: inst.minOrderQty,
             tickSize: inst.tickSize,
             maxLeverage: inst.maxLeverage,
+            deliveryTime: inst.deliveryTime > 0 ? inst.deliveryTime : undefined,
           },
         });
       }
@@ -516,9 +592,13 @@ export class MarketDataService {
     return this.repo.getAllInstruments();
   }
 
+  public hasHydratedRealCandles(symbol: TradingSymbol, timeframe: Timeframe): boolean {
+    return this.hydratedRealCandleKeys.has(`${symbol}:${timeframe}`);
+  }
+
   public getCandles(symbol: TradingSymbol, timeframe: Timeframe, limit: number = 280): Candle[] {
     let existing = this.repo.getCandles(symbol, timeframe, limit);
-    if (existing.length < 220) {
+    if (existing.length === 0 || (existing.length < 220 && !this.hydratedRealCandleKeys.has(`${symbol}:${timeframe}`))) {
       const generated = generateDeterministicCandles(symbol, timeframe, Math.max(260, limit), Date.now());
       this.repo.upsertCandles(generated);
       existing = this.repo.getCandles(symbol, timeframe, limit);
@@ -526,8 +606,107 @@ export class MarketDataService {
     return existing;
   }
 
+  public getClosedCandleCount(symbol: TradingSymbol, timeframe: Timeframe, limit: number = 280): number {
+    const series = this.repo.getCandles(symbol, timeframe, limit);
+    return series.filter((c) => c.confirmed).length;
+  }
+
   public getActiveSymbols(): TradingSymbol[] {
     return Array.from(this.activeSymbols);
+  }
+
+  public syncPublicWsSubscriptions(desiredSymbols: readonly TradingSymbol[]): void {
+    if (this.wsHealth.feedSource === 'SIMULATED_FALLBACK') return;
+    const desired = new Set<TradingSymbol>([...TRACKED_SYMBOLS, ...desiredSymbols]);
+    this.bybit.subscribePublicSymbols(Array.from(desired));
+    const current = this.bybit.getSubscribedPublicSymbols();
+    const toRemove = current.filter((sym) => !desired.has(sym));
+    if (toRemove.length > 0) {
+      this.bybit.unsubscribePublicSymbols(toRemove);
+    }
+  }
+
+  /**
+   * Awaits genuine Bybit REST hydration for the requested timeframe (e.g. '1D' for IDLS-v2),
+   * instruments metadata, and L1 orderbook, and subscribes Public WS topics for all symbols.
+   */
+  public async hydrateSymbolsForTimeframe(
+    symbols: readonly TradingSymbol[],
+    timeframe: Timeframe,
+    minBars: number = 260,
+    concurrency: number = 6
+  ): Promise<{ hydrated: TradingSymbol[]; failed: TradingSymbol[] }> {
+    const unique = Array.from(new Set(symbols));
+    const hydrated: TradingSymbol[] = [];
+    const failed: TradingSymbol[] = [];
+    const now = Date.now();
+    const barLimit = Math.max(200, Math.min(300, minBars));
+
+    for (const sym of unique) {
+      this.activeSymbols.add(sym);
+    }
+
+    if (this.wsHealth.feedSource === 'SIMULATED_FALLBACK') {
+      for (const sym of unique) {
+        const existingTf = this.repo.getCandles(sym, timeframe, barLimit);
+        if (existingTf.length < Math.min(220, barLimit)) {
+          this.repo.upsertCandles(generateDeterministicCandles(sym, timeframe, Math.max(260, barLimit), now));
+        }
+        hydrated.push(sym);
+      }
+      return { hydrated, failed };
+    }
+
+    const step = Math.max(1, Math.floor(concurrency));
+    for (let i = 0; i < unique.length; i += step) {
+      const chunk = unique.slice(i, i + step);
+      await Promise.all(
+        chunk.map(async (sym) => {
+          try {
+            const [insts, candlesTf, obL1] = await Promise.all([
+              this.bybit.fetchInstrumentsInfo([sym]).catch(() => []),
+              this.bybit.fetchKlines(sym, timeframe, barLimit),
+              this.bybit.fetchOrderbookL1(sym).catch(() => null),
+            ]);
+            if (insts.length > 0) this.repo.upsertInstruments(insts);
+            if (candlesTf.length > 0) {
+              this.repo.upsertCandles(candlesTf);
+              this.hydratedRealCandleKeys.add(`${sym}:${timeframe}`);
+              const lastConfirmed = candlesTf.filter((c) => c.confirmed).at(-1);
+              if (lastConfirmed) {
+                const key = `${sym}:${timeframe}`;
+                const prev = this.lastClosedOpenTime.get(key) ?? 0;
+                if (lastConfirmed.openTime > prev) {
+                  this.lastClosedOpenTime.set(key, lastConfirmed.openTime);
+                }
+              }
+              const latest = candlesTf.at(-1);
+              if (latest && !this.tickers[sym]) {
+                this.tickers[sym] = {
+                  symbol: sym,
+                  price: latest.close,
+                  change24hPct: 0,
+                  updatedAt: now,
+                };
+              }
+            }
+            if (obL1) this.handleIncomingOrderbook(obL1);
+            hydrated.push(sym);
+          } catch {
+            failed.push(sym);
+            const existingTf = this.repo.getCandles(sym, timeframe, barLimit);
+            if (existingTf.length === 0) {
+              this.repo.upsertCandles(
+                generateDeterministicCandles(sym, timeframe, Math.max(260, barLimit), now)
+              );
+            }
+          }
+        })
+      );
+    }
+
+    this.bybit.subscribePublicSymbols(unique);
+    return { hydrated, failed };
   }
 
   /**
@@ -539,29 +718,32 @@ export class MarketDataService {
     timeframe: Timeframe = '4H'
   ): void {
     const now = Date.now();
-    const added: TradingSymbol[] = [];
+    const needsLiveHydration: TradingSymbol[] = [];
     for (const sym of symbols) {
-      if (!this.activeSymbols.has(sym)) {
+      const wasActive = this.activeSymbols.has(sym);
+      if (!wasActive) {
         this.activeSymbols.add(sym);
-        added.push(sym);
+      }
+      if (!wasActive || !this.hydratedRealCandleKeys.has(`${sym}:${timeframe}`)) {
+        needsLiveHydration.push(sym);
       }
       const existing4h = this.repo.getCandles(sym, '4H', 260);
-      if (existing4h.length < 220) {
+      if (existing4h.length < 220 && !this.hydratedRealCandleKeys.has(`${sym}:4H`)) {
         const generated = generateDeterministicCandles(sym, '4H', 260, now);
         this.repo.upsertCandles(generated);
       }
       if (timeframe !== '4H') {
         const existingTf = this.repo.getCandles(sym, timeframe, 280);
-        if (existingTf.length < 220) {
+        if (existingTf.length < 220 && !this.hydratedRealCandleKeys.has(`${sym}:${timeframe}`)) {
           const generatedTf = generateDeterministicCandles(sym, timeframe, 280, now);
           this.repo.upsertCandles(generatedTf);
         }
       }
-      const series = this.repo.getCandles(sym, '4H', 260);
+      const series = this.repo.getCandles(sym, timeframe, 260);
       const latest = series.at(-1);
-      const prev6 = series.at(-7);
-      if (latest && !this.lastLiveOrderbookAt.has(sym)) {
-        const change24h = prev6 ? ((latest.close - prev6.close) / prev6.close) * 100 : 0;
+      const prevBar = timeframe === '1D' ? series.at(-2) : series.at(-7);
+      if (latest && !this.lastLiveOrderbookAt.has(sym) && !this.tickers[sym]) {
+        const change24h = prevBar && prevBar.close > 0 ? ((latest.close - prevBar.close) / prevBar.close) * 100 : 0;
         this.tickers[sym] = {
           symbol: sym,
           price: latest.close,
@@ -579,17 +761,28 @@ export class MarketDataService {
       }
     }
 
-    if (added.length > 0 && this.wsHealth.feedSource !== 'SIMULATED_FALLBACK') {
+    if (needsLiveHydration.length > 0 && this.wsHealth.feedSource !== 'SIMULATED_FALLBACK') {
+      this.bybit.subscribePublicSymbols(needsLiveHydration);
       void Promise.all(
-        added.map(async (sym) => {
+        needsLiveHydration.map(async (sym) => {
           try {
-            const [insts, candles4h, obL1] = await Promise.all([
+            const [insts, candles4h, candlesTf, obL1] = await Promise.all([
               this.bybit.fetchInstrumentsInfo([sym]),
               this.bybit.fetchKlines(sym, '4H', 260),
+              timeframe !== '4H'
+                ? this.bybit.fetchKlines(sym, timeframe, 260)
+                : Promise.resolve<Candle[]>([]),
               this.bybit.fetchOrderbookL1(sym).catch(() => null),
             ]);
             if (insts.length > 0) this.repo.upsertInstruments(insts);
-            if (candles4h.length > 0) this.repo.upsertCandles(candles4h);
+            if (candles4h.length > 0) {
+              this.repo.upsertCandles(candles4h);
+              this.hydratedRealCandleKeys.add(`${sym}:4H`);
+            }
+            if (candlesTf.length > 0) {
+              this.repo.upsertCandles(candlesTf);
+              this.hydratedRealCandleKeys.add(`${sym}:${timeframe}`);
+            }
             if (obL1) this.handleIncomingOrderbook(obL1);
           } catch {
             // Deterministic fallback candles are already hydrated above
@@ -601,6 +794,31 @@ export class MarketDataService {
 
   public updateWsHealth(patch: Partial<WsHealth>): void {
     Object.assign(this.wsHealth, patch);
+  }
+
+  public setDeliveryTime(symbol: TradingSymbol, deliveryTimeMs: number): void {
+    if (deliveryTimeMs > 0) {
+      this.deliveryTimeBySymbol.set(symbol, deliveryTimeMs);
+    } else {
+      this.deliveryTimeBySymbol.delete(symbol);
+    }
+  }
+
+  public getDeliveryTimeMs(symbol: TradingSymbol): number | null {
+    const dt = this.deliveryTimeBySymbol.get(symbol);
+    return dt && dt > 0 ? dt : null;
+  }
+
+  public getHoursUntilDelisting(symbol: TradingSymbol, nowMs: number = Date.now()): number | null {
+    const dt = this.deliveryTimeBySymbol.get(symbol);
+    if (!dt || dt <= 0) return null;
+    return Number(((dt - nowMs) / (3600 * 1000)).toFixed(2));
+  }
+
+  public getSpreadBps(symbol: TradingSymbol): number {
+    const ob = this.orderbooks[symbol];
+    if (ob && Number.isFinite(ob.spreadBps)) return ob.spreadBps;
+    return 0;
   }
 
   public handleIncomingOrderbook(ev: BybitOrderbookL1Event): void {
@@ -686,28 +904,43 @@ export class MarketDataService {
       }
 
       for (const symbol of TRACKED_SYMBOLS) {
-        const [candles4h, obL1] = await Promise.all([
+        const [candles4h, candles1d, obL1] = await Promise.all([
           this.bybit.fetchKlines(symbol, '4H', 260),
+          this.bybit.fetchKlines(symbol, '1D', 260),
           this.bybit.fetchOrderbookL1(symbol).catch(() => null),
         ]);
         void this.refreshFundingSnapshot(symbol);
-        this.repo.upsertCandles(candles4h);
+        if (candles4h.length > 0) {
+          this.repo.upsertCandles(candles4h);
+          this.hydratedRealCandleKeys.add(`${symbol}:4H`);
+        }
+        if (candles1d.length > 0) {
+          this.repo.upsertCandles(candles1d);
+          this.hydratedRealCandleKeys.add(`${symbol}:1D`);
+        }
         if (obL1) {
           this.handleIncomingOrderbook(obL1);
         }
-        const lastConfirmed = candles4h.filter((c) => c.confirmed).at(-1);
-        if (lastConfirmed) {
-          this.lastClosedOpenTime.set(`${symbol}:4H`, lastConfirmed.openTime);
+        const lastConfirmed4h = candles4h.filter((c) => c.confirmed).at(-1);
+        if (lastConfirmed4h) {
+          this.lastClosedOpenTime.set(`${symbol}:4H`, lastConfirmed4h.openTime);
+        }
+        const lastConfirmed1d = candles1d.filter((c) => c.confirmed).at(-1);
+        if (lastConfirmed1d) {
+          this.lastClosedOpenTime.set(`${symbol}:1D`, lastConfirmed1d.openTime);
         }
       }
       const btc12h = await this.bybit.fetchKlines('BTCUSDT', '12H', 260);
-      this.repo.upsertCandles(btc12h);
+      if (btc12h.length > 0) {
+        this.repo.upsertCandles(btc12h);
+        this.hydratedRealCandleKeys.add('BTCUSDT:12H');
+      }
       const lastBtc12h = btc12h.filter((c) => c.confirmed).at(-1);
       if (lastBtc12h) {
         this.lastClosedOpenTime.set('BTCUSDT:12H', lastBtc12h.openTime);
       }
 
-      this.wsHealth.feedSource = mode === 'TESTNET' ? 'BYBIT_TESTNET' : 'BYBIT_LIVE';
+      this.wsHealth.feedSource = resolveFeedSourceForMode(mode);
       this.wsHealth.lastTickAt = Date.now();
       this.bybit.connectPublicWs(TRACKED_SYMBOLS);
       liveSuccess = true;

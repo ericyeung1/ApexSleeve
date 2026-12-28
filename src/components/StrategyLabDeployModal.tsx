@@ -5,6 +5,7 @@ import type {
   BotConfig,
   LabRunDetail,
 } from '../../shared/schemas/trading';
+import { getModeTextClass } from '../utils/modeStyles';
 
 interface ParsedFrozenSpec {
   universe?: {
@@ -63,7 +64,7 @@ interface StrategyLabDeployModalProps {
   deploying: boolean;
   error: string | null;
   onClose: () => void;
-  onConfirm: (accountId: string) => Promise<void>;
+  onConfirm: (accountId: string, executeInitialSpotRebalance?: boolean) => Promise<void>;
 }
 
 interface DiffRow {
@@ -100,6 +101,13 @@ export const StrategyLabDeployModal: React.FC<StrategyLabDeployModalProps> = ({
     () => accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null,
     [accounts, selectedAccountId]
   );
+
+  const [executeInitialSpotRebalance, setExecuteInitialSpotRebalance] = useState<boolean>(false);
+
+  useEffect(() => {
+    const mode = targetAccount?.mode;
+    setExecuteInitialSpotRebalance(mode === 'TESTNET' || mode === 'DEMO');
+  }, [targetAccount?.id, targetAccount?.mode, open]);
 
   const diffRows = useMemo<DiffRow[]>(() => {
     if (!run || !targetAccount) return [];
@@ -291,7 +299,7 @@ export const StrategyLabDeployModal: React.FC<StrategyLabDeployModalProps> = ({
             <div className="text-xs">
               <div className="font-medium text-text-primary">
                 Mode Preserved:{' '}
-                <span className="font-mono text-accent-primary">
+                <span className={`font-mono ${getModeTextClass(targetAccount?.mode ?? 'PAPER')}`}>
                   {targetAccount?.mode ?? 'PAPER'}
                 </span>
               </div>
@@ -301,6 +309,27 @@ export const StrategyLabDeployModal: React.FC<StrategyLabDeployModalProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Bybit UTA Provisioning & Spot Rebalance Opt-in for live/demo/testnet accounts */}
+        {targetAccount && targetAccount.mode !== 'PAPER' && (
+          <label className="flex items-start gap-2.5 rounded-md border border-border-subtle bg-surface px-3 py-2.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              data-testid="lab-deploy-spot-rebalance-checkbox"
+              checked={executeInitialSpotRebalance}
+              onChange={(e) => setExecuteInitialSpotRebalance(e.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 accent-accent-primary rounded"
+            />
+            <span className="text-xs text-text-secondary leading-snug">
+              <strong className="font-medium text-text-primary">
+                Execute initial Spot BTC rebalance now
+              </strong>{' '}
+              — Auto-provisions Bybit UTA margin mode, One-Way position mode, and BTC collateral
+              switch on <span className="font-mono">{targetAccount.mode}</span>, and immediately
+              rebalances Spot BTC if enabled in the strategy.
+            </span>
+          </label>
+        )}
 
         {/* Open positions safety warning */}
         {targetAccount && targetAccount.openPositionCount > 0 && (
@@ -384,7 +413,13 @@ export const StrategyLabDeployModal: React.FC<StrategyLabDeployModalProps> = ({
           <button
             type="button"
             disabled={deploying || !targetAccount}
-            onClick={() => targetAccount && void onConfirm(targetAccount.id)}
+            onClick={() =>
+              targetAccount &&
+              void onConfirm(
+                targetAccount.id,
+                targetAccount.mode !== 'PAPER' ? executeInitialSpotRebalance : undefined
+              )
+            }
             data-testid="lab-confirm-deploy-btn"
             className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[40px]"
           >

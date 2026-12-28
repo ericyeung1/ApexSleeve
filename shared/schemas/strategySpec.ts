@@ -983,6 +983,40 @@ export function buildIdlsV2FullNeutralExampleSpec(): StrategySpec {
 }
 
 /**
+ * Built-in IDLS-v2 + 1xL BTC Spot Full Neutral (Quarterly) template alongside the Monthly template.
+ */
+export function buildIdlsV2FullNeutralQuarterlyExampleSpec(): StrategySpec {
+  const base = buildIdlsV2FullNeutralExampleSpec();
+  return {
+    ...base,
+    id: 'idls-v2-1xl-btc-neutral-q-v1',
+    name: 'IDLS-v2 + 1xL BTC Spot Full Neutral (Quarterly)',
+    description:
+      'Exchange-wide 1D UTC short-only cross-sectional loser strategy (top 10 worst 24h losers, EMA20 < EMA50, BTC 24h return >= 0%) with 10% equal fixed-notional slots, +20% Mark SL, -25% limit TP (1.25R), 14-day TIME_STOP, signed trailing-24h funding protection, and 1xL Spot BTC collateral overlay rebalanced quarterly.',
+    createdAt: '2026-12-26T00:00:00.000Z',
+    tags: ['idls-v2', 'short-only', 'cross-sectional', 'btc-collateral', 'quarterly', '1D'],
+    backtestRef: {
+      runId: '20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED',
+      cagr: 159.21,
+      sharpe: 1.87,
+      maxDrawdownPct: 42.88,
+      winRatePct: 55.2,
+      profitFactor: 1.29,
+      worstTradePct: -3.44,
+    },
+    spotCollateralOverlay: {
+      enabled: true,
+      symbol: 'BTCUSDT',
+      targetWeight: 1.0,
+      rebalanceFreq: 'QUARTERLY',
+      usdtBorrowAprPct: 12.0,
+      btcHaircutPct: 5.0,
+      spotFeeBps: 10.0,
+    },
+  };
+}
+
+/**
  * Machine-readable JSON Schema (Draft 2020-12) exported by GET /api/strategies/schema
  * so external backtest repos can validate exported strategy JSON files offline.
  */

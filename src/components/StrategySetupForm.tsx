@@ -85,7 +85,7 @@ export interface StrategySetupFormProps {
   /** Called when user pastes or uploads custom strategy JSON */
   onCustomJsonLoaded: (rawJson: string, filename?: string) => void;
   /** Optional quick loader for built-in example templates */
-  onLoadExampleSpec?: (template: 'idls-v2' | 'd34') => void;
+  onLoadExampleSpec?: (template: 'idls-v2' | 'idls-v2-q' | 'd34') => void;
   /** Available Lab dataset coverage rows (for Lab coverage stats & synced symbols) */
   coverage?: readonly LabDatasetCoverage[];
   /** Additional live/active symbols (e.g. from open positions, sleeves, or live config) */
@@ -416,12 +416,22 @@ export const StrategySetupForm: React.FC<StrategySetupFormProps> = ({
                     <button
                       type="button"
                       disabled={disabled}
-                      onClick={() => onLoadExampleSpec('idls-v2')}
-                      data-testid={`${idPrefix}-example-idls-btn`}
-                      className="inline-flex items-center gap-1 rounded border border-accent-primary/50 bg-accent-primary/10 px-2.5 py-1 text-[11px] font-medium text-text-primary hover:bg-accent-primary/20 transition-colors min-h-[30px]"
+                      onClick={() => onLoadExampleSpec('idls-v2-q')}
+                      data-testid={`${idPrefix}-example-idls-q-btn`}
+                      className="inline-flex items-center gap-1 rounded border border-accent-primary/60 bg-accent-primary/15 px-2.5 py-1 text-[11px] font-medium text-text-primary hover:bg-accent-primary/25 transition-colors min-h-[30px]"
                     >
                       <FileCode2 className="h-3 w-3 text-accent-primary" aria-hidden="true" />
-                      <span>IDLS-v2 Example</span>
+                      <span>IDLS-v2 Quarterly</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => onLoadExampleSpec('idls-v2')}
+                      data-testid={`${idPrefix}-example-idls-btn`}
+                      className="inline-flex items-center gap-1 rounded border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1 text-[11px] font-medium text-text-primary hover:bg-accent-primary/20 transition-colors min-h-[30px]"
+                    >
+                      <FileCode2 className="h-3 w-3 text-accent-primary" aria-hidden="true" />
+                      <span>IDLS-v2 Monthly</span>
                     </button>
                     <button
                       type="button"

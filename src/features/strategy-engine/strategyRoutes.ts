@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   buildD34St34Iso1PctExampleSpec,
   buildIdlsV2FullNeutralExampleSpec,
+  buildIdlsV2FullNeutralQuarterlyExampleSpec,
   getStrategySpecJsonSchema,
   parseAndValidateStrategySpec,
   STRATEGY_SPEC_SCHEMA_VERSION,
@@ -96,9 +97,11 @@ export function createStrategyRoutes(deps: {
   router.get('/strategies/example', (req, res) => {
     const template = String(req.query.template ?? '').trim().toLowerCase();
     const spec =
-      template === 'idls-v2' || template === 'idls_v2' || template === 'idls'
-        ? buildIdlsV2FullNeutralExampleSpec()
-        : buildD34St34Iso1PctExampleSpec();
+      template === 'idls-v2-quarterly' || template === 'idls-v2-q' || template === 'idls_v2_q'
+        ? buildIdlsV2FullNeutralQuarterlyExampleSpec()
+        : template === 'idls-v2' || template === 'idls_v2' || template === 'idls'
+          ? buildIdlsV2FullNeutralExampleSpec()
+          : buildD34St34Iso1PctExampleSpec();
     res.json({
       version: STRATEGY_SPEC_SCHEMA_VERSION,
       spec,
@@ -353,7 +356,7 @@ export function createStrategyRoutes(deps: {
     }
   });
 
-  router.post('/strategies/:id/activate', auth.requireAuth, (req, res) => {
+  router.post('/strategies/:id/activate', auth.requireAuth, async (req, res) => {
     const id = req.params.id?.trim();
     if (!id) {
       res.status(400).json({ error: 'Strategy id is required' });
@@ -365,13 +368,20 @@ export function createStrategyRoutes(deps: {
         : typeof req.query.accountId === 'string' && req.query.accountId.trim().length > 0
           ? req.query.accountId.trim()
           : undefined;
+    const executeInitialSpotRebalance =
+      typeof req.body?.executeInitialSpotRebalance === 'boolean'
+        ? req.body.executeInitialSpotRebalance
+        : undefined;
 
     try {
-      const result = accountManager.activateCustomStrategy(id, accountId);
+      const result = await accountManager.activateCustomStrategy(id, accountId, {
+        executeInitialSpotRebalance,
+      });
       res.json({
         ok: true,
         strategy: result.strategy,
         notices: result.notices,
+        provisioning: result.provisioning,
         state: accountManager.getDashboardState(result.accountId),
       });
     } catch (err) {

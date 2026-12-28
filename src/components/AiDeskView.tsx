@@ -158,7 +158,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
             AI Desk briefings are scoped per account. Currently inspecting{' '}
             <span className="font-semibold text-text-primary">{accounts[0]?.name ?? 'Primary Desk'}</span>.
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto sm:shrink-0 min-w-0">
             <label htmlFor="ai-desk-account-picker" className="text-xs text-text-muted whitespace-nowrap">
               Desk Account
             </label>
@@ -166,7 +166,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
               id="ai-desk-account-picker"
               value={accounts[0]?.id ?? ''}
               onChange={(e) => onSelectAccount(e.target.value)}
-              className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary min-h-[38px]"
+              className="w-full sm:w-auto sm:max-w-[260px] min-w-0 rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs font-medium text-text-primary min-h-[44px] sm:min-h-[38px]"
             >
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -194,11 +194,11 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
               Four specialist agents audit live telemetry, L1 spreads, and risk caps. All parameter changes require explicit operator approval.
             </p>
           </div>
-          <div className="flex items-center gap-3 text-xs text-text-muted font-mono tabular-nums whitespace-nowrap shrink-0">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-text-muted font-mono tabular-nums">
             <span>Mode {config.mode}</span>
-            <span>·</span>
+            <span aria-hidden="true">·</span>
             <span>Algo {config.orderMode.replace(/_/g, ' ')}</span>
-            <span>·</span>
+            <span aria-hidden="true">·</span>
             <span className={pendingProposalCount > 0 ? 'text-semantic-amber font-semibold' : ''}>
               {pendingProposalCount} pending
             </span>
@@ -220,12 +220,12 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
             maxLength={400}
             disabled={running}
             placeholder="Optional focus (e.g., Audit SOL volatility, chase drift cap, and leverage headroom)"
-            className="flex-1 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none min-h-[42px]"
+            className="flex-1 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none min-h-[44px] sm:min-h-[42px]"
           />
           <button
             type="submit"
             disabled={running}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
+            className="inline-flex items-center justify-center gap-2 rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 min-h-[44px] sm:min-h-[42px]"
           >
             {running ? (
               <>
@@ -337,7 +337,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
               </div>
 
               {agentRuns.length > 1 && (
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto min-w-0 text-xs">
                   <label htmlFor="desk-history-select" className="text-text-muted whitespace-nowrap">
                     Briefing History
                   </label>
@@ -345,7 +345,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
                     id="desk-history-select"
                     value={activeRun.id}
                     onChange={(e) => setSelectedRunId(e.target.value)}
-                    className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono text-text-primary min-h-[36px]"
+                    className="w-full sm:w-auto max-w-full min-w-0 rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs font-mono text-text-primary min-h-[44px] sm:min-h-[36px]"
                   >
                     {agentRuns.map((run, idx) => (
                       <option key={run.id} value={run.id}>

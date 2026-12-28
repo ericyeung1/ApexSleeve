@@ -346,7 +346,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
                   role="tab"
                   aria-selected={symbol === sym}
                   onClick={() => setSymbol(sym)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold font-mono transition-colors min-h-[40px] whitespace-nowrap ${
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold font-mono transition-colors min-h-[44px] sm:min-h-[40px] whitespace-nowrap ${
                     symbol === sym
                       ? 'bg-accent-primary text-text-primary'
                       : 'border border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
@@ -360,7 +360,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
                 aria-label="Select chart symbol"
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value as TradingSymbol)}
-                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono font-semibold text-text-primary min-h-[40px]"
+                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono font-semibold text-text-primary min-h-[44px] sm:min-h-[40px]"
               >
                 {availableSymbols.map((sym) => (
                   <option key={sym} value={sym}>
@@ -370,13 +370,13 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
               </select>
             )}
 
-            <div className="flex items-center gap-1 ml-1 pl-2 border-l border-border-subtle">
+            <div className="flex items-center gap-1 w-full sm:w-auto overflow-x-auto no-scrollbar sm:ml-1 sm:pl-2 sm:border-l sm:border-border-subtle">
               {CHART_TIMEFRAMES.map((tf) => (
                 <button
                   key={tf}
                   type="button"
                   onClick={() => setTimeframe(tf)}
-                  className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors min-h-[40px] ${
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors min-h-[44px] sm:min-h-[40px] shrink-0 ${
                     timeframe === tf
                       ? 'bg-surface-hover text-text-primary border border-border-strong'
                       : 'text-text-muted hover:text-text-primary'
@@ -389,40 +389,40 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
           </div>
 
           {/* Overlay toggles */}
-          <div className="flex items-center gap-3 flex-wrap text-xs text-text-secondary">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+          <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-xs text-text-secondary">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[44px] sm:min-h-[36px]">
               <input
                 type="checkbox"
                 checked={showKeltner}
                 onChange={(e) => setShowKeltner(e.target.checked)}
-                className="accent-accent-primary"
+                className="accent-accent-primary h-4 w-4 sm:h-3.5 sm:w-3.5"
               />
               <span>Keltner(20, 2x)</span>
             </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[44px] sm:min-h-[36px]">
               <input
                 type="checkbox"
                 checked={showSupertrend}
                 onChange={(e) => setShowSupertrend(e.target.checked)}
-                className="accent-accent-primary"
+                className="accent-accent-primary h-4 w-4 sm:h-3.5 sm:w-3.5"
               />
               <span>Supertrend(14, 4)</span>
             </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[44px] sm:min-h-[36px]">
               <input
                 type="checkbox"
                 checked={showEma200}
                 onChange={(e) => setShowEma200(e.target.checked)}
-                className="accent-accent-primary"
+                className="accent-accent-primary h-4 w-4 sm:h-3.5 sm:w-3.5"
               />
               <span>EMA(200)</span>
             </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[36px]">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[44px] sm:min-h-[36px]">
               <input
                 type="checkbox"
                 checked={showLevels}
                 onChange={(e) => setShowLevels(e.target.checked)}
-                className="accent-accent-primary"
+                className="accent-accent-primary h-4 w-4 sm:h-3.5 sm:w-3.5"
               />
               <span>SL / TP</span>
             </label>

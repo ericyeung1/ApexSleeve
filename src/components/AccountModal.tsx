@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, ShieldAlert, X } from 'lucide-react';
+import { Info, KeyRound, ShieldAlert, X } from 'lucide-react';
 import type {
   AccountSummary,
   CreateBybitAccountInput,
@@ -271,6 +271,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               >
                 <option value="PAPER">PAPER (Simulated Ledger)</option>
                 <option value="TESTNET">TESTNET (Bybit V5 Testnet)</option>
+                <option value="DEMO">DEMO (Bybit V5 Demo Trading)</option>
                 <option value="MAINNET">MAINNET (Live Bybit V5)</option>
               </select>
             </div>
@@ -290,6 +291,19 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               />
             </div>
           </div>
+
+          {mode === 'DEMO' && (
+            <div
+              data-testid="demo-mode-helper-note"
+              className="rounded-lg border border-cyan-400/40 bg-cyan-500/10 p-3 flex items-start gap-2.5 text-xs text-cyan-300"
+            >
+              <Info className="h-4 w-4 text-cyan-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <p className="leading-relaxed">
+                Use a System-generated API key created inside bybit.com → Demo Trading (not
+                testnet.bybit.com). Demo uses live mainnet prices; order history is kept ~7 days.
+              </p>
+            </div>
+          )}
 
           {/* Credentials Section */}
           <div className="rounded-lg border border-border-subtle bg-surface p-3.5 space-y-3">

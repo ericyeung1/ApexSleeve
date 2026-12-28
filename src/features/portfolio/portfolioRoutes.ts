@@ -211,6 +211,70 @@ export function createPortfolioRoutes(deps: {
     }
   });
 
+  router.get('/portfolio/rebalance-preview', async (req, res) => {
+    try {
+      const reqAcct = readAccountId(req);
+      const rt =
+        !reqAcct || reqAcct === CONSOLIDATED_ACCOUNT_ID
+          ? accountManager.getRuntime()
+          : accountManager.getRuntime(reqAcct);
+      const preview = await rt.portfolioService.previewNextRebalance();
+      res.json(preview);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to build rebalance preview',
+      });
+    }
+  });
+
+  router.post('/portfolio/send-digest', auth.requireAuth, async (req, res) => {
+    try {
+      const reqAcct = readAccountId(req);
+      const rt =
+        !reqAcct || reqAcct === CONSOLIDATED_ACCOUNT_ID
+          ? accountManager.getRuntime()
+          : accountManager.getRuntime(reqAcct);
+      const result = await rt.portfolioService.sendDailyDeskDigest('MANUAL');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to send daily digest',
+      });
+    }
+  });
+
+  router.get('/portfolio/rebalance-preview', async (req, res) => {
+    try {
+      const reqAcct = readAccountId(req);
+      const rt =
+        !reqAcct || reqAcct === CONSOLIDATED_ACCOUNT_ID
+          ? accountManager.getRuntime()
+          : accountManager.getRuntime(reqAcct);
+      const preview = await rt.portfolioService.previewNextRebalance();
+      res.json(preview);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to build rebalance preview',
+      });
+    }
+  });
+
+  router.post('/portfolio/send-digest', auth.requireAuth, async (req, res) => {
+    try {
+      const reqAcct = readAccountId(req);
+      const rt =
+        !reqAcct || reqAcct === CONSOLIDATED_ACCOUNT_ID
+          ? accountManager.getRuntime()
+          : accountManager.getRuntime(reqAcct);
+      const result = await rt.portfolioService.sendDailyDeskDigest('MANUAL');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to send daily digest',
+      });
+    }
+  });
+
   router.post('/sync', auth.requireAuth, async (req, res) => {
     try {
       const reqAcct = readAccountId(req);

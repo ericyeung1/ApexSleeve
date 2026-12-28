@@ -8,9 +8,14 @@ import {
 import {
   LabBulkImportInputSchema,
   LabDeployInputSchema,
+  LabExitReasonSchema,
   LabImportCsvInputSchema,
+  LabParameterSweepInputSchema,
+  LabPortfolioCombineInputSchema,
   LabRunConfigSchema,
+  LabStressTestInputSchema,
   LabSyncDatasetsInputSchema,
+  LabWalkForwardInputSchema,
   type Candle,
   type LabRunConfig,
   type TradingSymbol,
@@ -24,6 +29,14 @@ import {
   type SyncProgressEvent,
 } from './labDataService';
 import { LabRepository, type LabFundingRate } from './labRepository';
+import {
+  combineLabPortfolios,
+  computeLiveParityAttribution,
+  runParameterSweep2D,
+  runStressTestSuite,
+  runWalkForwardAnalysis,
+  type LabResearchDataset,
+} from './labResearch';
 import { runIsolatedLabBacktest } from './labRunner';
 
 const WARMUP_BARS_BEFORE_START = 260;
@@ -507,7 +520,38 @@ export function createStrategyLabRoutes(deps: {
     const page = Number(rawPage) || 1;
     const pageSize = Number(rawPageSize) || 50;
     const includeTradeSummary = String(req.query.includeSummary ?? 'true') !== 'false';
-    const detail = repo.getRunDetail(id, page, pageSize, { includeTradeSummary });
+
+    const symbolRaw = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : undefined;
+    const sideRaw = typeof req.query.side === 'string' ? req.query.side.toUpperCase() : undefined;
+    const side = sideRaw === 'LONG' || sideRaw === 'SHORT' ? sideRaw : undefined;
+    const exitReasonParsed =
+      typeof req.query.exitReason === 'string'
+        ? LabExitReasonSchema.safeParse(req.query.exitReason.toUpperCase())
+        : null;
+    const exitReason = exitReasonParsed?.success ? exitReasonParsed.data : undefined;
+    const outcomeRaw =
+      typeof req.query.outcome === 'string' ? req.query.outcome.toUpperCase() : undefined;
+    const outcome = outcomeRaw === 'WIN' || outcomeRaw === 'LOSS' ? outcomeRaw : undefined;
+    const sortByRaw =
+      typeof req.query.sortBy === 'string' ? req.query.sortBy.toUpperCase() : undefined;
+    const sortBy =
+      sortByRaw === 'EXIT_DESC' ||
+      sortByRaw === 'EXIT_ASC' ||
+      sortByRaw === 'PNL_DESC' ||
+      sortByRaw === 'PNL_ASC' ||
+      sortByRaw === 'R_DESC' ||
+      sortByRaw === 'R_ASC'
+        ? sortByRaw
+        : undefined;
+
+    const detail = repo.getRunDetail(id, page, pageSize, {
+      includeTradeSummary,
+      symbol: symbolRaw,
+      side,
+      exitReason,
+      outcome,
+      sortBy,
+    });
     if (!detail) {
       res.status(404).json({ error: `Strategy Lab run "${id}" not found` });
       return;
@@ -689,7 +733,7 @@ export function createStrategyLabRoutes(deps: {
     });
   });
 
-  router.post('/lab/runs/:id/deploy', auth.requireAuth, (req, res) => {
+  router.post('/lab/runs/:id/deploy', auth.requireAuth, async (req, res) => {
     const id = String(req.params.id ?? '').trim();
     const parsedBody = LabDeployInputSchema.safeParse(req.body ?? {});
     if (!parsedBody.success) {
@@ -697,7 +741,7 @@ export function createStrategyLabRoutes(deps: {
       return;
     }
 
-    const { accountId, strategyName, strategyId } = parsedBody.data;
+    const { accountId, strategyName, strategyId, executeInitialSpotRebalance } = parsedBody.data;
     if (accountId === CONSOLIDATED_ACCOUNT_ID) {
       res.status(400).json({ error: 'Select a specific Bybit account before deploying a strategy' });
       return;
@@ -746,13 +790,17 @@ export function createStrategyLabRoutes(deps: {
 
     const spec = validatedSpec.spec;
     let notices: string[] = collectPhase2Notices(spec).notices;
+    let provisioning;
 
     if (detail.sourceType === 'CUSTOM_SPEC') {
       const existing = strategyRepo.getById(spec.id);
       const saved = existing ? strategyRepo.update(spec.id, spec) : strategyRepo.create(spec);
       repo.markPromoted(detail.id, saved.id);
-      const activated = accountManager.activateCustomStrategy(saved.id, accountId);
+      const activated = await accountManager.activateCustomStrategy(saved.id, accountId, {
+        executeInitialSpotRebalance,
+      });
       notices = activated.notices;
+      provisioning = activated.provisioning;
 
       runtime.portfolioService.log(
         'INFO',
@@ -781,6 +829,10 @@ export function createStrategyLabRoutes(deps: {
         btcTimeframeOverride: cfg.timeframe,
       });
 
+      provisioning = await runtime.portfolioService.provisionAccountForStrategy(spec, {
+        executeInitialSpotRebalance,
+      });
+
       runtime.portfolioService.log(
         'INFO',
         'StrategyLab',
@@ -796,6 +848,7 @@ export function createStrategyLabRoutes(deps: {
       accountId,
       mode: runtime.portfolioService.getConfig().mode,
       notices,
+      provisioning,
       run: repo.getRunSummary(detail.id),
       state: accountManager.getDashboardState(accountId),
     });
@@ -813,6 +866,254 @@ export function createStrategyLabRoutes(deps: {
       return;
     }
     res.json({ ok: true, deletedRunId: id });
+  });
+
+  // --------------------------------------------------------------------------
+  // Helper: Load isolated candles, funding, and frozen spec for a completed run
+  // --------------------------------------------------------------------------
+  const loadRunResearchDataset = (
+    runId: string
+  ): {
+    detail: NonNullable<ReturnType<LabRepository['getRunDetail']>>;
+    dataset: LabResearchDataset;
+  } => {
+    const detail = repo.getRunDetail(runId, 1, 1, { includeTradeSummary: false });
+    if (!detail) {
+      throw new Error(`Strategy Lab run "${runId}" not found`);
+    }
+    if (detail.status !== 'COMPLETED' || !detail.metrics) {
+      throw new Error('Research tools require a COMPLETED Strategy Lab run');
+    }
+
+    let customSpec: StrategySpec | null = null;
+    if (detail.sourceType === 'CUSTOM_SPEC' && detail.strategySpecJson) {
+      const parsedSpec = parseAndValidateStrategySpec(JSON.parse(detail.strategySpecJson));
+      if (parsedSpec.valid && parsedSpec.spec) {
+        customSpec = parsedSpec.spec;
+      }
+    }
+
+    const cfg = detail.config;
+    const symbolsToLoad = Array.from(
+      new Set<TradingSymbol>([...cfg.symbols, cfg.benchmarkSymbol])
+    );
+    const candlesBySymbol: Partial<Record<TradingSymbol, Candle[]>> = {};
+    const fundingBySymbol: Partial<Record<TradingSymbol, LabFundingRate[]>> = {};
+    const symbolMetaMap = repo.getSymbolMetadataMap();
+    const listingTimeBySymbol: Partial<Record<TradingSymbol, number>> = {};
+
+    for (const symbol of symbolsToLoad) {
+      const mainCandles = repo.getCandles(symbol, cfg.timeframe, cfg.startTs, cfg.endTs);
+      const warmup =
+        cfg.startTs !== null
+          ? repo.getWarmupCandlesBefore(symbol, cfg.timeframe, cfg.startTs, WARMUP_BARS_BEFORE_START)
+          : [];
+      candlesBySymbol[symbol] = [...warmup, ...mainCandles];
+      const meta = symbolMetaMap.get(symbol);
+      if (meta?.listingTime) {
+        listingTimeBySymbol[symbol] = meta.listingTime;
+      }
+      if (cfg.includeFunding) {
+        fundingBySymbol[symbol] = repo.getFundingRates(
+          symbol,
+          warmup[0]?.openTime ?? cfg.startTs,
+          cfg.endTs
+        );
+      }
+    }
+
+    return {
+      detail,
+      dataset: {
+        runId: detail.id,
+        runName: detail.name,
+        config: cfg,
+        customSpec,
+        candlesBySymbol,
+        fundingBySymbol,
+        listingTimeBySymbol,
+      },
+    };
+  };
+
+  // --------------------------------------------------------------------------
+  // Live vs. Strategy Lab Parity & Drift Attribution
+  // --------------------------------------------------------------------------
+  router.get('/lab/parity', (req, res) => {
+    const accountIdRaw =
+      typeof req.query.accountId === 'string' ? req.query.accountId.trim() : '';
+    const runIdRaw = typeof req.query.runId === 'string' ? req.query.runId.trim() : '';
+
+    let targetRunId = runIdRaw;
+    if (!targetRunId) {
+      const latestCompleted = repo
+        .listRunSummaries(50)
+        .find((r) => r.status === 'COMPLETED' && r.metrics !== null);
+      if (!latestCompleted) {
+        res.status(404).json({
+          error: 'No completed Strategy Lab runs found. Run a backtest in Strategy Lab first.',
+        });
+        return;
+      }
+      targetRunId = latestCompleted.id;
+    }
+
+    const labRun = repo.getRunDetail(targetRunId, 1, 1, { includeTradeSummary: false });
+    if (!labRun || labRun.status !== 'COMPLETED') {
+      res.status(404).json({ error: `Completed Strategy Lab run "${targetRunId}" not found` });
+      return;
+    }
+
+    try {
+      const resolvedAccountId =
+        accountIdRaw && accountIdRaw !== CONSOLIDATED_ACCOUNT_ID ? accountIdRaw : undefined;
+      const runtime = accountManager.getRuntime(resolvedAccountId);
+      const state = accountManager.getDashboardState(runtime.record.id);
+      const trades = accountManager.getTrades({ accountId: runtime.record.id, limit: 500 });
+      const fundingData = accountManager.getFunding(runtime.record.id, 500);
+      const labTrades = repo.getAllTradesForRun(labRun.id);
+
+      const attribution = computeLiveParityAttribution({
+        accountId: runtime.record.id,
+        accountName: runtime.record.name,
+        mode: state.config.mode,
+        wallet: state.wallet,
+        trades,
+        fundingEvents: fundingData.fundingEvents,
+        equityHistory: state.equityHistory,
+        executionStats: state.executionStats,
+        labRun,
+        labTrades,
+      });
+
+      res.json(attribution);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to compute live-vs-Lab parity',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Strategy Lab Research Suite: Walk-Forward, 2D Sweep, Stress Tests, Combiner
+  // --------------------------------------------------------------------------
+  router.post('/lab/research/walk-forward', auth.requireAuth, async (req, res) => {
+    const parsed = LabWalkForwardInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid walk-forward request',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    try {
+      const { dataset } = loadRunResearchDataset(parsed.data.runId);
+      const result = await runWalkForwardAnalysis(dataset, {
+        folds: parsed.data.folds,
+        inSampleRatio: parsed.data.inSampleRatio,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Walk-forward analysis failed',
+      });
+    }
+  });
+
+  router.post('/lab/research/sweep', auth.requireAuth, async (req, res) => {
+    const parsed = LabParameterSweepInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid parameter sweep request',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    if (parsed.data.paramX === parsed.data.paramY) {
+      res.status(400).json({ error: 'Select two different parameters for the 2D sweep axes' });
+      return;
+    }
+    try {
+      const { dataset } = loadRunResearchDataset(parsed.data.runId);
+      const result = await runParameterSweep2D(dataset, {
+        paramX: parsed.data.paramX,
+        valuesX: parsed.data.valuesX,
+        paramY: parsed.data.paramY,
+        valuesY: parsed.data.valuesY,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Parameter sweep failed',
+      });
+    }
+  });
+
+  router.post('/lab/research/stress-test', auth.requireAuth, async (req, res) => {
+    const parsed = LabStressTestInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid stress test request',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    try {
+      const { detail, dataset } = loadRunResearchDataset(parsed.data.runId);
+      const trades = repo.getAllTradesForRun(detail.id);
+      const result = await runStressTestSuite(
+        dataset,
+        {
+          metrics: {
+            retPct: detail.metrics!.retPct,
+            maxDdPct: detail.metrics!.maxDdPct,
+            sharpe: detail.metrics!.sharpe,
+          },
+          trades,
+        },
+        {
+          iterations: parsed.data.iterations,
+          btcCrashPct: parsed.data.btcCrashPct,
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Stress test failed',
+      });
+    }
+  });
+
+  router.post('/lab/research/combine', auth.requireAuth, (req, res) => {
+    const parsed = LabPortfolioCombineInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid portfolio combine request',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    try {
+      const components = parsed.data.items.map((item) => {
+        const detail = repo.getRunDetail(item.runId, 1, 1, { includeTradeSummary: false });
+        if (!detail || detail.status !== 'COMPLETED' || !detail.metrics) {
+          throw new Error(`Completed Strategy Lab run "${item.runId}" not found`);
+        }
+        return { run: detail, weight: item.weight };
+      });
+
+      const btcCandles = repo.getCandles('BTCUSDT', '1D', null, null);
+      const result = combineLabPortfolios(
+        components,
+        parsed.data.initialEquity,
+        btcCandles.length >= 2 ? btcCandles : undefined
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Portfolio combination failed',
+      });
+    }
   });
 
   return router;

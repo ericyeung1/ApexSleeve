@@ -953,6 +953,21 @@ function evaluatePreparedBar(
     };
   }
 
+  const minHistoryBars = spec.universe.minHistoryBars ?? 0;
+  if (minHistoryBars > 0 && idx + 1 < minHistoryBars) {
+    const filterMsg = `minHistoryBars (${idx + 1} < ${minHistoryBars})`;
+    return {
+      indicators: latestIndicators,
+      rawSignal: 0,
+      action: 'HOLD',
+      reason: `Blocked by filter: ${filterMsg}`,
+      slPct,
+      score,
+      nextLockoutDirection: nextLockout,
+      diagnostics: { ...baseDiag, blockedByFilter: filterMsg },
+    };
+  }
+
   if (
     (spec.rules.entry.long && (regimeLong === null || entryLong === null)) ||
     (spec.rules.entry.short && (regimeShort === null || entryShort === null))

@@ -28,6 +28,7 @@ import {
 } from '../../shared/schemas/strategySpec';
 import {
   SymbolSchema,
+  type AccountProvisionResult,
   type AccountSummary,
   type BotConfig,
   type LabDatasetCoverage,
@@ -47,7 +48,12 @@ import {
   summarizeCoverageForTimeframe,
   type StrategySetupDraft,
 } from '../utils/strategySetup';
-import { LabRunAnalyticsSection } from './LabRunAnalyticsSection';
+import {
+  LabRunAnalyticsSection,
+  type LabChartMode,
+  type LabTradeFilterState,
+} from './LabRunAnalyticsSection';
+import { LabResearchSuitePanel } from './LabResearchSuitePanel';
 import { StrategyLabDeployModal } from './StrategyLabDeployModal';
 import { StrategySetupForm } from './StrategySetupForm';
 
@@ -80,7 +86,7 @@ interface StrategyLabPanelProps {
   customStrategies: readonly CustomStrategySummary[];
   defaultEquity: number;
   onLabWriteRequest: LabWriteRequestFn;
-  onDeployedToAccount?: (accountId: string) => void;
+  onDeployedToAccount?: (accountId: string, provisioning?: AccountProvisionResult) => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ['1H', '2H', '4H', '12H', '1D'];
@@ -163,12 +169,21 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
   // Runs & Detail state
   const [runs, setRuns] = useState<LabRunSummary[]>([]);
+  const [runsSearch, setRunsSearch] = useState<string>('');
   const [activeRun, setActiveRun] = useState<ActiveRunInfo | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<LabRunDetail | null>(null);
   const [detailNotices, setDetailNotices] = useState<string[]>([]);
+  const [chartMode, setChartMode] = useState<LabChartMode>('EQUITY');
   const [tradesPage, setTradesPage] = useState<number>(1);
   const [tradesPageSize, setTradesPageSize] = useState<number>(50);
+  const [tradeFilters, setTradeFilters] = useState<LabTradeFilterState>({
+    symbol: '',
+    side: '',
+    outcome: '',
+    exitReason: '',
+    sortBy: 'EXIT_DESC',
+  });
   const [loadingTradesPage, setLoadingTradesPage] = useState<boolean>(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [compareDetails, setCompareDetails] = useState<LabRunDetail[]>([]);
@@ -240,47 +255,67 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     }
   }, []);
 
-  const fetchRunDetail = useCallback(async (runId: string, page: number, pageSize: number) => {
-    const seq = ++detailFetchSeqRef.current;
-    setLoadingTradesPage(true);
-    try {
-      const res = await fetch(
-        `/api/lab/runs/${encodeURIComponent(runId)}?page=${page}&pageSize=${pageSize}`
-      );
-      if (!res.ok) return;
-      const data = (await res.json()) as { run?: LabRunDetail; notices?: string[] };
-      if (seq !== detailFetchSeqRef.current) return;
-      if (data.run) {
-        const nextRun = data.run;
-        setSelectedDetail((prev) => {
-          // Preserve equityCurve array identity when paginating the same completed run so chart does not flicker
-          if (
-            prev &&
-            prev.id === nextRun.id &&
-            prev.status === 'COMPLETED' &&
-            nextRun.status === 'COMPLETED' &&
-            prev.equityCurve.length === nextRun.equityCurve.length
-          ) {
-            return {
-              ...nextRun,
-              equityCurve: prev.equityCurve,
-            };
-          }
-          return nextRun;
+  const fetchRunDetail = useCallback(
+    async (
+      runId: string,
+      page: number,
+      pageSize: number,
+      filters?: LabTradeFilterState
+    ) => {
+      const seq = ++detailFetchSeqRef.current;
+      setLoadingTradesPage(true);
+      try {
+        const params = new URLSearchParams({
+          page: String(page),
+          pageSize: String(pageSize),
         });
-        if (nextRun.tradesPage !== page) {
-          setTradesPage(nextRun.tradesPage);
+        if (filters?.symbol.trim()) params.set('symbol', filters.symbol.trim());
+        if (filters?.side) params.set('side', filters.side);
+        if (filters?.outcome) params.set('outcome', filters.outcome);
+        if (filters?.exitReason) params.set('exitReason', filters.exitReason);
+        if (filters?.sortBy && filters.sortBy !== 'EXIT_DESC') {
+          params.set('sortBy', filters.sortBy);
+        }
+
+        const res = await fetch(
+          `/api/lab/runs/${encodeURIComponent(runId)}?${params.toString()}`
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { run?: LabRunDetail; notices?: string[] };
+        if (seq !== detailFetchSeqRef.current) return;
+        if (data.run) {
+          const nextRun = data.run;
+          setSelectedDetail((prev) => {
+            // Preserve equityCurve array identity when paginating/filtering the same completed run so chart does not flicker
+            if (
+              prev &&
+              prev.id === nextRun.id &&
+              prev.status === 'COMPLETED' &&
+              nextRun.status === 'COMPLETED' &&
+              prev.equityCurve.length === nextRun.equityCurve.length
+            ) {
+              return {
+                ...nextRun,
+                equityCurve: prev.equityCurve,
+              };
+            }
+            return nextRun;
+          });
+          if (nextRun.tradesPage !== page) {
+            setTradesPage(nextRun.tradesPage);
+          }
+        }
+        setDetailNotices(data.notices ?? []);
+      } catch {
+        // Ignore
+      } finally {
+        if (seq === detailFetchSeqRef.current) {
+          setLoadingTradesPage(false);
         }
       }
-      setDetailNotices(data.notices ?? []);
-    } catch {
-      // Ignore
-    } finally {
-      if (seq === detailFetchSeqRef.current) {
-        setLoadingTradesPage(false);
-      }
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     void fetchDatasets();
@@ -293,11 +328,11 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     const timer = setInterval(() => {
       void fetchRuns();
       if (selectedRunId) {
-        void fetchRunDetail(selectedRunId, tradesPage, tradesPageSize);
+        void fetchRunDetail(selectedRunId, tradesPage, tradesPageSize, tradeFilters);
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [activeRun, fetchRuns, fetchRunDetail, selectedRunId, tradesPage, tradesPageSize]);
+  }, [activeRun, fetchRuns, fetchRunDetail, selectedRunId, tradesPage, tradesPageSize, tradeFilters]);
 
   // Poll active exchange-wide dataset sync every 1.5s
   useEffect(() => {
@@ -313,8 +348,8 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       setSelectedDetail(null);
       return;
     }
-    void fetchRunDetail(selectedRunId, tradesPage, tradesPageSize);
-  }, [selectedRunId, tradesPage, tradesPageSize, fetchRunDetail]);
+    void fetchRunDetail(selectedRunId, tradesPage, tradesPageSize, tradeFilters);
+  }, [selectedRunId, tradesPage, tradesPageSize, tradeFilters, fetchRunDetail]);
 
   useEffect(() => {
     if (compareIds.length < 2) {
@@ -484,12 +519,14 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
   );
 
   const handleLoadExampleSpec = useCallback(
-    async (template: 'idls-v2' | 'd34') => {
+    async (template: 'idls-v2' | 'idls-v2-q' | 'd34') => {
       try {
         const res = await fetch(
-          template === 'idls-v2'
-            ? '/api/strategies/example?template=idls-v2'
-            : '/api/strategies/example'
+          template === 'idls-v2-q'
+            ? '/api/strategies/example?template=idls-v2-q'
+            : template === 'idls-v2'
+              ? '/api/strategies/example?template=idls-v2'
+              : '/api/strategies/example'
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as { spec?: StrategySpec };
@@ -728,14 +765,26 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     await fetchRunDetail(selectedDetail.id, tradesPage, tradesPageSize);
   };
 
-  const handleConfirmDeploy = async (accountId: string) => {
+  const handleConfirmDeploy = async (
+    accountId: string,
+    executeInitialSpotRebalance?: boolean
+  ) => {
     if (!selectedDetail) return;
     setDeploying(true);
     setDeployError(null);
-    const res = await onLabWriteRequest<{ accountId?: string; mode?: string }>(
+    const res = await onLabWriteRequest<{
+      accountId?: string;
+      mode?: string;
+      provisioning?: AccountProvisionResult;
+    }>(
       `/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/deploy`,
       'POST',
-      { accountId }
+      {
+        accountId,
+        ...(executeInitialSpotRebalance !== undefined
+          ? { executeInitialSpotRebalance }
+          : {}),
+      }
     );
     setDeploying(false);
     if (!res.ok) {
@@ -750,7 +799,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     });
     await fetchRuns();
     await fetchRunDetail(selectedDetail.id, tradesPage, tradesPageSize);
-    onDeployedToAccount?.(accountId);
+    onDeployedToAccount?.(accountId, res.data?.provisioning);
   };
 
   const handleDeleteRun = async (runId: string) => {
@@ -775,18 +824,37 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
     });
   };
 
-  // Equity Curve Chart Rendering (keyed on equityCurve reference so paginating trades never rebuilds chart)
+  // Equity / Return / Drawdown Chart Rendering (keyed on equityCurveRef & chartMode so paginating trades never rebuilds chart)
   const equityCurveRef = selectedDetail?.equityCurve;
+  const initialEquityForChart = selectedDetail?.config.initialEquity ?? 1;
   const chartSeries = useMemo(() => {
     if (!equityCurveRef?.length) return [];
     const dedup = new Map<number, number>();
+    let runningPeak = initialEquityForChart;
     for (const pt of equityCurveRef) {
-      dedup.set(Math.floor(pt.timestamp / 1000), pt.equity);
+      if (pt.equity > runningPeak) runningPeak = pt.equity;
+      const tsSec = Math.floor(pt.timestamp / 1000);
+      let val = pt.equity;
+      if (chartMode === 'RETURN_PCT') {
+        val =
+          initialEquityForChart > 0
+            ? ((pt.equity - initialEquityForChart) / initialEquityForChart) * 100
+            : 0;
+      } else if (chartMode === 'DRAWDOWN') {
+        const dd =
+          typeof pt.drawdownPct === 'number' && Number.isFinite(pt.drawdownPct)
+            ? pt.drawdownPct
+            : runningPeak > 0
+              ? ((runningPeak - pt.equity) / runningPeak) * 100
+              : 0;
+        val = -Math.abs(dd);
+      }
+      dedup.set(tsSec, Number(val.toFixed(2)));
     }
     return Array.from(dedup.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
-  }, [equityCurveRef]);
+  }, [equityCurveRef, chartMode, initialEquityForChart]);
 
   useEffect(() => {
     const el = chartContainerRef.current;
@@ -794,8 +862,9 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
     const { surfaceElevated, borderSubtle, textMuted, semanticGreen, semanticRed } =
       getChartPalette();
-    const isPositive = (selectedDetail?.metrics?.retPct ?? 0) >= 0;
-    const lineColor = isPositive ? semanticGreen : semanticRed;
+    const isDrawdown = chartMode === 'DRAWDOWN';
+    const isPositive = !isDrawdown && (selectedDetail?.metrics?.retPct ?? 0) >= 0;
+    const lineColor = isDrawdown ? semanticRed : isPositive ? semanticGreen : semanticRed;
 
     const chart = createChart(el, {
       layout: {
@@ -815,10 +884,25 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
     const area = chart.addSeries(AreaSeries, {
       lineColor,
-      topColor: isPositive ? 'rgba(16, 185, 129, 0.25)' : 'rgba(239, 68, 68, 0.25)',
-      bottomColor: isPositive ? 'rgba(16, 185, 129, 0.02)' : 'rgba(239, 68, 68, 0.02)',
+      topColor: isDrawdown
+        ? 'rgba(239, 68, 68, 0.04)'
+        : isPositive
+          ? 'rgba(16, 185, 129, 0.25)'
+          : 'rgba(239, 68, 68, 0.25)',
+      bottomColor: isDrawdown
+        ? 'rgba(239, 68, 68, 0.28)'
+        : isPositive
+          ? 'rgba(16, 185, 129, 0.02)'
+          : 'rgba(239, 68, 68, 0.02)',
       lineWidth: 2,
-      priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+      priceFormat:
+        chartMode === 'EQUITY'
+          ? { type: 'price', precision: 2, minMove: 0.01 }
+          : {
+              type: 'custom',
+              minMove: 0.01,
+              formatter: (p: number) => `${p >= 0 && chartMode === 'RETURN_PCT' ? '+' : ''}${p.toFixed(2)}%`,
+            },
     });
 
     area.setData(chartSeries);
@@ -833,7 +917,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       observer.disconnect();
       chart.remove();
     };
-  }, [chartSeries, selectedDetail?.metrics?.retPct]);
+  }, [chartSeries, chartMode, selectedDetail?.metrics?.retPct]);
 
   const filteredCoverage = useMemo(() => {
     const q = coverageSearch.trim().toUpperCase();
@@ -1385,27 +1469,52 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
       </section>
 
       {/* ==================================================================== */}
-      {/* RUN HISTORY & DETAIL REPORT                                          */}
+      {/* FULL-WIDTH LAB RUNS HISTORY TABLE + FULL-WIDTH RESULT REPORT         */}
       {/* ==================================================================== */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* Saved Lab Runs List */}
+      <div className="space-y-4">
+        {/* Saved Lab Runs Table (Full-Width, Scannable) */}
         <section
           aria-label="Strategy Lab Run History"
-          className="xl:col-span-4 rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3"
+          data-testid="lab-runs-table"
         >
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-              Lab Runs ({runs.length})
-            </h3>
-            {compareIds.length >= 2 && (
-              <button
-                type="button"
-                onClick={() => setCompareIds([])}
-                className="text-[11px] text-accent-primary hover:underline"
-              >
-                Clear Compare ({compareIds.length})
-              </button>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-baseline gap-2.5">
+              <h3 className="text-sm font-semibold text-text-primary">
+                Lab Runs ({runs.length})
+              </h3>
+              <span className="text-xs text-text-muted">
+                Select any run to inspect its full performance report below
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {runs.length > 3 && (
+                <div className="relative w-48">
+                  <Search
+                    className="h-3.5 w-3.5 text-text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Search lab runs"
+                    value={runsSearch}
+                    onChange={(e) => setRunsSearch(e.target.value)}
+                    placeholder="Filter runs..."
+                    className="w-full rounded-md border border-border-strong bg-surface pl-8 pr-2.5 py-1 text-xs text-text-primary placeholder:text-text-muted min-h-[30px]"
+                  />
+                </div>
+              )}
+              {compareIds.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => setCompareIds([])}
+                  className="text-xs font-medium text-accent-primary hover:underline whitespace-nowrap"
+                >
+                  Clear Compare ({compareIds.length})
+                </button>
+              )}
+            </div>
           </div>
 
           {runs.length === 0 ? (
@@ -1413,108 +1522,192 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
               No Strategy Lab runs yet. Sync or import data and click Run Lab Backtest above.
             </p>
           ) : (
-            <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
-              {runs.map((run) => {
-                const isSelected = run.id === selectedRunId;
-                const isCompared = compareIds.includes(run.id);
-                return (
-                  <div
-                    key={run.id}
-                    className={`rounded-md border p-2.5 transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'border-accent-primary bg-accent-primary/10'
-                        : 'border-border-subtle bg-surface hover:border-border-strong'
-                    }`}
-                    onClick={() => {
-                      setSelectedRunId(run.id);
-                      setTradesPage(1);
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-text-primary truncate">
-                          {run.name}
-                        </div>
-                        <div className="text-[11px] font-mono text-text-muted mt-0.5">
-                          {run.timeframe} · {run.config.symbols.length} sym · {run.status}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {run.status === 'COMPLETED' && (
-                          <button
-                            type="button"
-                            title="Compare run"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleCompare(run.id);
-                            }}
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
-                              isCompared
-                                ? 'border-accent-primary bg-accent-primary/20 text-accent-primary'
-                                : 'border-border-subtle text-text-muted hover:text-text-primary'
+            <div className="overflow-x-auto max-h-[240px] overflow-y-auto rounded-md border border-border-subtle">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 bg-surface z-10">
+                  <tr className="border-b border-border-subtle text-[11px] text-text-muted whitespace-nowrap">
+                    <th className="py-2 px-2.5 font-medium">Run</th>
+                    <th className="py-2 px-2 font-medium">Setup</th>
+                    <th className="py-2 px-2 font-medium text-right">Return</th>
+                    <th className="py-2 px-2 font-medium text-right">CAGR</th>
+                    <th className="py-2 px-2 font-medium text-right">Sharpe</th>
+                    <th className="py-2 px-2 font-medium text-right">Max DD</th>
+                    <th className="py-2 px-2 font-medium text-right">PF</th>
+                    <th className="py-2 px-2 font-medium text-right">Win %</th>
+                    <th className="py-2 px-2 font-medium text-right">Trades</th>
+                    <th className="py-2 px-2 font-medium">Status</th>
+                    <th className="py-2 px-2.5 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle/50 font-mono tabular-nums">
+                  {runs
+                    .filter((r) => {
+                      const q = runsSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        r.name.toLowerCase().includes(q) ||
+                        r.timeframe.toLowerCase().includes(q) ||
+                        r.status.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((run) => {
+                      const isSelected = run.id === selectedRunId;
+                      const isCompared = compareIds.includes(run.id);
+                      const m = run.metrics;
+                      return (
+                        <tr
+                          key={run.id}
+                          onClick={() => {
+                            if (selectedRunId !== run.id) {
+                              setSelectedRunId(run.id);
+                              setTradesPage(1);
+                              setTradeFilters({
+                                symbol: '',
+                                side: '',
+                                outcome: '',
+                                exitReason: '',
+                                sortBy: 'EXIT_DESC',
+                              });
+                            }
+                          }}
+                          className={`cursor-pointer transition-colors whitespace-nowrap ${
+                            isSelected
+                              ? 'bg-accent-primary/15'
+                              : 'hover:bg-surface-hover/50'
+                          }`}
+                        >
+                          <td className="py-2 px-2.5 font-sans">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`font-semibold truncate max-w-[260px] ${
+                                  isSelected ? 'text-accent-primary' : 'text-text-primary'
+                                }`}
+                              >
+                                {run.name}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 text-[11px] text-text-muted">
+                            {run.timeframe} · {run.config.symbols.length} sym
+                          </td>
+                          <td
+                            className={`py-2 px-2 text-right font-semibold ${
+                              !m
+                                ? 'text-text-muted'
+                                : m.retPct >= 0
+                                  ? 'text-semantic-green'
+                                  : 'text-semantic-red'
                             }`}
                           >
-                            {isCompared ? 'CMP' : '+Cmp'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          aria-label={`Delete run ${run.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteRun(run.id);
-                          }}
-                          className="rounded p-1 text-text-muted hover:text-semantic-red"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {run.metrics && (
-                      <div className="grid grid-cols-3 gap-1.5 mt-2 pt-1.5 border-t border-border-subtle/50 font-mono text-[11px] tabular-nums">
-                        <span
-                          className={
-                            run.metrics.retPct >= 0 ? 'text-semantic-green font-semibold' : 'text-semantic-red font-semibold'
-                          }
-                        >
-                          {formatPct(run.metrics.retPct)}
-                        </span>
-                        <span className="text-text-secondary text-center">
-                          SR {run.metrics.sharpe.toFixed(2)}
-                        </span>
-                        <span className="text-semantic-red text-right">
-                          -{run.metrics.maxDdPct.toFixed(1)}%
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                            {m ? formatPct(m.retPct) : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right text-text-secondary">
+                            {m ? formatPct(m.cagrPct) : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right text-text-primary">
+                            {m ? m.sharpe.toFixed(2) : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right text-semantic-red">
+                            {m ? `-${m.maxDdPct.toFixed(1)}%` : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right text-text-secondary">
+                            {m ? (m.profitFactor >= 99 ? '99+' : m.profitFactor.toFixed(2)) : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right text-text-secondary">
+                            {m ? `${m.winRate.toFixed(1)}%` : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right text-text-secondary">
+                            {m ? m.trades.toLocaleString() : '—'}
+                          </td>
+                          <td className="py-2 px-2 font-sans text-[11px]">
+                            <span
+                              className={
+                                run.status === 'COMPLETED'
+                                  ? 'text-semantic-green'
+                                  : run.status === 'FAILED'
+                                    ? 'text-semantic-red'
+                                    : run.status === 'RUNNING'
+                                      ? 'text-accent-primary'
+                                      : 'text-text-muted'
+                              }
+                            >
+                              {run.status === 'COMPLETED'
+                                ? 'Completed'
+                                : run.status === 'RUNNING'
+                                  ? 'Running'
+                                  : run.status === 'FAILED'
+                                    ? 'Failed'
+                                    : 'Cancelled'}
+                            </span>
+                            {run.deployedAccountId && (
+                              <span className="text-text-muted"> · Deployed</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2.5 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              {run.status === 'COMPLETED' && (
+                                <button
+                                  type="button"
+                                  title="Toggle run comparison"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleCompare(run.id);
+                                  }}
+                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-mono transition-colors ${
+                                    isCompared
+                                      ? 'border-accent-primary bg-accent-primary/20 text-accent-primary'
+                                      : 'border-border-subtle text-text-muted hover:text-text-primary'
+                                  }`}
+                                >
+                                  {isCompared ? 'CMP' : '+Cmp'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={`Delete run ${run.name}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteRun(run.id);
+                                }}
+                                className="rounded p-1 text-text-muted hover:text-semantic-red transition-colors"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
             </div>
           )}
         </section>
 
-        {/* Selected Run Detail + Equity Curve + Actions */}
+        {/* Full-Width Selected Run Result Report */}
         <section
           aria-label="Strategy Lab Run Details"
-          className="xl:col-span-8 rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-5 space-y-5"
         >
           {!selectedDetail ? (
             <div className="py-12 text-center text-xs text-text-muted">
-              Select a completed Strategy Lab run on the left to inspect its equity curve, UTA collateral stats, parity notes, trades, and 1:1 Deploy action.
+              Select a completed Strategy Lab run above to inspect its equity curve, drawdown, metrics breakdown, symbol attribution, simulated trades, and 1:1 Deploy action.
             </div>
           ) : (
             <>
-              {/* Detail Header & Promote/Deploy Actions */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-text-primary">{selectedDetail.name}</h3>
-                  <div className="text-[11px] font-mono text-text-muted">
-                    {selectedDetail.id} · {selectedDetail.sourceType} · {selectedDetail.timeframe} ·{' '}
-                    {selectedDetail.config.symbols.length} symbol(s)
+              {/* Report Header & Primary Actions */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-base font-semibold text-text-primary truncate">
+                    {selectedDetail.name}
+                  </h3>
+                  <div className="text-xs font-mono text-text-muted mt-0.5">
+                    {selectedDetail.sourceType} · {selectedDetail.timeframe} ·{' '}
+                    {selectedDetail.config.symbols.length} symbol(s) · Benchmark{' '}
+                    {selectedDetail.config.benchmarkSymbol}
                     {selectedDetail.deployedAccountId && (
-                      <span className="text-semantic-green ml-2">
+                      <span className="text-semantic-green">
+                        {' '}
                         · Deployed to {selectedDetail.deployedAccountId}
                       </span>
                     )}
@@ -1522,12 +1715,12 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
                 </div>
 
                 {selectedDetail.status === 'COMPLETED' && (
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
                       disabled={savingToLib}
                       onClick={() => void handleSaveToLibrary()}
-                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors min-h-[34px]"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors min-h-[34px] whitespace-nowrap"
                     >
                       <BookmarkPlus className="h-3.5 w-3.5 text-accent-primary" aria-hidden="true" />
                       <span>{savingToLib ? 'Saving...' : 'Save to Library'}</span>
@@ -1540,7 +1733,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
                         setDeployModalOpen(true);
                       }}
                       data-testid="lab-deploy-btn"
-                      className="inline-flex items-center gap-1 rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover transition-colors min-h-[34px]"
+                      className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-3.5 py-1.5 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover transition-colors min-h-[34px] whitespace-nowrap"
                     >
                       <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Deploy to Account</span>
@@ -1548,7 +1741,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
                     <a
                       href={`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/export-spec`}
-                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[34px]"
+                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[34px] whitespace-nowrap"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Spec</span>
@@ -1556,7 +1749,7 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
 
                     <a
                       href={`/api/lab/runs/${encodeURIComponent(selectedDetail.id)}/export-trades.csv`}
-                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[34px]"
+                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[34px] whitespace-nowrap"
                     >
                       <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>CSV</span>
@@ -1572,20 +1765,44 @@ export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
               )}
 
               {metrics && (
-                <LabRunAnalyticsSection
-                  detail={selectedDetail}
-                  compareDetails={compareDetails}
-                  chartContainerRef={chartContainerRef}
-                  tradesPage={tradesPage}
-                  tradesPageSize={tradesPageSize}
-                  totalPages={totalPages}
-                  loadingTradesPage={loadingTradesPage}
-                  onChangeTradesPage={(nextPage) => setTradesPage(nextPage)}
-                  onChangeTradesPageSize={(nextSize) => {
-                    setTradesPageSize(nextSize);
-                    setTradesPage(1);
-                  }}
-                />
+                <>
+                  <LabRunAnalyticsSection
+                    detail={selectedDetail}
+                    compareDetails={compareDetails}
+                    chartContainerRef={chartContainerRef}
+                    chartMode={chartMode}
+                    onChangeChartMode={setChartMode}
+                    tradesPage={tradesPage}
+                    tradesPageSize={tradesPageSize}
+                    totalPages={totalPages}
+                    loadingTradesPage={loadingTradesPage}
+                    tradeFilters={tradeFilters}
+                    onChangeTradeFilters={(patch) => {
+                      setTradeFilters((prev) => ({ ...prev, ...patch }));
+                      setTradesPage(1);
+                    }}
+                    onResetTradeFilters={() => {
+                      setTradeFilters({
+                        symbol: '',
+                        side: '',
+                        outcome: '',
+                        exitReason: '',
+                        sortBy: 'EXIT_DESC',
+                      });
+                      setTradesPage(1);
+                    }}
+                    onChangeTradesPage={(nextPage) => setTradesPage(nextPage)}
+                    onChangeTradesPageSize={(nextSize) => {
+                      setTradesPageSize(nextSize);
+                      setTradesPage(1);
+                    }}
+                  />
+                  <LabResearchSuitePanel
+                    selectedRun={selectedDetail}
+                    allRuns={runs}
+                    onLabWriteRequest={onLabWriteRequest}
+                  />
+                </>
               )}
             </>
           )}

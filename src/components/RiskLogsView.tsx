@@ -29,6 +29,7 @@ import {
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { downloadCsv } from '../utils/csvExport';
 import { formatDateTime, formatPrice, formatShortTime, formatUsdt } from '../utils/format';
+import { getModeActiveButtonClass, getModeTextClass } from '../utils/modeStyles';
 import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
 
 interface RiskLogsViewProps {
@@ -42,6 +43,9 @@ interface RiskLogsViewProps {
     discordWebhookUrl?: string,
     accountId?: string
   ) => Promise<{ ok: boolean; data?: TestAlertResult; error?: string }>;
+  onSendDigest?: (
+    accountId?: string
+  ) => Promise<{ ok: boolean; data?: { ok: boolean; sent: boolean; message: string }; error?: string }>;
   onCreateAlertRule: (
     input: CreateAlertRuleInput,
     accountId?: string
@@ -71,6 +75,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
   onLockSession,
   onUpdateConfig,
   onTestAlert,
+  onSendDigest,
   onCreateAlertRule,
   onUpdateAlertRule,
   onDeleteAlertRule,
@@ -100,6 +105,14 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
     Boolean(config.disableDrawdownAutoFlatten)
   );
   const [maxGrossLeverageCap, setMaxGrossLeverageCap] = useState(config.maxGrossLeverageCap);
+  const [utaMaxMmRatePct, setUtaMaxMmRatePct] = useState(config.utaMaxMmRatePct ?? 65);
+  const [utaMaxBorrowUsdt, setUtaMaxBorrowUsdt] = useState(config.utaMaxBorrowUsdt ?? 0);
+  const [autoDeleverageEnabled, setAutoDeleverageEnabled] = useState(
+    config.autoDeleverageEnabled ?? true
+  );
+  const [delistingGuardHours, setDelistingGuardHours] = useState(config.delistingGuardHours ?? 48);
+  const [maxEntrySpreadBps, setMaxEntrySpreadBps] = useState(config.maxEntrySpreadBps ?? 50);
+  const [dailyDigestEnabled, setDailyDigestEnabled] = useState(Boolean(config.dailyDigestEnabled));
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState(config.discordWebhookUrl);
   const [mainnetConfirmOpen, setMainnetConfirmOpen] = useState(false);
   const [mainnetText, setMainnetText] = useState('');
@@ -123,6 +136,12 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
     setMaxDailyDrawdownPct(config.maxDailyDrawdownPct);
     setDisableDrawdownAutoFlatten(Boolean(config.disableDrawdownAutoFlatten));
     setMaxGrossLeverageCap(config.maxGrossLeverageCap);
+    setUtaMaxMmRatePct(config.utaMaxMmRatePct ?? 65);
+    setUtaMaxBorrowUsdt(config.utaMaxBorrowUsdt ?? 0);
+    setAutoDeleverageEnabled(config.autoDeleverageEnabled ?? true);
+    setDelistingGuardHours(config.delistingGuardHours ?? 48);
+    setMaxEntrySpreadBps(config.maxEntrySpreadBps ?? 50);
+    setDailyDigestEnabled(Boolean(config.dailyDigestEnabled));
     setDiscordWebhookUrl(config.discordWebhookUrl);
   }, [config]);
 
@@ -167,6 +186,22 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
       setStatusMsg({
         type: res.data.ok ? 'ok' : 'err',
         text: res.data.message,
+      });
+    } else if (res.error) {
+      setStatusMsg({ type: 'err', text: res.error });
+    }
+  };
+
+  const handleSendDigestClick = async () => {
+    if (!onSendDigest) return;
+    setBusyAction('send-digest');
+    setStatusMsg(null);
+    const res = await onSendDigest();
+    setBusyAction(null);
+    if (res.ok && res.data) {
+      setStatusMsg({
+        type: res.data.sent ? 'ok' : 'err',
+        text: res.data.message || 'Daily desk digest dispatched.',
       });
     } else if (res.error) {
       setStatusMsg({ type: 'err', text: res.error });
@@ -264,7 +299,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             Viewing <span className="font-semibold text-text-primary">All Accounts ({accounts.length})</span>. Environment & risk controls target{' '}
             <span className="font-semibold text-text-primary">{accounts[0]?.name ?? 'Primary Desk'}</span>; Emergency Kill Switch & Audit Logs cover all accounts.
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto sm:shrink-0 min-w-0">
             <label htmlFor="risk-account-picker" className="text-xs text-text-muted whitespace-nowrap">
               Inspect Account
             </label>
@@ -272,7 +307,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
               id="risk-account-picker"
               value={accounts[0]?.id ?? ''}
               onChange={(e) => onSelectAccount(e.target.value)}
-              className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary min-h-[38px]"
+              className="w-full sm:w-auto sm:max-w-[260px] min-w-0 rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs font-medium text-text-primary min-h-[44px] sm:min-h-[38px]"
             >
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -310,11 +345,13 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 Default PAPER mode runs against live Bybit WebSocket prices & closed klines
               </p>
             </div>
-            <span className="font-mono text-xs font-semibold text-accent-primary">{config.mode}</span>
+            <span className={`font-mono text-xs font-semibold ${getModeTextClass(config.mode)}`}>
+              {config.mode}
+            </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
-            {(['PAPER', 'TESTNET', 'MAINNET'] as TradingMode[]).map((mode) => (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {(['PAPER', 'TESTNET', 'DEMO', 'MAINNET'] as TradingMode[]).map((mode) => (
               <button
                 key={mode}
                 type="button"
@@ -322,11 +359,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 onClick={() => handleModeClick(mode)}
                 className={`rounded-md border px-3 py-2.5 text-xs font-mono font-semibold transition-colors min-h-[44px] ${
                   config.mode === mode
-                    ? mode === 'MAINNET'
-                      ? 'border-semantic-red bg-semantic-red-muted text-semantic-red'
-                      : mode === 'TESTNET'
-                        ? 'border-semantic-amber bg-semantic-amber-muted text-semantic-amber'
-                        : 'border-accent-primary bg-accent-primary/20 text-accent-primary'
+                    ? getModeActiveButtonClass(mode)
                     : 'border-border-subtle bg-surface text-text-secondary hover:bg-surface-hover'
                 }`}
               >
@@ -462,7 +495,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="risk-dd-pct" className="block text-xs text-text-muted mb-1">
                 Max Daily Drawdown (%)
@@ -475,7 +508,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 step="0.5"
                 value={maxDailyDrawdownPct}
                 onChange={(e) => setMaxDailyDrawdownPct(Number(e.target.value))}
-                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[40px]"
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[44px] sm:min-h-[40px]"
               />
             </div>
 
@@ -491,17 +524,17 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 step="0.5"
                 value={maxGrossLeverageCap}
                 onChange={(e) => setMaxGrossLeverageCap(Number(e.target.value))}
-                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[40px]"
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[44px] sm:min-h-[40px]"
               />
             </div>
           </div>
 
-          <label className="flex items-start gap-2.5 rounded-md border border-border-subtle bg-surface px-3 py-2 cursor-pointer">
+          <label className="flex items-start gap-2.5 rounded-md border border-border-subtle bg-surface px-3 py-2.5 sm:py-2 min-h-[44px] cursor-pointer">
             <input
               type="checkbox"
               checked={disableDrawdownAutoFlatten}
               onChange={(e) => setDisableDrawdownAutoFlatten(e.target.checked)}
-              className="mt-0.5 h-3.5 w-3.5 accent-accent-primary"
+              className="mt-0.5 h-4 w-4 sm:h-3.5 sm:w-3.5 accent-accent-primary shrink-0"
             />
             <span className="text-[11px] leading-snug text-text-secondary">
               <strong className="font-medium text-text-primary">
@@ -511,8 +544,101 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             </span>
           </label>
 
+          {/* UTA Margin, Delisting & Spread Circuit Breakers */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-border-subtle">
+            <div>
+              <label htmlFor="risk-uta-mmr" className="block text-xs text-text-muted mb-1">
+                UTA Auto-Deleverage MMR (%)
+              </label>
+              <input
+                id="risk-uta-mmr"
+                type="number"
+                min="20"
+                max="95"
+                step="1"
+                value={utaMaxMmRatePct}
+                onChange={(e) => setUtaMaxMmRatePct(Number(e.target.value))}
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[44px] sm:min-h-[40px]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="risk-uta-borrow" className="block text-xs text-text-muted mb-1">
+                Max USDT Borrow Cap (0 = off)
+              </label>
+              <input
+                id="risk-uta-borrow"
+                type="number"
+                min="0"
+                max="10000000"
+                step="100"
+                value={utaMaxBorrowUsdt}
+                onChange={(e) => setUtaMaxBorrowUsdt(Number(e.target.value))}
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[44px] sm:min-h-[40px]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="risk-delist-hrs" className="block text-xs text-text-muted mb-1">
+                Delisting Auto-Exit Guard (hrs)
+              </label>
+              <input
+                id="risk-delist-hrs"
+                type="number"
+                min="0"
+                max="168"
+                step="1"
+                value={delistingGuardHours}
+                onChange={(e) => setDelistingGuardHours(Number(e.target.value))}
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[44px] sm:min-h-[40px]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="risk-spread-bps" className="block text-xs text-text-muted mb-1">
+                Max Entry Spread Cap (bps)
+              </label>
+              <input
+                id="risk-spread-bps"
+                type="number"
+                min="0"
+                max="500"
+                step="1"
+                value={maxEntrySpreadBps}
+                onChange={(e) => setMaxEntrySpreadBps(Number(e.target.value))}
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[44px] sm:min-h-[40px]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <label className="flex items-start gap-2 rounded-md border border-border-subtle bg-surface px-3 py-2.5 sm:py-2 min-h-[44px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoDeleverageEnabled}
+                onChange={(e) => setAutoDeleverageEnabled(e.target.checked)}
+                className="mt-0.5 h-4 w-4 sm:h-3.5 sm:w-3.5 accent-accent-primary shrink-0"
+              />
+              <span className="text-[11px] leading-snug text-text-secondary">
+                <strong className="font-medium text-text-primary">UTA Auto-Deleverage Ladder</strong> — Closes worst uPnL slot when MMR hits cap.
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2 rounded-md border border-border-subtle bg-surface px-3 py-2.5 sm:py-2 min-h-[44px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={dailyDigestEnabled}
+                onChange={(e) => setDailyDigestEnabled(e.target.checked)}
+                className="mt-0.5 h-4 w-4 sm:h-3.5 sm:w-3.5 accent-accent-primary shrink-0"
+              />
+              <span className="text-[11px] leading-snug text-text-secondary">
+                <strong className="font-medium text-text-primary">00:05 UTC Daily Desk Digest</strong> — Automated equity, MMR, and rebalance alert.
+              </span>
+            </label>
+          </div>
+
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="risk-webhook" className="text-xs text-text-muted">
                 Discord Webhook URL (HTTPS only, optional)
               </label>
@@ -520,24 +646,35 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 Telegram: {config.telegramEnabled ? 'Configured' : 'Env Unset'}
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <input
                 id="risk-webhook"
                 type="url"
                 value={discordWebhookUrl}
                 onChange={(e) => setDiscordWebhookUrl(e.target.value)}
                 placeholder="https://discord.com/api/webhooks/..."
-                className="flex-1 min-w-0 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary placeholder:text-text-muted min-h-[40px]"
+                className="w-full sm:flex-1 sm:min-w-[200px] rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary placeholder:text-text-muted min-h-[44px] sm:min-h-[40px]"
               />
               <button
                 type="button"
                 disabled={busyAction === 'test-alert'}
                 onClick={() => void handleTestAlertClick()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[40px]"
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[44px] sm:min-h-[40px]"
               >
                 <BellRing className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{busyAction === 'test-alert' ? 'Testing...' : 'Test Alert'}</span>
               </button>
+              {onSendDigest && (
+                <button
+                  type="button"
+                  disabled={busyAction === 'send-digest'}
+                  onClick={() => void handleSendDigestClick()}
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[44px] sm:min-h-[40px]"
+                >
+                  <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{busyAction === 'send-digest' ? 'Sending...' : 'Send Digest Now'}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -571,9 +708,15 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                       maxDailyDrawdownPct,
                       disableDrawdownAutoFlatten,
                       maxGrossLeverageCap,
+                      utaMaxMmRatePct,
+                      utaMaxBorrowUsdt,
+                      autoDeleverageEnabled,
+                      delistingGuardHours,
+                      maxEntrySpreadBps,
+                      dailyDigestEnabled,
                       discordWebhookUrl,
                     }),
-                  'Risk circuit breaker settings saved.'
+                  'Risk circuit breaker & UTA guardrail settings saved.'
                 )
               }
               className="rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover min-h-[40px]"
