@@ -316,6 +316,13 @@ export const UtaLabRunRequestSchema = z
   .strict();
 export type UtaLabRunRequest = z.infer<typeof UtaLabRunRequestSchema>;
 
+export const UtaFlattenRequestSchema = z
+  .object({
+    includeSpotBtc: z.boolean().optional().default(false),
+  })
+  .strict();
+export type UtaFlattenRequest = z.infer<typeof UtaFlattenRequestSchema>;
+
 export interface UtaPortfolioSleeveAttribution {
   sleeveId: UtaSleeveId;
   code: string;
@@ -454,6 +461,8 @@ export interface UtaFlattenResult {
     qty: number;
     orderId: string | null;
   }>;
+  spotBtcAction: 'KEPT' | 'SOLD' | 'NONE';
+  spotBtcQty: number;
   errors: string[];
   timestamp: number;
 }

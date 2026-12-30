@@ -46,7 +46,12 @@ import {
   runIsolatedUtaPortfolioBacktest,
 } from './utaPortfolioLabRunner';
 import { UtaPortfolioRepository, type Prem4hBar } from './utaPortfolioRepo';
+import { ExecutionRepository } from '../execution/executionRepository';
+import type { MarketDataService } from '../market-data/marketDataService';
+import { PortfolioRepository } from '../portfolio/portfolioRepository';
+import { PortfolioService } from '../portfolio/portfolioService';
 import {
+  checkAccountProtectedFromUta,
   UTA_LIVE_CONFIRMATION_PHRASE,
   UtaPortfolioService,
 } from './utaPortfolioService';
@@ -2090,6 +2095,620 @@ test('PremDataService paginates >1000 4H bars and repo prunes uta_portfolio_logs
 
   db.close();
 });
+
+// ---------------------------------------------------------------------------
+// 19. FLSH_Z25 4H warmup (>= 600 closed bars) via buildClosedBarSnapshotFromMarketData
+// ---------------------------------------------------------------------------
+
+test('FLSH_Z25 computes non-null premZ540 and triggers in Paper when >= 600 4H bars + prem_4h are loaded', () => {
+  const db = openDatabase(':memory:');
+  const start = Date.UTC(2025, 0, 1, 0, 0, 0);
+  const barCount = 600;
+  const nowMs = start + barCount * FOUR_HOURS_MS + 60_000;
+
+  let requested4hLimit = 0;
+
+  const btcCandles = Array.from({ length: barCount }, (_, i) => {
+    const openTime = start + i * FOUR_HOURS_MS;
+    const price = 60_000 + i * 25;
+    return {
+      symbol: 'BTCUSDT',
+      timeframe: '4H' as const,
+      openTime,
+      closeTime: openTime + FOUR_HOURS_MS - 1,
+      open: price - 50,
+      high: price + 80,
+      low: price - 80,
+      close: price,
+      volume: 1000,
+      confirmed: true,
+    };
+  });
+
+  const xrpCandles = Array.from({ length: barCount }, (_, i) => {
+    const openTime = start + i * FOUR_HOURS_MS;
+    const base = 2.0 + i * 0.001;
+    const isLast = i === barCount - 1;
+    return {
+      symbol: 'XRPUSDT',
+      timeframe: '4H' as const,
+      openTime,
+      closeTime: openTime + FOUR_HOURS_MS - 1,
+      open: isLast ? base * 0.96 : base - 0.01,
+      high: isLast ? base * 1.05 : base + 0.02,
+      low: isLast ? base * 0.95 : base - 0.02,
+      close: isLast ? base * 1.04 : base,
+      volume: 15_000_000,
+      confirmed: true,
+    };
+  });
+
+  const marketDataMock = {
+    getPrice: (sym: string) => (sym === 'BTCUSDT' ? 75_000 : 2.6),
+    getInstrument: (sym: string) => ({
+      symbol: sym,
+      qtyStep: sym === 'BTCUSDT' ? 0.001 : 1,
+      minOrderQty: sym === 'BTCUSDT' ? 0.001 : 1,
+      tickSize: sym === 'BTCUSDT' ? 0.1 : 0.0001,
+      maxLeverage: 50,
+    }),
+    getCandles: (sym: string, tf: string, limit: number) => {
+      if (tf === '4H') {
+        requested4hLimit = Math.max(requested4hLimit, limit);
+        if (sym === 'BTCUSDT') return btcCandles.slice(-limit);
+        if (sym === 'XRPUSDT') return xrpCandles.slice(-limit);
+      }
+      return [];
+    },
+    getTickers: () => ({
+      BTCUSDT: { symbol: 'BTCUSDT', price: 75_000, change24hPct: 1.5, updatedAt: nowMs },
+      XRPUSDT: { symbol: 'XRPUSDT', price: 2.6, change24hPct: 3.0, updatedAt: nowMs },
+    }),
+  };
+
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    marketDataMock as unknown as MarketDataService,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    }
+  );
+
+  // Cache 600 prem_4h bars for XRPUSDT with a sharp negative premium z-score spike on bar 599
+  const premBars: Prem4hBar[] = Array.from({ length: barCount }, (_, i) => {
+    const openTime = start + i * FOUR_HOURS_MS;
+    return {
+      symbol: 'XRPUSDT',
+      openTime,
+      closeTime: openTime + FOUR_HOURS_MS - 1,
+      open: 0.0001,
+      high: 0.0002,
+      low: i === barCount - 1 ? -0.0065 : -0.0002,
+      close: i === barCount - 1 ? -0.006 : (i % 2 === 0 ? 0.0001 : -0.0001),
+    };
+  });
+  service.repo.upsertPrem4hBars(premBars);
+
+  // Enable ONLY FLSH_Z25 in PAPER mode to isolate warmup behavior
+  service.updateConfig({
+    mode: 'PAPER',
+    enabled: true,
+    sleeveToggles: {
+      TREND_L: false,
+      FLSH_R2: false,
+      FLSH_Z25: true,
+      IDLS_V3: false,
+      PFADE: false,
+      XS_14D: false,
+      SPOT_BTC: false,
+    },
+  });
+
+  const snapshot = service.buildClosedBarSnapshotFromMarketData(nowMs);
+  assert.ok(requested4hLimit >= 600, `Expected getCandles 4H limit >= 600, got ${requested4hLimit}`);
+  assert.equal(snapshot.bars4hBySymbol.XRPUSDT.length, 600);
+
+  const refTimes = snapshot.bars4hBySymbol.XRPUSDT.map((b) => b.openTime);
+  const aligned = alignPrem4hSeries(refTimes, snapshot.prem4hBySymbol.XRPUSDT);
+  const premStats = computeCausalPremStats(aligned, refTimes, 540);
+  const lastStat = premStats[premStats.length - 1];
+  assert.ok(
+    lastStat.premZ540 !== null && lastStat.premZ540 <= -2.5,
+    `Expected finite premZ540 <= -2.5 on 600-bar series, got ${String(lastStat.premZ540)}`
+  );
+
+  // Run Paper evaluation WITHOUT injecting a custom snapshot (exercises buildClosedBarSnapshotFromMarketData)
+  service.runPaperEvaluationSnapshot({ nowMs, force4h: true, force1d: false });
+  const positions = service.repo.listPositions();
+  assert.ok(
+    positions.some((p) => p.sleeveId === 'FLSH_Z25' && p.symbol === 'XRPUSDT' && p.side === 'LONG'),
+    'Expected FLSH_Z25 to trigger and open XRPUSDT LONG via 600-bar marketData snapshot'
+  );
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 20. Interval-aware funding24h scaling (sumFunding24h, 1h=24x, 4h=6x, 8h=3x)
+// ---------------------------------------------------------------------------
+
+test('buildClosedBarSnapshotFromMarketData prefers sumFunding24h and scales 1h/4h/8h funding intervals', () => {
+  const db = openDatabase(':memory:');
+  const nowMs = Date.UTC(2026, 2, 15, 0, 5, 0);
+
+  const marketDataMock = {
+    getPrice: () => 10,
+    getInstrument: (sym: string) => ({
+      symbol: sym,
+      qtyStep: 1,
+      minOrderQty: 1,
+      tickSize: 0.001,
+      maxLeverage: 25,
+      ...(sym === 'DOGEUSDT' ? { fundingIntervalHour: 1 } : {}),
+      ...(sym === 'WIFUSDT' ? { fundingIntervalHour: 4 } : {}),
+    }),
+    getCandles: () => [],
+    getTickers: () => ({
+      SOLUSDT: { symbol: 'SOLUSDT', price: 150, change24hPct: 0, updatedAt: nowMs, fundingRate: -0.0001 },
+      DOGEUSDT: { symbol: 'DOGEUSDT', price: 0.2, change24hPct: 0, updatedAt: nowMs, fundingRate: -0.0002 },
+      WIFUSDT: { symbol: 'WIFUSDT', price: 1.5, change24hPct: 0, updatedAt: nowMs, fundingRate: -0.0003 },
+      ETHUSDT: { symbol: 'ETHUSDT', price: 3000, change24hPct: 0, updatedAt: nowMs, fundingRate: -0.0001 },
+    }),
+    getFundingSnapshot: (sym: string) => {
+      if (sym === 'SOLUSDT') {
+        return {
+          symbol: 'SOLUSDT',
+          latestRate: -0.0002,
+          fundingIntervalHour: 1,
+          sumFunding24h: -0.0042,
+          history: [],
+          updatedAt: nowMs,
+        };
+      }
+      return null;
+    },
+  };
+
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    marketDataMock as unknown as MarketDataService,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    }
+  );
+
+  const snapshot = service.buildClosedBarSnapshotFromMarketData(nowMs);
+  assert.ok(
+    Math.abs((snapshot.funding24hBySymbol?.SOLUSDT ?? 0) - -0.0042) < 1e-9,
+    `Expected SOLUSDT to use sumFunding24h=-0.0042, got ${String(snapshot.funding24hBySymbol?.SOLUSDT)}`
+  );
+  assert.ok(
+    Math.abs((snapshot.funding24hBySymbol?.DOGEUSDT ?? 0) - -0.0048) < 1e-9,
+    `Expected 1h DOGEUSDT to scale 24x (-0.0048), got ${String(snapshot.funding24hBySymbol?.DOGEUSDT)}`
+  );
+  assert.ok(
+    Math.abs((snapshot.funding24hBySymbol?.WIFUSDT ?? 0) - -0.0018) < 1e-9,
+    `Expected 4h WIFUSDT to scale 6x (-0.0018), got ${String(snapshot.funding24hBySymbol?.WIFUSDT)}`
+  );
+  assert.ok(
+    Math.abs((snapshot.funding24hBySymbol?.ETHUSDT ?? 0) - -0.0003) < 1e-9,
+    `Expected 8h ETHUSDT fallback to scale 3x (-0.0003), got ${String(snapshot.funding24hBySymbol?.ETHUSDT)}`
+  );
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 21. Multi-sleeve CROSS reconcile partial-fill drift scaling + SPOT_BTC row persistence
+// ---------------------------------------------------------------------------
+
+test('LIVE reconcile scales multi-sleeve CROSS drift proportionally, logs WARN, and persists SPOT_BTC row', async () => {
+  const db = openDatabase(':memory:');
+  const nowMs = Date.UTC(2026, 2, 16, 4, 5, 0);
+
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    {
+      getPrice: (sym: string) => (sym === 'BTCUSDT' ? 100_000 : 0.25),
+      getInstrument: (sym: string) => ({
+        symbol: sym,
+        qtyStep: sym === 'BTCUSDT' ? 0.001 : 1,
+        minOrderQty: sym === 'BTCUSDT' ? 0.001 : 1,
+        tickSize: sym === 'BTCUSDT' ? 0.1 : 0.0001,
+        maxLeverage: 50,
+      }),
+      getCandles: () => [],
+      getTickers: () => ({}),
+    },
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      liveClientFactory: () => ({
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        ensureMarginModeAndLeverage: async () => {},
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => ({ orderId: 'ord-1', orderLinkId: params.orderLinkId }),
+        placeSpotMarketOrder: async (params) => ({ orderId: 'spot-1', orderLinkId: params.orderLinkId }),
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => [
+          {
+            symbol: 'DOGEUSDT',
+            side: 'Sell' as const,
+            size: 500, // Half of tracked 600 + 400 = 1000 filled via Partial TP/SL
+            avgPrice: 0.25,
+            markPrice: 0.24,
+            unrealisedPnl: 5,
+            leverage: 5,
+            stopLoss: 0.3,
+            takeProfit: 0.15,
+            positionValue: 120,
+          },
+        ],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 20_000,
+          totalMarginBalanceUsdt: 20_000,
+          availableBalanceUsdt: 7_500,
+          walletBalanceUsdt: 20_000,
+          unrealisedPnlUsdt: 5,
+          accountMmRatePct: 2,
+          accountImRatePct: 5,
+          totalInitialMarginUsdt: 1_000,
+          totalMaintenanceMarginUsdt: 400,
+          usdtBorrowBalance: 0,
+          btcSpotQty: 0.125,
+          btcSpotValueUsdt: 12_500,
+          timestamp: nowMs,
+        }),
+        fetchFundingHistory: async () => [],
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-drift-01',
+    subaccountLabel: 'UTA Drift Test Sub',
+    bybitUid: '7777001',
+    linkedApexAccountId: null,
+    apiKey: 'KEY_DRIFT_TEST_01',
+    apiSecret: 'SECRET_DRIFT_TEST_01',
+    recvWindow: 5000,
+  });
+
+  service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+  });
+
+  // Seed two CROSS short sleeves sharing DOGEUSDT totaling 1000 qty
+  service.repo.replacePositions([
+    {
+      id: 'idls-doge',
+      sleeveId: 'IDLS_V3',
+      symbol: 'DOGEUSDT',
+      side: 'SHORT',
+      marginMode: 'CROSS',
+      units: 1,
+      qty: 600,
+      entryPrice: 0.25,
+      markPrice: 0.25,
+      stopLoss: 0.3,
+      takeProfit: 0.15,
+      notionalUsdt: 150,
+      marginUsdt: 30,
+      effectiveLeverage: 5,
+      unrealizedPnlUsdt: 0,
+      cumulativeFundingUsdt: 0,
+      openedAt: nowMs - 86_400_000,
+      holdDays: 1,
+    },
+    {
+      id: 'pfade-doge',
+      sleeveId: 'PFADE',
+      symbol: 'DOGEUSDT',
+      side: 'SHORT',
+      marginMode: 'CROSS',
+      units: 1,
+      qty: 400,
+      entryPrice: 0.25,
+      markPrice: 0.25,
+      stopLoss: 0.3,
+      takeProfit: 0.15,
+      notionalUsdt: 100,
+      marginUsdt: 20,
+      effectiveLeverage: 5,
+      unrealizedPnlUsdt: 0,
+      cumulativeFundingUsdt: 0,
+      openedAt: nowMs - 86_400_000,
+      holdDays: 1,
+    },
+  ]);
+
+  await service.runLiveExecutionCycle({
+    nowMs,
+    force4h: false,
+    force1d: false,
+    snapshot: {
+      nowMs,
+      bars4hBySymbol: {},
+      bars1dBySymbol: {},
+      prem4hBySymbol: {},
+    },
+  });
+
+  const persisted = service.repo.listPositions();
+  const idlsPos = persisted.find((p) => p.sleeveId === 'IDLS_V3' && p.symbol === 'DOGEUSDT');
+  const pfadePos = persisted.find((p) => p.sleeveId === 'PFADE' && p.symbol === 'DOGEUSDT');
+  const spotPos = persisted.find((p) => p.sleeveId === 'SPOT_BTC' && p.symbol === 'BTCUSDT');
+
+  assert.ok(idlsPos && pfadePos, 'Expected both DOGEUSDT sleeves to remain tracked');
+  assert.equal(idlsPos.qty, 300, `Expected IDLS_V3 qty scaled 600->300, got ${idlsPos.qty}`);
+  assert.equal(pfadePos.qty, 200, `Expected PFADE qty scaled 400->200, got ${pfadePos.qty}`);
+  assert.ok(
+    service.repo
+      .listLogs(20)
+      .some(
+        (l) =>
+          l.level === 'WARN' &&
+          l.component === 'LiveReconcile' &&
+          l.message.includes('DOGEUSDT')
+      ),
+    'Expected WARN LiveReconcile drift log for DOGEUSDT'
+  );
+  assert.ok(spotPos, 'Expected read-only SPOT_BTC position row persisted from wallet.btcSpotQty');
+  assert.equal(spotPos.marginMode, 'SPOT');
+  assert.equal(spotPos.qty, 0.125);
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 22. PortfolioService.recordStrategyAction() fail-safe wrapper
+// ---------------------------------------------------------------------------
+
+test('PortfolioService.recordStrategyAction catches SQLite errors without throwing or aborting callers', () => {
+  const db = openDatabase(':memory:');
+  const portfolioRepo = new PortfolioRepository(db, 'acc-safe', 'Protected Live Desk');
+  const execRepo = new ExecutionRepository(db, 'acc-safe');
+
+  const throwingRepo = Object.create(portfolioRepo) as PortfolioRepository;
+  throwingRepo.recordStrategyAction = () => {
+    throw new Error('SQLITE_BUSY: database is locked');
+  };
+
+  const svc = new PortfolioService(
+    throwingRepo,
+    execRepo,
+    {
+      getPrice: () => 100,
+      getInstrument: () => ({
+        symbol: 'SOLUSDT',
+        qtyStep: 0.1,
+        minOrderQty: 0.1,
+        tickSize: 0.01,
+        maxLeverage: 25,
+      }),
+      getCandles: () => [],
+      getTickers: () => ({}),
+      getOrderbooks: () => ({}),
+      ensureSymbolsLoaded: () => {},
+      getWsHealth: () => ({
+        publicWsConnected: false,
+        privateWsConnected: false,
+        privateWsAuthenticated: false,
+        feedSource: 'SIMULATED_FALLBACK',
+        lastTickAt: null,
+        lastPrivateEventAt: null,
+        clockSkewMs: 0,
+        reconnectCount: 0,
+        privateReconnectCount: 0,
+        latencyMs: 0,
+      }),
+    } as unknown as MarketDataService,
+    {
+      accountId: 'acc-safe',
+      accountName: 'Protected Live Desk',
+      mode: 'PAPER',
+      initialPaperEquity: 10_000,
+      discordWebhookUrl: '',
+      telegramEnabled: false,
+      hasBybitCredentials: false,
+    }
+  );
+
+  // Must NOT throw even though portfolioRepo.recordStrategyAction throws
+  const fallback = svc.recordStrategyAction({
+    category: 'EXIT',
+    actionType: 'STOP_LOSS_HIT',
+    outcome: 'EXECUTED',
+    symbol: 'SOLUSDT',
+    side: 'SHORT',
+    summary: 'Stop loss triggered on SOLUSDT',
+  });
+
+  assert.equal(fallback.id, -1);
+  assert.equal(fallback.accountId, 'acc-safe');
+  assert.equal(fallback.actionType, 'STOP_LOSS_HIT');
+  assert.equal(fallback.symbol, 'SOLUSDT');
+
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 23. Emergency flatten includeSpotBtc default (false) vs true + protected account check
+// ---------------------------------------------------------------------------
+
+test('flattenDedicatedSubaccount keeps Spot BTC by default, sells only when includeSpotBtc=true, and protects live IDLS_V2', async () => {
+  const db = openDatabase(':memory:');
+  const spotSellCalls: Array<{ symbol: string; side: string; qty: number; marketUnit?: string }> = [];
+
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    {
+      getPrice: () => 95_000,
+      getInstrument: (sym: string) => ({
+        symbol: sym,
+        qtyStep: 1,
+        minOrderQty: 1,
+        tickSize: 0.001,
+        maxLeverage: 25,
+      }),
+      getCandles: () => [],
+      getTickers: () => ({}),
+    },
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      liveClientFactory: () => ({
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        ensureMarginModeAndLeverage: async () => {},
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => ({ orderId: 'perp-close-1', orderLinkId: params.orderLinkId }),
+        placeSpotMarketOrder: async (params) => {
+          spotSellCalls.push({
+            symbol: params.symbol,
+            side: params.side,
+            qty: params.qty,
+            marketUnit: params.marketUnit,
+          });
+          return { orderId: 'spot-sell-1', orderLinkId: params.orderLinkId };
+        },
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => [
+          {
+            symbol: 'ARBUSDT',
+            side: 'Sell' as const,
+            size: 200,
+            avgPrice: 1.0,
+            markPrice: 0.95,
+            unrealisedPnl: 10,
+            leverage: 5,
+            stopLoss: null,
+            takeProfit: null,
+            positionValue: 190,
+          },
+        ],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 30_000,
+          totalMarginBalanceUsdt: 30_000,
+          availableBalanceUsdt: 6_000,
+          walletBalanceUsdt: 30_000,
+          unrealisedPnlUsdt: 10,
+          accountMmRatePct: 2,
+          accountImRatePct: 4,
+          totalInitialMarginUsdt: 500,
+          totalMaintenanceMarginUsdt: 200,
+          usdtBorrowBalance: 0,
+          btcSpotQty: 0.25,
+          btcSpotValueUsdt: 23_750,
+          timestamp: Date.now(),
+        }),
+        fetchFundingHistory: async () => [],
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-flatten-01',
+    subaccountLabel: 'UTA Flatten Test Sub',
+    bybitUid: '8888001',
+    linkedApexAccountId: null,
+    apiKey: 'KEY_FLATTEN_TEST_01',
+    apiSecret: 'SECRET_FLATTEN_TEST_01',
+    recvWindow: 5000,
+  });
+
+  // Default flatten (includeSpotBtc omitted / false): closes perp, keeps Spot BTC collateral
+  const keptRes = await service.flattenDedicatedSubaccount();
+  assert.equal(keptRes.ok, true);
+  assert.equal(keptRes.closedPositions.length, 1);
+  assert.equal(keptRes.spotBtcAction, 'KEPT');
+  assert.equal(keptRes.spotBtcQty, 0.25);
+  assert.equal(spotSellCalls.length, 0, 'Default flatten must NOT sell Spot BTC collateral');
+  assert.ok(
+    service.repo.listPositions().some((p) => p.sleeveId === 'SPOT_BTC' && p.qty === 0.25),
+    'Retained Spot BTC collateral row should stay visible after perp-only flatten'
+  );
+
+  // Explicit flatten with includeSpotBtc: true: also sells Spot BTC collateral
+  const soldRes = await service.flattenDedicatedSubaccount({ includeSpotBtc: true });
+  assert.equal(soldRes.ok, true);
+  assert.equal(soldRes.spotBtcAction, 'SOLD');
+  assert.equal(soldRes.spotBtcQty, 0.25);
+  assert.equal(spotSellCalls.length, 1, 'Expected Spot Sell order when includeSpotBtc=true');
+  assert.equal(spotSellCalls[0].symbol, 'BTCUSDT');
+  assert.equal(spotSellCalls[0].side, 'Sell');
+  assert.equal(spotSellCalls[0].qty, 0.25);
+  assert.equal(service.repo.listPositions().length, 0);
+
+  // Protected live IDLS_V2 account remains strictly blocked
+  const protectedCheck = checkAccountProtectedFromUta({
+    record: { id: 'live-1', name: 'Live Primary', isDefault: false },
+    portfolioService: {
+      getConfig: () => ({ mode: 'MAINNET', preset: 'CUSTOM_STRATEGY', activeCustomStrategyId: PROTECTED_LIVE_RUN_ID }),
+      getActiveCustomStrategy: () => ({
+        id: PROTECTED_LIVE_RUN_ID,
+        name: 'IDLS V2 BTC Neutral',
+        sourceRunId: PROTECTED_LIVE_RUN_ID,
+      }),
+    },
+  } as unknown as AccountRuntime);
+  assert.equal(protectedCheck.blocked, true);
+  assert.ok(protectedCheck.reason?.includes(PROTECTED_LIVE_RUN_ID));
+
+  service.shutdown();
+  db.close();
+});
+
 
 
 

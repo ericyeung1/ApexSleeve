@@ -42,6 +42,7 @@ import type { MarketDataService } from '../market-data/marketDataService';
 import { floorToQtyStep, roundToTickSize } from '../risk/riskMath';
 import {
   DEFAULT_UTA_BYBIT_UNIVERSE,
+  fetchPaginatedBybitLinearKlines,
   loadRealBybitUtaDataset,
   ONE_DAY_MS,
 } from './bybitHistoryLoader';
@@ -381,7 +382,8 @@ export class UtaPortfolioService {
     private readonly marketData: Pick<
       MarketDataService,
       'getPrice' | 'getInstrument' | 'getCandles' | 'getTickers'
-    >,
+    > &
+      Partial<Pick<MarketDataService, 'getFundingSnapshot' | 'hasHydratedRealCandles'>>,
     private readonly publicBybitClient: Pick<BybitV5Client, 'getPublicRestBaseUrl'>,
     env: Pick<
       AppEnv,
@@ -874,13 +876,48 @@ export class UtaPortfolioService {
       const sym = rawSym.trim().toUpperCase();
       if (!sym || isTradFiOrNonCryptoSymbol(sym)) continue;
 
-      const ticker = tickers[sym];
+      let inst: InstrumentInfo | null = null;
+      try {
+        const fetched = this.marketData.getInstrument(sym as TradingSymbol);
+        if (fetched && fetched.qtyStep > 0 && fetched.tickSize > 0) {
+          inst = fetched;
+          instrumentsBySymbol[sym] = {
+            qtyStep: fetched.qtyStep,
+            minOrderQty: fetched.minOrderQty,
+            tickSize: fetched.tickSize,
+            maxLeverage: fetched.maxLeverage,
+          };
+        }
+      } catch {
+        // Fallback resolved per-symbol via defaultInstrumentForPrice
+      }
+
+      const ticker = tickers[sym] as
+        | {
+            price?: number;
+            turnover24h?: number;
+            spreadBps?: number;
+            fundingRate?: number;
+            fundingIntervalHour?: number;
+          }
+        | undefined;
       const spreadBps = ticker?.spreadBps ?? 4.0;
-      const funding24h = (ticker?.fundingRate ?? 0) * 3;
+      const fundingSnap = this.marketData.getFundingSnapshot?.(sym as TradingSymbol) ?? null;
+      const tickerFundingRate = ticker?.fundingRate ?? fundingSnap?.latestRate ?? 0;
+      const intervalHour =
+        fundingSnap?.fundingIntervalHour ??
+        (inst as { fundingIntervalHour?: number } | null)?.fundingIntervalHour ??
+        ticker?.fundingIntervalHour ??
+        8;
+      const settlementsPer24h = Math.max(1, Math.round(24 / Math.max(1, intervalHour)));
+      const funding24h =
+        fundingSnap && Number.isFinite(fundingSnap.sumFunding24h)
+          ? fundingSnap.sumFunding24h
+          : tickerFundingRate * settlementsPer24h;
       spreadBpsBySymbol[sym] = spreadBps;
       funding24hBySymbol[sym] = funding24h;
 
-      const closed4h: UtaBar[] = (this.marketData.getCandles(sym as TradingSymbol, '4H', 300) ?? [])
+      const closed4h: UtaBar[] = (this.marketData.getCandles(sym as TradingSymbol, '4H', 600) ?? [])
         .filter((c) => c.openTime < current4hOpen && c.close > 0 && c.open > 0)
         .sort((a, b) => a.openTime - b.openTime)
         .map((c) => ({
@@ -919,20 +956,6 @@ export class UtaPortfolioService {
       if (closed4h.length > 0) bars4hBySymbol[sym] = closed4h;
       if (closed1d.length > 0) bars1dBySymbol[sym] = closed1d;
       prem4hBySymbol[sym] = this.premData.getCachedPrem4h(sym, 700);
-
-      try {
-        const inst = this.marketData.getInstrument(sym as TradingSymbol);
-        if (inst && inst.qtyStep > 0 && inst.tickSize > 0) {
-          instrumentsBySymbol[sym] = {
-            qtyStep: inst.qtyStep,
-            minOrderQty: inst.minOrderQty,
-            tickSize: inst.tickSize,
-            maxLeverage: inst.maxLeverage,
-          };
-        }
-      } catch {
-        // Fallback resolved per-symbol via defaultInstrumentForPrice
-      }
     }
 
     return {
@@ -944,6 +967,75 @@ export class UtaPortfolioService {
       spreadBpsBySymbol,
       instrumentsBySymbol,
     };
+  }
+
+  /**
+   * LIVE-safe closed-bar snapshot loader.
+   * Refuses to rely on MarketDataService's synthetic fallback candles in LIVE mode:
+   * fetches verified closed Bybit 4H bars (>= 600 depth for FLSH_Z25 540-bar z-score)
+   * when a symbol is not marked hydrated-real or has < 600 cached bars, and skips
+   * unverified symbols with a WARN log instead of trading synthetic bars.
+   */
+  private async buildLiveClosedBarSnapshot(
+    nowMs: number,
+    spec: UtaPortfolioSpec
+  ): Promise<UtaClosedBarSnapshot> {
+    const snapshot = this.buildClosedBarSnapshotFromMarketData(nowMs);
+    const baseUrl = this.publicBybitClient.getPublicRestBaseUrl();
+    const symbols = Object.keys(snapshot.bars4hBySymbol);
+
+    for (const sym of symbols) {
+      const hasReal4h =
+        this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '4H') === true;
+      const cachedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
+
+      if (!hasReal4h || cachedLen < 600) {
+        try {
+          const real4h = await fetchPaginatedBybitLinearKlines({
+            baseUrl,
+            symbol: sym,
+            interval: '240',
+            barsNeeded: 600,
+            spreadBps: snapshot.spreadBpsBySymbol?.[sym] ?? 4.0,
+            fetchImpl: this.fetchImpl,
+            minRequestIntervalMs: 40,
+            nowMs,
+          });
+          if (real4h.length > 0) {
+            snapshot.bars4hBySymbol[sym] = real4h;
+          } else if (!hasReal4h) {
+            delete snapshot.bars4hBySymbol[sym];
+            this.repo.appendLog(
+              'WARN',
+              'LiveWarmup',
+              `Skipped ${sym} in LIVE 4H evaluation: Bybit returned 0 closed 4H bars (refusing synthetic fallback).`
+            );
+            continue;
+          }
+        } catch (err) {
+          if (!hasReal4h) {
+            delete snapshot.bars4hBySymbol[sym];
+            this.repo.appendLog(
+              'WARN',
+              'LiveWarmup',
+              `Skipped ${sym} in LIVE 4H evaluation: failed to fetch verified Bybit 4H bars (${err instanceof Error ? err.message : String(err)}).`
+            );
+            continue;
+          }
+        }
+      }
+
+      const verifiedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
+      if (spec.sleeves.FLSH_Z25.enabled && verifiedLen < 540) {
+        this.repo.appendLog(
+          'WARN',
+          'LiveWarmup',
+          `${sym} has only ${verifiedLen} verified closed 4H bars (< 540 required for FLSH_Z25 premZ540); FLSH_Z25 will skip ${sym}.`
+        );
+      }
+    }
+
+    return snapshot;
   }
 
   private getSnapshotPrice(snapshot: UtaClosedBarSnapshot, sym: string): number {
@@ -2008,7 +2100,7 @@ export class UtaPortfolioService {
     const client = this.ensureDedicatedBybitClient();
     const now = opts?.nowMs ?? opts?.snapshot?.nowMs ?? Date.now();
     const dateUtc = new Date(now).toISOString().slice(0, 10);
-    const snapshot = opts?.snapshot ?? this.buildClosedBarSnapshotFromMarketData(now);
+    const snapshot = opts?.snapshot ?? (await this.buildLiveClosedBarSnapshot(now, spec));
     const errors: string[] = [];
     let ordersPlaced = 0;
 
@@ -2030,6 +2122,8 @@ export class UtaPortfolioService {
 
     const wallet = await client.fetchWalletBalance();
     const totalEquity = Math.max(1, wallet.totalEquityUsdt);
+    let effectiveSpotBtcQty = Math.max(0, wallet.btcSpotQty ?? 0);
+    const initialSpotBtcValueUsdt = Math.max(0, wallet.btcSpotValueUsdt ?? 0);
     const exchangeBySymbol = new Map<string, BybitPositionSnapshot>();
     for (const ep of await client.fetchOpenPositions()) {
       exchangeBySymbol.set(ep.symbol.toUpperCase(), ep);
@@ -2038,7 +2132,8 @@ export class UtaPortfolioService {
     const positions: UtaPortfolioPosition[] = this.repo.listPositions().map((p) => ({ ...p }));
     let reconciledCount = 0;
 
-    // 1. Reconcile tracked linear positions (preserve per-sleeve qty when multiple sleeves share a symbol)
+    // 1. Reconcile tracked linear positions (preserve per-sleeve qty when multiple sleeves share a symbol,
+    //    and proportionally scale down if a partial SL/TP fill reduced exchange size below tracked sum)
     const trackedCountBySymbol = new Map<string, number>();
     const trackedQtySumBySymbol = new Map<string, number>();
     for (const p of positions) {
@@ -2048,6 +2143,7 @@ export class UtaPortfolioService {
       trackedQtySumBySymbol.set(sym, (trackedQtySumBySymbol.get(sym) ?? 0) + p.qty);
     }
 
+    const driftAlertedSymbols = new Set<string>();
     for (let i = positions.length - 1; i >= 0; i -= 1) {
       const pos = positions[i];
       if (pos.sleeveId === 'SPOT_BTC') continue;
@@ -2073,6 +2169,23 @@ export class UtaPortfolioService {
       } else {
         const totalTracked = trackedQtySumBySymbol.get(sym) ?? pos.qty;
         const share = totalTracked > 0 ? pos.qty / totalTracked : 1 / sleeveCount;
+        if (totalTracked > 0 && livePos.size < totalTracked * 0.999) {
+          const scaleFactor = livePos.size / totalTracked;
+          const inst = this.getSnapshotInstrument(snapshot, sym, pos.markPrice || pos.entryPrice);
+          const scaledRaw = pos.qty * scaleFactor;
+          const scaledQty =
+            inst.qtyStep > 0
+              ? floorToQtyStep(scaledRaw, inst.qtyStep) || Number(scaledRaw.toFixed(8))
+              : Number(scaledRaw.toFixed(8));
+          pos.qty = Math.min(livePos.size, scaledQty);
+          pos.marginUsdt = Number((pos.marginUsdt * scaleFactor).toFixed(2));
+          if (!driftAlertedSymbols.has(sym)) {
+            driftAlertedSymbols.add(sym);
+            const driftMsg = `Multi-sleeve CROSS reconcile drift on ${sym}: exchange size ${livePos.size} < tracked sum ${Number(totalTracked.toFixed(6))} across ${sleeveCount} sleeves; scaled tracked quantities proportionally by ${(scaleFactor * 100).toFixed(1)}%.`;
+            this.repo.appendLog('WARN', 'LiveReconcile', driftMsg);
+            await this.alertService.sendAlert('RISK', 'UTA Multi-Sleeve Reconcile Drift', driftMsg);
+          }
+        }
         pos.unrealizedPnlUsdt = Number((livePos.unrealisedPnl * share).toFixed(2));
       }
       pos.notionalUsdt = Number((pos.qty * pos.markPrice).toFixed(2));
@@ -2360,7 +2473,7 @@ export class UtaPortfolioService {
       // SPOT_BTC collateral rebalance (or unwind if disabled while BTC spot balance remains)
       const btcPx = this.getSnapshotPrice(snapshot, 'BTCUSDT');
       if (btcPx > 0) {
-        const spotQtyHeld = wallet.btcSpotQty ?? 0;
+        const spotQtyHeld = effectiveSpotBtcQty;
         const currentSpotVal = wallet.btcSpotValueUsdt ?? spotQtyHeld * btcPx;
         if (spec.sleeves.SPOT_BTC.enabled) {
           const deltaUsdt = totalEquity * spec.sleeves.SPOT_BTC.weight - currentSpotVal;
@@ -2376,6 +2489,7 @@ export class UtaPortfolioService {
                 orderLinkId: `uta-spotbtc-${createUtaRunNonce()}`,
               });
               ordersPlaced += 1;
+              effectiveSpotBtcQty = Math.max(0, spotQtyHeld + deltaUsdt / btcPx);
             } catch (err) {
               await recordOrderFailure('SPOT_BTC rebalance', err);
             }
@@ -2391,6 +2505,7 @@ export class UtaPortfolioService {
               orderLinkId: `uta-spotbtc-unwind-${createUtaRunNonce()}`,
             });
             ordersPlaced += 1;
+            effectiveSpotBtcQty = 0;
           } catch (err) {
             await recordOrderFailure('SPOT_BTC disable unwind', err);
           }
@@ -2542,6 +2657,50 @@ export class UtaPortfolioService {
       xsCounter += 1;
     }
 
+    // 5. Persist read-only SPOT_BTC position row from dedicated subaccount wallet balance
+    let prevSpotRow: UtaPortfolioPosition | null = null;
+    for (let i = positions.length - 1; i >= 0; i -= 1) {
+      if (positions[i].sleeveId === 'SPOT_BTC') {
+        prevSpotRow = positions[i];
+        positions.splice(i, 1);
+      }
+    }
+    if (effectiveSpotBtcQty > 0) {
+      const spotMarkPx =
+        this.getSnapshotPrice(snapshot, 'BTCUSDT') ||
+        (initialSpotBtcValueUsdt > 0 && (wallet.btcSpotQty ?? 0) > 0
+          ? initialSpotBtcValueUsdt / (wallet.btcSpotQty ?? 1)
+          : prevSpotRow?.markPrice ?? 0);
+      const spotNotional =
+        spotMarkPx > 0 ? effectiveSpotBtcQty * spotMarkPx : initialSpotBtcValueUsdt;
+      const spotEntryPx =
+        prevSpotRow && prevSpotRow.entryPrice > 0 ? prevSpotRow.entryPrice : spotMarkPx;
+      const spotUnrealized =
+        spotMarkPx > 0 && spotEntryPx > 0
+          ? Number(((spotMarkPx - spotEntryPx) * effectiveSpotBtcQty).toFixed(2))
+          : 0;
+      const spotPos = createPositionRecord({
+        id: 'uta-live-spot-btc',
+        sleeveId: 'SPOT_BTC',
+        symbol: 'BTCUSDT',
+        side: 'LONG',
+        marginMode: 'SPOT',
+        qty: Number(effectiveSpotBtcQty.toFixed(6)),
+        price: spotEntryPx,
+        stopLoss: null,
+        takeProfit: null,
+        notionalUsdt: spotNotional,
+        marginUsdt: spotNotional,
+        effectiveLeverage:
+          totalEquity > 0 ? Number((spotNotional / totalEquity).toFixed(4)) : spec.sleeves.SPOT_BTC.weight,
+        now: prevSpotRow?.openedAt ?? now,
+        dateUtc: prevSpotRow?.entryDayUtc ?? dateUtc,
+      });
+      spotPos.markPrice = spotMarkPx;
+      spotPos.unrealizedPnlUsdt = spotUnrealized;
+      positions.push(spotPos);
+    }
+
     this.repo.replacePositions(positions);
     this.repo.saveConfig(spec, {
       lastEvaluatedAt: now,
@@ -2582,8 +2741,13 @@ export class UtaPortfolioService {
   /**
    * Emergency flatten strictly scoped to the dedicated UTA subaccount.
    * Never touches the live ApexSleeve account running `20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED`.
+   * By default (`includeSpotBtc: false`), Spot BTC collateral is preserved; pass `{ includeSpotBtc: true }`
+   * to also liquidate Spot BTC collateral to USDT.
    */
-  public async flattenDedicatedSubaccount(): Promise<UtaFlattenResult> {
+  public async flattenDedicatedSubaccount(opts?: {
+    includeSpotBtc?: boolean;
+  }): Promise<UtaFlattenResult> {
+    const includeSpotBtc = opts?.includeSpotBtc === true;
     const stored = this.repo.getOrCreateConfig();
     const spec = stored.spec;
     const subaccountId = spec.subaccount.dedicatedSubaccountId.trim();
@@ -2646,16 +2810,103 @@ export class UtaPortfolioService {
       }
     }
 
-    this.clearSchedulerTimer();
-    this.repo.saveConfig({ ...spec, enabled: false }, { lastLiveReconcileAt: Date.now() });
-    if (errors.length === 0) {
-      this.repo.replacePositions([]);
+    let wallet: BybitWalletBalance | null = null;
+    try {
+      wallet = await client.fetchWalletBalance();
+    } catch (err) {
+      if (includeSpotBtc) {
+        const msg = `fetchWalletBalance failed (Spot BTC check): ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        errors.push(msg);
+        this.repo.appendLog('ERROR', 'EmergencyFlatten', msg);
+      }
     }
 
-    const summary = `Dedicated subaccount "${subaccountId}": ordersCancelled=${String(ordersCancelled)}, closedPositions=${closedPositions.length}, errors=${errors.length}`;
+    const spotBtcQty = Number(Math.max(0, wallet?.btcSpotQty ?? 0).toFixed(6));
+    let spotBtcAction: 'KEPT' | 'SOLD' | 'NONE' = 'NONE';
+    if (spotBtcQty > 0) {
+      if (includeSpotBtc) {
+        try {
+          await client.placeSpotMarketOrder({
+            symbol: 'BTCUSDT',
+            side: 'Sell',
+            qty: spotBtcQty,
+            marketUnit: 'baseCoin',
+            qtyPrecisionStep: 0.000001,
+            orderLinkId: `uta-flatten-spotbtc-${createUtaRunNonce()}`,
+          });
+          spotBtcAction = 'SOLD';
+        } catch (err) {
+          spotBtcAction = 'KEPT';
+          const msg = `Sell Spot BTC collateral (${spotBtcQty} BTC) failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`;
+          errors.push(msg);
+          this.repo.appendLog('ERROR', 'EmergencyFlatten', msg);
+        }
+      } else {
+        spotBtcAction = 'KEPT';
+      }
+    }
+
+    const now = Date.now();
+    this.clearSchedulerTimer();
+    this.repo.saveConfig({ ...spec, enabled: false }, { lastLiveReconcileAt: now });
+    if (errors.length === 0) {
+      if (spotBtcAction === 'KEPT' && spotBtcQty > 0) {
+        const existingSpot = this.repo
+          .listPositions()
+          .find((p) => p.sleeveId === 'SPOT_BTC');
+        const btcPx =
+          this.marketData.getPrice('BTCUSDT' as TradingSymbol) ||
+          (wallet?.btcSpotValueUsdt && spotBtcQty > 0
+            ? wallet.btcSpotValueUsdt / spotBtcQty
+            : existingSpot?.markPrice ?? 0);
+        const spotVal = wallet?.btcSpotValueUsdt ?? spotBtcQty * btcPx;
+        const retainedSpot = existingSpot
+          ? {
+              ...existingSpot,
+              qty: spotBtcQty,
+              markPrice: btcPx || existingSpot.markPrice,
+              notionalUsdt: Number(spotVal.toFixed(2)),
+              marginUsdt: Number(spotVal.toFixed(2)),
+            }
+          : createPositionRecord({
+              id: 'uta-live-spot-btc',
+              sleeveId: 'SPOT_BTC',
+              symbol: 'BTCUSDT',
+              side: 'LONG',
+              marginMode: 'SPOT',
+              qty: spotBtcQty,
+              price: btcPx,
+              stopLoss: null,
+              takeProfit: null,
+              notionalUsdt: spotVal,
+              marginUsdt: spotVal,
+              effectiveLeverage:
+                wallet && wallet.totalEquityUsdt > 0
+                  ? Number((spotVal / wallet.totalEquityUsdt).toFixed(4))
+                  : spec.sleeves.SPOT_BTC.weight,
+              now,
+              dateUtc: new Date(now).toISOString().slice(0, 10),
+            });
+        this.repo.replacePositions([retainedSpot]);
+      } else {
+        this.repo.replacePositions([]);
+      }
+    }
+
+    const spotLabel =
+      spotBtcAction === 'SOLD'
+        ? `spotBtc=SOLD (${spotBtcQty} BTC)`
+        : spotBtcAction === 'KEPT'
+          ? `spotBtc=KEPT (${spotBtcQty} BTC collateral retained)`
+          : 'spotBtc=NONE';
+    const summary = `Dedicated subaccount "${subaccountId}": ordersCancelled=${String(ordersCancelled)}, closedPositions=${closedPositions.length}, ${spotLabel}, errors=${errors.length}`;
     this.repo.appendLog(errors.length > 0 ? 'ERROR' : 'RISK', 'EmergencyFlatten', summary);
     this.repo.recordAction({
-      timestamp: Date.now(),
+      timestamp: now,
       mode: spec.mode,
       sleeveId: 'PORTFOLIO',
       category: 'RISK',
@@ -2663,7 +2914,15 @@ export class UtaPortfolioService {
       outcome: errors.length > 0 ? 'FAILED' : 'EXECUTED',
       summary,
       symbolsScanned: closedPositions.map((p) => p.symbol),
-      details: { subaccountId, ordersCancelled, closedPositions, errors },
+      details: {
+        subaccountId,
+        ordersCancelled,
+        closedPositions,
+        includeSpotBtc,
+        spotBtcAction,
+        spotBtcQty,
+        errors,
+      },
     });
     await this.alertService.sendAlert(
       'RISK',
@@ -2677,8 +2936,10 @@ export class UtaPortfolioService {
       subaccountId,
       ordersCancelled,
       closedPositions,
+      spotBtcAction,
+      spotBtcQty,
       errors,
-      timestamp: Date.now(),
+      timestamp: now,
     };
   }
 

@@ -191,6 +191,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   const [evaluatingPaper, setEvaluatingPaper] = useState(false);
   const [fetchingPrem, setFetchingPrem] = useState(false);
   const [flattening, setFlattening] = useState(false);
+  const [flattenIncludeSpotBtc, setFlattenIncludeSpotBtc] = useState(false);
 
   // Lab runner state
   const [labDataSourceMode, setLabDataSourceMode] = useState<UtaLabDataSourceMode>('BYBIT_REAL');
@@ -498,17 +499,24 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     setStatusNotice(null);
     const res = await onAuthorizedRequest<UtaFlattenResult>(
       '/api/uta-portfolio/flatten',
-      'POST'
+      'POST',
+      { includeSpotBtc: flattenIncludeSpotBtc }
     );
     setFlattening(false);
     if (res.ok && res.data) {
       await fetchUtaState();
       setHistoryRefreshSignal((v) => v + 1);
+      const spotSummary =
+        res.data.spotBtcAction === 'SOLD'
+          ? `Spot BTC collateral SOLD (${res.data.spotBtcQty} BTC)`
+          : res.data.spotBtcAction === 'KEPT'
+            ? `Spot BTC collateral KEPT (${res.data.spotBtcQty} BTC)`
+            : 'no Spot BTC held';
       setStatusNotice({
         type: res.data.ok ? 'ok' : 'error',
         text: res.data.ok
-          ? `Flattened dedicated subaccount "${res.data.subaccountId}": closed ${res.data.closedPositions.length} position(s), cancelled orders.`
-          : `Flatten completed with errors (${res.data.errors.join('; ')})`,
+          ? `Flattened dedicated subaccount "${res.data.subaccountId}": closed ${res.data.closedPositions.length} perp position(s), cancelled orders, ${spotSummary}.`
+          : `Flatten completed with errors (${res.data.errors.join('; ')}) · ${spotSummary}`,
       });
     } else if (!res.needsAuth) {
       setStatusNotice({
@@ -1062,6 +1070,17 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                 </button>
               </form>
             </div>
+            {labDataSourceMode === 'BYBIT_REAL' && (
+              <p
+                data-testid="uta-bybit-real-scope-note"
+                className="mt-3 pt-2.5 border-t border-border-subtle text-[11px] text-text-muted leading-relaxed"
+              >
+                <span className="font-semibold text-text-secondary">BYBIT_REAL scope:</span>{' '}
+                Runs on up to 20 active Bybit perps (survivorship-biased; no delisted coins) for
+                live-pipeline validation rather than reproducing the full multi-year Colab{' '}
+                <span className="font-mono">BY_FULL_INV_D</span> benchmark.
+              </p>
+            )}
           </section>
 
           {selectedRun ? (
@@ -1110,6 +1129,11 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                         </h4>
                         <span
                           data-testid="uta-run-datasource-badge"
+                          title={
+                            selectedRun.dataSourceMode === 'BYBIT_REAL'
+                              ? 'Runs on up to 20 active Bybit perps (survivorship-biased; no delisted coins) for live-pipeline validation rather than reproducing the full multi-year Colab BY_FULL_INV_D benchmark.'
+                              : 'Deterministic synthetic demo dataset (NOT real Bybit history).'
+                          }
                           className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
                             selectedRun.dataSourceMode === 'BYBIT_REAL'
                               ? 'border-semantic-green/50 bg-semantic-green-muted/35 text-semantic-green'
@@ -1117,7 +1141,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                           }`}
                         >
                           {selectedRun.dataSourceMode === 'BYBIT_REAL'
-                            ? 'BYBIT_REAL DATA'
+                            ? 'BYBIT_REAL · 20 ACTIVE PERPS'
                             : 'SYNTHETIC_DEMO (NOT REAL BYBIT)'}
                         </span>
                       </div>
@@ -1602,20 +1626,32 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  disabled={
-                    flattening ||
-                    !spec.subaccount.dedicatedSubaccountId ||
-                    !spec.subaccount.hasStoredCredentials
-                  }
-                  onClick={() => void handleEmergencyFlatten()}
-                  data-testid="uta-emergency-flatten-btn"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-semantic-red/60 bg-semantic-red-muted/35 px-3 py-2 text-xs font-semibold text-semantic-red hover:bg-semantic-red-muted/55 disabled:opacity-45 min-h-[38px]"
-                >
-                  <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{flattening ? 'Flattening...' : 'Emergency Flatten (UTA Sub)'}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={
+                      flattening ||
+                      !spec.subaccount.dedicatedSubaccountId ||
+                      !spec.subaccount.hasStoredCredentials
+                    }
+                    onClick={() => void handleEmergencyFlatten()}
+                    data-testid="uta-emergency-flatten-btn"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-semantic-red/60 bg-semantic-red-muted/35 px-3 py-2 text-xs font-semibold text-semantic-red hover:bg-semantic-red-muted/55 disabled:opacity-45 min-h-[38px]"
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{flattening ? 'Flattening...' : 'Emergency Flatten (UTA Sub)'}</span>
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-text-secondary cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={flattenIncludeSpotBtc}
+                      onChange={(e) => setFlattenIncludeSpotBtc(e.target.checked)}
+                      data-testid="uta-flatten-include-spot-checkbox"
+                      className="rounded border-border-strong bg-surface accent-semantic-red"
+                    />
+                    <span>Also sell Spot BTC collateral</span>
+                  </label>
+                </div>
               </div>
             </form>
 

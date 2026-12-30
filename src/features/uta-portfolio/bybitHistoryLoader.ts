@@ -547,7 +547,7 @@ export async function loadRealBybitUtaDataset(
 
   const startDate = new Date(timestamps1d[0]).toISOString().slice(0, 10);
   const endDate = new Date(timestamps1d[timestamps1d.length - 1]).toISOString().slice(0, 10);
-  const note = `Real Bybit V5 linear (${loadedSymbols.length} symbols, ${btc4h.length} 4H / ${btc1d.length} 1D bars, ${totalPremBarsUsed} prem_4h bars, ${totalFundingPointsUsed} funding settlements, ${startDate}..${endDate})`;
+  const note = `Real Bybit V5 linear (${loadedSymbols.length} active perps, max 20 — survivorship-biased, no delisted coins; live-pipeline validation only, not full multi-year Colab BY_FULL_INV_D benchmark · ${btc4h.length} 4H / ${btc1d.length} 1D bars, ${totalPremBarsUsed} prem_4h bars, ${totalFundingPointsUsed} funding settlements, ${startDate}..${endDate})`;
 
   return {
     dataset: {

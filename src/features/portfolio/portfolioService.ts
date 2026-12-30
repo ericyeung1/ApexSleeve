@@ -918,18 +918,60 @@ export class PortfolioService {
     }
   ): StrategyActionRecord {
     const activeSpec = this.activeCompiledSpec?.spec ?? null;
-    const record = this.portfolioRepo.recordStrategyAction({
-      ...input,
-      strategyId:
-        input.strategyId !== undefined
-          ? input.strategyId
-          : (activeSpec?.id ?? this.config.activeCustomStrategyId ?? null),
-      strategyName: input.strategyName ?? activeSpec?.name ?? this.config.preset,
-      timeframe:
-        input.timeframe !== undefined ? input.timeframe : this.getPrimaryTimeframe(),
-    });
-    this.onActionAppended?.(record);
-    return record;
+    const strategyId =
+      input.strategyId !== undefined
+        ? input.strategyId
+        : (activeSpec?.id ?? this.config.activeCustomStrategyId ?? null);
+    const strategyName = input.strategyName ?? activeSpec?.name ?? this.config.preset;
+    const timeframe =
+      input.timeframe !== undefined ? input.timeframe : this.getPrimaryTimeframe();
+    try {
+      const record = this.portfolioRepo.recordStrategyAction({
+        ...input,
+        strategyId,
+        strategyName,
+        timeframe,
+      });
+      this.onActionAppended?.(record);
+      return record;
+    } catch (err) {
+      const now = Date.now();
+      const fn = this.recordStrategyAction as unknown as { _lastWarnAt?: number };
+      if (!fn._lastWarnAt || now - fn._lastWarnAt >= 30_000) {
+        fn._lastWarnAt = now;
+        console.warn(
+          `[PortfolioService] recordStrategyAction failed (${input.actionType}): ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+      const scannedCoins = (input.scannedCoins ?? []).slice(0, 120);
+      const symbolsScanned =
+        input.symbolsScanned && input.symbolsScanned.length > 0
+          ? Array.from(new Set(input.symbolsScanned)).slice(0, 200)
+          : Array.from(new Set(scannedCoins.map((c) => c.symbol))).slice(0, 200);
+      return {
+        id: -1,
+        accountId: this.initialEnv.accountId ?? 'default',
+        accountName: this.accountName,
+        timestamp: input.timestamp ?? now,
+        strategyId,
+        strategyName,
+        timeframe,
+        category: input.category,
+        actionType: input.actionType,
+        outcome: input.outcome,
+        symbol: input.symbol ?? null,
+        side: input.side ?? null,
+        summary: input.summary,
+        scannedCount: Math.max(0, Math.floor(input.scannedCount ?? symbolsScanned.length)),
+        passedCount: Math.max(0, Math.floor(input.passedCount ?? 0)),
+        symbolsScanned,
+        scannedCoins,
+        details: input.details ?? null,
+        barCloseTime: input.barCloseTime ?? null,
+      };
+    }
   }
 
   public async runStrategyScanSnapshot(): Promise<StrategyActionRecord> {

@@ -5,6 +5,7 @@ import {
   buildPortableUtaPortfolioExport,
   formatUtaExportFilename,
   UpdateUtaConfigPatchSchema,
+  UtaFlattenRequestSchema,
   UtaLabRunRequestSchema,
   type UtaLabRunDetail,
 } from '../../../shared/schemas/utaPortfolioSpec';
@@ -202,9 +203,16 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.post('/flatten', auth.requireAuth, async (_req, res) => {
+  router.post('/flatten', auth.requireAuth, async (req, res) => {
+    const parsed = UtaFlattenRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid flatten request payload' });
+      return;
+    }
     try {
-      const result = await utaService.flattenDedicatedSubaccount();
+      const result = await utaService.flattenDedicatedSubaccount({
+        includeSpotBtc: parsed.data.includeSpotBtc,
+      });
       res.status(result.ok ? 200 : 207).json(result);
     } catch (err) {
       sendError(res, 400, err, 'Failed to flatten dedicated UTA subaccount');
