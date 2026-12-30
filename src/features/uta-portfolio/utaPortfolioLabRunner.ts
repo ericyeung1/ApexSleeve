@@ -679,8 +679,17 @@ export function runIsolatedUtaPortfolioBacktest(
     const dateUtc = new Date(dayOpenMs).toISOString().slice(0, 10);
     const utcYear = new Date(dayOpenMs).getUTCFullYear();
 
-    const priceAtDayOpen = (sym: string): number =>
-      dataset.bars1dBySymbol[sym]?.[d]?.open ?? dataset.bars1dBySymbol[sym]?.[prevDayIdx]?.close ?? 0;
+    const priceAtDayOpen = (sym: string): number => {
+      const openPx = dataset.bars1dBySymbol[sym]?.[d]?.open;
+      if (typeof openPx === 'number' && Number.isFinite(openPx) && openPx > 0) {
+        return openPx;
+      }
+      const prevClose = dataset.bars1dBySymbol[sym]?.[prevDayIdx]?.close;
+      if (typeof prevClose === 'number' && Number.isFinite(prevClose) && prevClose > 0) {
+        return prevClose;
+      }
+      return 0;
+    };
     const spreadAtDay = (sym: string): number | undefined =>
       dataset.bars1dBySymbol[sym]?.[d]?.spreadBps ?? dataset.bars1dBySymbol[sym]?.[prevDayIdx]?.spreadBps;
 

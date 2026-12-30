@@ -438,13 +438,18 @@ export async function loadRealBybitUtaDataset(
   const loadedSymbols: string[] = [];
 
   // Helper to fetch/load prem_4h from PremDataService & pass directly into dataset
+  const earliestBtc4hOpen = btc4h[0]?.openTime ?? 0;
   const latestBtc4hOpen = btc4h[btc4h.length - 1]?.openTime ?? 0;
   const loadPrem4hForSymbol = async (sym: string): Promise<Prem4hBar[]> => {
     const premTarget = Math.min(6000, Math.max(700, total4hBarsNeeded));
     let cached = opts.premData.getCachedPrem4h(sym, premTarget);
+    const earliestCachedOpen = cached.length > 0 ? cached[0].openTime : Infinity;
     const latestCachedOpen = cached.length > 0 ? cached[cached.length - 1].openTime : 0;
     const needsFetch =
-      opts.refreshPrem4h === true || cached.length === 0 || latestCachedOpen < latestBtc4hOpen;
+      opts.refreshPrem4h === true ||
+      cached.length === 0 ||
+      earliestCachedOpen > earliestBtc4hOpen ||
+      latestCachedOpen < latestBtc4hOpen;
     if (needsFetch) {
       try {
         await opts.premData.fetchPrem4hForSymbol(sym, { limit: premTarget });

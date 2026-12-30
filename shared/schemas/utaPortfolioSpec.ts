@@ -316,12 +316,17 @@ export const UpdateUtaConfigPatchSchema = z
   .strict()
   .refine(
     (patch) => {
-      if (!patch.sleeveWeights) return true;
+      if (!patch.sleeveWeights || !patch.sleeveToggles) return true;
+      const allSevenPresent = UtaSleeveIdSchema.options.every(
+        (id) =>
+          typeof patch.sleeveWeights?.[id] === 'number' &&
+          typeof patch.sleeveToggles?.[id] === 'boolean'
+      );
+      if (!allSevenPresent) return true;
       let enabledSum = 0;
-      for (const [id, weight] of Object.entries(patch.sleeveWeights)) {
-        if (typeof weight !== 'number') continue;
-        if (patch.sleeveToggles?.[id as UtaSleeveId] === false) continue;
-        enabledSum += weight;
+      for (const id of UtaSleeveIdSchema.options) {
+        if (!patch.sleeveToggles[id]) continue;
+        enabledSum += patch.sleeveWeights[id] ?? 0;
       }
       return enabledSum <= 10.0 + 1e-9;
     },

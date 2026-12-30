@@ -70,6 +70,17 @@ export interface UtaActionQueryFilters {
   offset?: number;
 }
 
+export class UtaCorruptConfigError extends Error {
+  public readonly code = 'UTA_CORRUPT_CONFIG' as const;
+  public readonly reason: string;
+
+  constructor(message: string, reason?: string) {
+    super(message);
+    this.name = 'UtaCorruptConfigError';
+    this.reason = reason ?? message;
+  }
+}
+
 /**
  * Completely isolated persistence repository for the Bybit UTA 7-Engine Portfolio.
  * Creates and accesses ONLY `uta_portfolio_*` tables so existing ApexSleeve tables
@@ -369,104 +380,117 @@ export class UtaPortfolioRepository {
       lastLiveReconcileAt?: number | null;
     }
   ): StoredUtaConfigRecord {
-    const existing = this.getOrCreateConfig();
-    const rawRow = this.db
-      .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
-      .get() as { spec_json: string } | undefined;
-    const rawCheck = rawRow ? this.parseStoredSpecJson(rawRow.spec_json) : null;
-    const existingCorrupt = Boolean(rawCheck?.corrupt);
-
     const validated = UtaPortfolioSpecSchema.parse(spec);
     const now = Date.now();
-    const nextCreds =
-      patch && patch.credentialsEnc !== undefined ? patch.credentialsEnc : existing.credentialsEnc;
-    const nextEquity = patch?.paperEquityUsdt ?? existing.paperEquityUsdt;
-    const nextCash = patch?.paperUsdtCashUsdt ?? existing.paperUsdtCashUsdt;
-    const nextBtc = patch?.paperSpotBtcQty ?? existing.paperSpotBtcQty;
-    const nextEval =
-      patch && patch.lastEvaluatedAt !== undefined
-        ? patch.lastEvaluatedAt
-        : existing.lastEvaluatedAt;
-    const nextRebal =
-      patch && patch.lastRebalanceDateUtc !== undefined
-        ? patch.lastRebalanceDateUtc
-        : existing.lastRebalanceDateUtc;
-    const next4h =
-      patch && patch.last4hClosedBarMs !== undefined
-        ? patch.last4hClosedBarMs
-        : existing.last4hClosedBarMs;
-    const next1d =
-      patch && patch.last1dClosedBarMs !== undefined
-        ? patch.last1dClosedBarMs
-        : existing.last1dClosedBarMs;
-    const nextXsCounter =
-      patch && patch.xsRebalanceDayCounter !== undefined
-        ? patch.xsRebalanceDayCounter
-        : existing.xsRebalanceDayCounter;
-    const nextReconcile =
-      patch && patch.lastLiveReconcileAt !== undefined
-        ? patch.lastLiveReconcileAt
-        : existing.lastLiveReconcileAt;
 
-    // Never silently overwrite corrupt/incompatible spec_json or subaccount metadata on unrelated patches.
-    const preserveCorruptSpec = existingCorrupt && patch?.credentialsEnc === undefined;
-    const specJsonToPersist = preserveCorruptSpec && rawRow
-      ? rawRow.spec_json
-      : JSON.stringify(validated);
+    const saveTx = this.db.transaction((): StoredUtaConfigRecord => {
+      const existing = this.getOrCreateConfig();
+      const rawRow = this.db
+        .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
+        .get() as { spec_json: string } | undefined;
+      const rawCheck = rawRow ? this.parseStoredSpecJson(rawRow.spec_json) : null;
+      const existingCorrupt = Boolean(rawCheck?.corrupt);
 
-    if (preserveCorruptSpec) {
-      const msg =
-        'Refused to silently overwrite corrupt/incompatible uta_portfolio_configs.spec_json on unrelated patch; preserved existing spec_json.';
-      console.error('[UtaPortfolioRepo]', msg);
-      this.appendLog('ERROR', 'ConfigRepo', msg);
+      // Never silently overwrite corrupt/incompatible spec_json or return a false-success fallback on unrelated patches.
+      if (existingCorrupt && patch?.credentialsEnc === undefined) {
+        const msg =
+          'Refused to overwrite corrupt/incompatible uta_portfolio_configs.spec_json; existing spec_json preserved intact. Re-bind or explicitly repair configuration before applying patches.';
+        throw new UtaCorruptConfigError(msg, rawCheck?.reason ?? msg);
+      }
+
+      const nextCreds =
+        patch && patch.credentialsEnc !== undefined ? patch.credentialsEnc : existing.credentialsEnc;
+      const nextEquity = patch?.paperEquityUsdt ?? existing.paperEquityUsdt;
+      const nextCash = patch?.paperUsdtCashUsdt ?? existing.paperUsdtCashUsdt;
+      const nextBtc = patch?.paperSpotBtcQty ?? existing.paperSpotBtcQty;
+      const nextEval =
+        patch && patch.lastEvaluatedAt !== undefined
+          ? patch.lastEvaluatedAt
+          : existing.lastEvaluatedAt;
+      const nextRebal =
+        patch && patch.lastRebalanceDateUtc !== undefined
+          ? patch.lastRebalanceDateUtc
+          : existing.lastRebalanceDateUtc;
+      const next4h =
+        patch && patch.last4hClosedBarMs !== undefined
+          ? patch.last4hClosedBarMs
+          : existing.last4hClosedBarMs;
+      const next1d =
+        patch && patch.last1dClosedBarMs !== undefined
+          ? patch.last1dClosedBarMs
+          : existing.last1dClosedBarMs;
+      const nextXsCounter =
+        patch && patch.xsRebalanceDayCounter !== undefined
+          ? patch.xsRebalanceDayCounter
+          : existing.xsRebalanceDayCounter;
+      const nextReconcile =
+        patch && patch.lastLiveReconcileAt !== undefined
+          ? patch.lastLiveReconcileAt
+          : existing.lastLiveReconcileAt;
+
+      this.db
+        .prepare(
+          `UPDATE uta_portfolio_configs
+           SET spec_json = ?,
+               credentials_enc = ?,
+               paper_equity_usdt = ?,
+               paper_usdt_cash_usdt = ?,
+               paper_spot_btc_qty = ?,
+               last_evaluated_at = ?,
+               last_rebalance_date_utc = ?,
+               last_4h_bar_ms = ?,
+               last_1d_bar_ms = ?,
+               xs_rebalance_day_counter = ?,
+               last_live_reconcile_at = ?,
+               updated_at = ?
+           WHERE id = 1`
+        )
+        .run(
+          JSON.stringify(validated),
+          nextCreds,
+          nextEquity,
+          nextCash,
+          nextBtc,
+          nextEval,
+          nextRebal,
+          next4h,
+          next1d,
+          nextXsCounter,
+          nextReconcile,
+          now
+        );
+
+      this.lastCorruptSpecLogged = null;
+
+      return {
+        spec: validated,
+        credentialsEnc: nextCreds,
+        paperEquityUsdt: nextEquity,
+        paperUsdtCashUsdt: nextCash,
+        paperSpotBtcQty: nextBtc,
+        lastEvaluatedAt: nextEval,
+        lastRebalanceDateUtc: nextRebal,
+        last4hClosedBarMs: next4h,
+        last1dClosedBarMs: next1d,
+        xsRebalanceDayCounter: nextXsCounter,
+        lastLiveReconcileAt: nextReconcile,
+        updatedAt: now,
+      };
+    });
+
+    try {
+      return saveTx();
+    } catch (err) {
+      if (err instanceof UtaCorruptConfigError) {
+        console.error('[UtaPortfolioRepo]', err.message);
+        try {
+          this.appendLog('ERROR', 'ConfigRepo', err.message);
+        } catch {
+          // Avoid masking UtaCorruptConfigError if audit logging fails
+        }
+      }
+      throw err;
     }
-
-    this.db
-      .prepare(
-        `UPDATE uta_portfolio_configs
-         SET spec_json = ?,
-             credentials_enc = ?,
-             paper_equity_usdt = ?,
-             paper_usdt_cash_usdt = ?,
-             paper_spot_btc_qty = ?,
-             last_evaluated_at = ?,
-             last_rebalance_date_utc = ?,
-             last_4h_bar_ms = ?,
-             last_1d_bar_ms = ?,
-             xs_rebalance_day_counter = ?,
-             last_live_reconcile_at = ?,
-             updated_at = ?
-         WHERE id = 1`
-      )
-      .run(
-        specJsonToPersist,
-        nextCreds,
-        nextEquity,
-        nextCash,
-        nextBtc,
-        nextEval,
-        nextRebal,
-        next4h,
-        next1d,
-        nextXsCounter,
-        nextReconcile,
-        now
-      );
-
-    return {
-      spec: preserveCorruptSpec ? existing.spec : validated,
-      credentialsEnc: nextCreds,
-      paperEquityUsdt: nextEquity,
-      paperUsdtCashUsdt: nextCash,
-      paperSpotBtcQty: nextBtc,
-      lastEvaluatedAt: nextEval,
-      lastRebalanceDateUtc: nextRebal,
-      last4hClosedBarMs: next4h,
-      last1dClosedBarMs: next1d,
-      xsRebalanceDayCounter: nextXsCounter,
-      lastLiveReconcileAt: nextReconcile,
-      updatedAt: now,
-    };
   }
 
   public upsertPrem4hBars(bars: readonly Prem4hBar[]): number {

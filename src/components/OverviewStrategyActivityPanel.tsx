@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Radar, RefreshCw } from 'lucide-react';
 import type {
   AuthStatus,
@@ -156,19 +156,27 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
 
+  const fetchSeqRef = useRef(0);
   const canFetchProtectedUta = !(authStatus?.configured && !authStatus.authenticated);
 
   const fetchActivity = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     setError(null);
     const singleParams = new URLSearchParams();
     singleParams.set('accountId', selectedAccountId || 'ALL');
     singleParams.set('limit', '40');
+
+    if (!canFetchProtectedUta) {
+      setUtaActions([]);
+      setUtaState(null);
+    }
 
     try {
       const singlePromise = fetch(`/api/strategy-actions?${singleParams.toString()}`);
 
       let utaActionsData: UtaActionHistoryResponse | null = null;
       let utaStateData: UtaPortfolioStateResponse | null = null;
+      let clearUtaAuth = !canFetchProtectedUta;
       let utaOk = false;
 
       if (canFetchProtectedUta) {
@@ -178,6 +186,10 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
             onAuthorizedGet<UtaActionHistoryResponse>('/api/uta-portfolio/actions?limit=40'),
             onAuthorizedGet<UtaPortfolioStateResponse>('/api/uta-portfolio/state'),
           ]);
+          if (seq !== fetchSeqRef.current) return;
+          if (actionsRes.needsAuth || stateRes.needsAuth) {
+            clearUtaAuth = true;
+          }
           if (actionsRes.ok && actionsRes.data) {
             utaActionsData = actionsRes.data;
             utaOk = true;
@@ -190,6 +202,7 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
           }
           if (singleRes.ok) {
             const json = (await singleRes.json()) as StrategyActionHistoryResponse;
+            if (seq !== fetchSeqRef.current) return;
             setSingleActions(json.actions ?? []);
           }
         } else {
@@ -198,39 +211,57 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
             fetch('/api/uta-portfolio/actions?limit=40'),
             fetch('/api/uta-portfolio/state'),
           ]);
+          if (seq !== fetchSeqRef.current) return;
+          if (utaActionsRes.status === 401 || utaStateRes.status === 401) {
+            clearUtaAuth = true;
+          }
           if (!singleRes.ok && !utaActionsRes.ok) {
             throw new Error(`Unable to load activity feed (${singleRes.status})`);
           }
           if (singleRes.ok) {
             const json = (await singleRes.json()) as StrategyActionHistoryResponse;
+            if (seq !== fetchSeqRef.current) return;
             setSingleActions(json.actions ?? []);
           }
           if (utaActionsRes.ok) {
             utaActionsData = (await utaActionsRes.json()) as UtaActionHistoryResponse;
+            if (seq !== fetchSeqRef.current) return;
           }
           if (utaStateRes.ok) {
             utaStateData = (await utaStateRes.json()) as UtaPortfolioStateResponse;
+            if (seq !== fetchSeqRef.current) return;
           }
         }
       } else {
         const singleRes = await singlePromise;
+        if (seq !== fetchSeqRef.current) return;
         if (!singleRes.ok) {
           throw new Error(`Unable to load activity feed (${singleRes.status})`);
         }
         const json = (await singleRes.json()) as StrategyActionHistoryResponse;
+        if (seq !== fetchSeqRef.current) return;
         setSingleActions(json.actions ?? []);
       }
 
-      if (utaActionsData) {
-        setUtaActions(utaActionsData.actions ?? []);
-      }
-      if (utaStateData) {
-        setUtaState(utaStateData);
+      if (seq !== fetchSeqRef.current) return;
+      if (clearUtaAuth) {
+        setUtaActions([]);
+        setUtaState(null);
+      } else {
+        if (utaActionsData) {
+          setUtaActions(utaActionsData.actions ?? []);
+        }
+        if (utaStateData) {
+          setUtaState(utaStateData);
+        }
       }
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to fetch recent strategy activity');
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [selectedAccountId, canFetchProtectedUta, onAuthorizedGet]);
 

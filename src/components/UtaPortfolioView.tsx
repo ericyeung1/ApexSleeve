@@ -202,15 +202,6 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     XS_14D: true,
     SPOT_BTC: true,
   });
-  const [draftWeights, setDraftWeights] = useState<Record<UtaSleeveId, number>>({
-    TREND_L: 0.85,
-    FLSH_R2: 0.15,
-    FLSH_Z25: 0.15,
-    IDLS_V3: 0.95,
-    PFADE: 0.35,
-    XS_14D: 0.35,
-    SPOT_BTC: 0.5,
-  });
   const [draftWeightInputs, setDraftWeightInputs] = useState<Record<UtaSleeveId, string>>({
     TREND_L: '0.85',
     FLSH_R2: '0.15',
@@ -278,6 +269,17 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (!flattenConfirmOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !flattening) {
+        setFlattenConfirmOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [flattenConfirmOpen, flattening]);
+
   const authorizedGetJson = useCallback(
     async <T,>(
       url: string,
@@ -317,15 +319,12 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
 
       if (shouldSync('sleeves')) {
         const toggles = {} as Record<UtaSleeveId, boolean>;
-        const weights = {} as Record<UtaSleeveId, number>;
         const weightInputs = {} as Record<UtaSleeveId, string>;
         for (const id of SLEEVE_ORDER) {
           toggles[id] = data.spec.sleeves[id].enabled;
-          weights[id] = data.spec.sleeves[id].weight;
           weightInputs[id] = String(data.spec.sleeves[id].weight);
         }
         setDraftToggles(toggles);
-        setDraftWeights(weights);
         setDraftWeightInputs(weightInputs);
         dirtySectionsRef.current.sleeves = false;
       }
@@ -366,6 +365,13 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
 
   const fetchUtaState = useCallback(async () => {
     if (authStatus?.configured && !authStatus.authenticated) {
+      stateSeqRef.current += 1;
+      stateAbortRef.current?.abort();
+      runSeqRef.current += 1;
+      runAbortRef.current?.abort();
+      hasLoadedInitialRunRef.current = false;
+      setState(null);
+      setSelectedRun(null);
       setNeedsAuth(true);
       setLoading(false);
       return;
@@ -383,6 +389,9 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       );
       if (res.aborted || seq !== stateSeqRef.current) return;
       if (res.needsAuth) {
+        hasLoadedInitialRunRef.current = false;
+        setState(null);
+        setSelectedRun(null);
         setNeedsAuth(true);
         return;
       }
@@ -399,6 +408,13 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
           controller.signal
         );
         if (latestRes.aborted || seq !== stateSeqRef.current) return;
+        if (latestRes.needsAuth) {
+          hasLoadedInitialRunRef.current = false;
+          setState(null);
+          setSelectedRun(null);
+          setNeedsAuth(true);
+          return;
+        }
         if (latestRes.ok && latestRes.data) {
           hasLoadedInitialRunRef.current = true;
           setSelectedRun(latestRes.data);
@@ -493,12 +509,27 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const resolveDraftWeightsForExport = (
+    currentSpec: UtaPortfolioStateResponse['spec']
+  ): Record<UtaSleeveId, number> => {
+    const out = {} as Record<UtaSleeveId, number>;
+    for (const id of SLEEVE_ORDER) {
+      const raw = draftWeightInputs[id].trim();
+      const parsed = raw === '' ? Number.NaN : Number(raw);
+      out[id] =
+        Number.isFinite(parsed) && parsed >= 0 && parsed <= 3
+          ? parsed
+          : currentSpec.sleeves[id].weight;
+    }
+    return out;
+  };
+
   const handleExportStrategyJson = () => {
     if (!state) return;
     try {
       const portable = buildPortableUtaPortfolioExport(state.spec, {
         sleeveToggles: draftToggles,
-        sleeveWeights: draftWeights,
+        sleeveWeights: resolveDraftWeightsForExport(state.spec),
       });
       const filename = formatUtaExportFilename(portable);
       const blob = new Blob([`${JSON.stringify(portable, null, 2)}\n`], {
@@ -614,7 +645,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     try {
       const portable = buildPortableUtaPortfolioExport(state.spec, {
         sleeveToggles: draftToggles,
-        sleeveWeights: draftWeights,
+        sleeveWeights: resolveDraftWeightsForExport(state.spec),
       });
       await navigator.clipboard.writeText(`${JSON.stringify(portable, null, 2)}\n`);
       setCopiedSpec(true);
@@ -776,35 +807,39 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   };
 
   const handleEmergencyFlatten = async () => {
-    setFlattenConfirmOpen(false);
+    if (flattening) return;
     setFlattening(true);
     setStatusNotice(null);
-    const res = await onAuthorizedRequest<UtaFlattenResult>(
-      '/api/uta-portfolio/flatten',
-      'POST',
-      { includeSpotBtc: flattenIncludeSpotBtc }
-    );
-    setFlattening(false);
-    if (res.ok && res.data) {
-      await fetchUtaState();
-      setHistoryRefreshSignal((v) => v + 1);
-      const spotSummary =
-        res.data.spotBtcAction === 'SOLD'
-          ? `Spot BTC collateral SOLD (${res.data.spotBtcQty} BTC)`
-          : res.data.spotBtcAction === 'KEPT'
-            ? `Spot BTC collateral KEPT (${res.data.spotBtcQty} BTC)`
-            : 'no Spot BTC held';
-      setStatusNotice({
-        type: res.data.ok ? 'ok' : 'error',
-        text: res.data.ok
-          ? `Flattened dedicated subaccount "${res.data.subaccountId}": closed ${res.data.closedPositions.length} perp position(s), cancelled orders, ${spotSummary}.`
-          : `Flatten completed with errors (${res.data.errors.join('; ')}) · ${spotSummary}`,
-      });
-    } else if (!res.needsAuth) {
-      setStatusNotice({
-        type: 'error',
-        text: res.error ?? 'Emergency flatten failed',
-      });
+    try {
+      const res = await onAuthorizedRequest<UtaFlattenResult>(
+        '/api/uta-portfolio/flatten',
+        'POST',
+        { includeSpotBtc: flattenIncludeSpotBtc }
+      );
+      if (res.ok && res.data) {
+        await fetchUtaState();
+        setHistoryRefreshSignal((v) => v + 1);
+        const spotSummary =
+          res.data.spotBtcAction === 'SOLD'
+            ? `Spot BTC collateral SOLD (${res.data.spotBtcQty} BTC)`
+            : res.data.spotBtcAction === 'KEPT'
+              ? `Spot BTC collateral KEPT (${res.data.spotBtcQty} BTC)`
+              : 'no Spot BTC held';
+        setStatusNotice({
+          type: res.data.ok ? 'ok' : 'error',
+          text: res.data.ok
+            ? `Flattened dedicated subaccount "${res.data.subaccountId}": closed ${res.data.closedPositions.length} perp position(s), cancelled orders, ${spotSummary}.`
+            : `Flatten completed with errors (${res.data.errors.join('; ')}) · ${spotSummary}`,
+        });
+      } else if (!res.needsAuth) {
+        setStatusNotice({
+          type: 'error',
+          text: res.error ?? 'Emergency flatten failed',
+        });
+      }
+    } finally {
+      setFlattening(false);
+      setFlattenConfirmOpen(false);
     }
   };
 
@@ -851,6 +886,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       );
       if (res.aborted || seq !== runSeqRef.current) return;
       if (res.needsAuth) {
+        hasLoadedInitialRunRef.current = false;
+        setState(null);
+        setSelectedRun(null);
+        setNeedsAuth(true);
         onOpenAuth?.();
         return;
       }
@@ -861,6 +900,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
         });
         return;
       }
+      hasLoadedInitialRunRef.current = true;
       setSelectedRun(res.data);
     } catch (err) {
       if (seq !== runSeqRef.current) return;
@@ -1189,7 +1229,6 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
             {SLEEVE_ORDER.map((id) => {
               const sleeve = spec.sleeves[id];
               const enabled = draftToggles[id];
-              const weight = draftWeights[id];
               const hasCriticalWarning = sleeve.warnings.some((w) => w.severity === 'CRITICAL');
 
               return (
@@ -1274,13 +1313,6 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                               ...prev,
                               [id]: raw,
                             }));
-                            const val = parseFloat(raw);
-                            if (raw.trim() !== '' && Number.isFinite(val)) {
-                              setDraftWeights((prev) => ({
-                                ...prev,
-                                [id]: val,
-                              }));
-                            }
                           }}
                           className="w-24 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary focus:border-accent-primary focus:outline-none min-h-[36px]"
                         />
@@ -2090,6 +2122,11 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
           aria-modal="true"
           aria-labelledby="uta-flatten-confirm-title"
           data-testid="uta-flatten-confirm-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !flattening) {
+              setFlattenConfirmOpen(false);
+            }
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
         >
           <div className="w-full max-w-md rounded-lg border border-semantic-red/60 bg-surface-elevated p-5 shadow-xl space-y-4">
@@ -2134,8 +2171,9 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
+                disabled={flattening}
                 onClick={() => setFlattenConfirmOpen(false)}
-                className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[36px]"
+                className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[36px]"
               >
                 Cancel
               </button>

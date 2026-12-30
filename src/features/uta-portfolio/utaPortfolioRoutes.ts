@@ -11,6 +11,7 @@ import {
   type UtaLabRunDetail,
 } from '../../../shared/schemas/utaPortfolioSpec';
 import type { AuthService } from '../../middleware/auth';
+import { UtaCorruptConfigError } from './utaPortfolioRepo';
 import { UtaProtectedAccountError, type UtaPortfolioService } from './utaPortfolioService';
 
 const RUN_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
@@ -204,6 +205,10 @@ export function createUtaPortfolioRoutes({
     try {
       res.status(200).json(utaService.updateConfig(parsed.data));
     } catch (err) {
+      if (err instanceof UtaCorruptConfigError) {
+        res.status(409).json({ error: err.message, code: err.code });
+        return;
+      }
       sendError(res, 400, err, 'Failed to update UTA portfolio config');
     }
   });
@@ -254,6 +259,10 @@ export function createUtaPortfolioRoutes({
     try {
       res.status(200).json(utaService.runPaperEvaluationSnapshot());
     } catch (err) {
+      if (err instanceof UtaCorruptConfigError) {
+        res.status(409).json({ error: err.message, code: err.code });
+        return;
+      }
       sendError(res, 400, err, 'Failed to evaluate UTA paper snapshot');
     }
   });

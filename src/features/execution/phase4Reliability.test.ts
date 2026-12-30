@@ -606,3 +606,171 @@ test('Phase 4.5: PortfolioService emits unique decrementing negative fallback ID
     db.close();
   }
 });
+
+test('Cleanup: Post-Only fallback requires exact orderLinkId match and handlePrivateExecution recomputes weighted avgFillPrice on split fills', async () => {
+  // Part 1: Unrelated order in realtimeOrders[0] with different orderLinkId must NOT block Market fallback
+  {
+    const db = openDatabase(':memory:');
+    try {
+      const execRepo = new ExecutionRepository(db, 'acct-po-exact', 'PO Exact');
+      const sleeve = makeSleeve();
+      execRepo.replaceSleeves([sleeve]);
+
+      const placeOrderCalls: Array<{ orderType: string }> = [];
+      const bybitStub = {
+        hasCredentials: () => true,
+        ensureMarginModeAndLeverage: async () => {},
+        placeOrder: async (req: { orderType: string; orderLinkId?: string }) => {
+          placeOrderCalls.push({ orderType: req.orderType });
+          if (req.orderType === 'Limit') {
+            throw new Error('EC_PostOnlyWillTakeLiquidity');
+          }
+          return { orderId: 'bybit-mkt-exact-1', orderLinkId: req.orderLinkId ?? '' };
+        },
+        fetchRealtimeOrders: async (): Promise<BybitRealtimeOrder[]> => [
+          {
+            orderId: 'unrelated-order-999',
+            orderLinkId: 'some-other-link-id',
+            symbol: 'ETHUSDT',
+            side: 'Buy',
+            orderStatus: 'Filled',
+            qty: 1,
+            cumExecQty: 1,
+            leavesQty: 0,
+            avgPrice: 3000,
+            price: 3000,
+            stopOrderType: '',
+            triggerPrice: null,
+            reduceOnly: false,
+          },
+        ],
+      };
+
+      const config = makeLiveConfig({
+        mode: 'DEMO',
+        orderMode: 'POST_ONLY_LIMIT',
+        postOnlyFallback: 'MARKET',
+      });
+      const service = new ExecutionService(
+        execRepo,
+        makeMarketDataStub(3000) as never,
+        bybitStub as never,
+        new AlertService(() => '', '', '', () => {}),
+        () => config,
+        () => 10000,
+        () => {}
+      );
+
+      const pos = await service.openSleevePosition({
+        sleeve,
+        side: 'LONG',
+        entryPrice: 3000,
+        atr14: 60,
+        timestamp: 1700005000000,
+      });
+
+      assert.equal(placeOrderCalls.length, 2, 'Unrelated realtimeOrders[0] must not suppress Market fallback');
+      assert.equal(pos?.exchangeOrderId, 'bybit-mkt-exact-1');
+      service.shutdown();
+    } finally {
+      db.close();
+    }
+  }
+
+  // Part 2: Additional split fills on an already-finalized order recompute weighted avgFillPrice
+  {
+    const db = openDatabase(':memory:');
+    try {
+      const execRepo = new ExecutionRepository(db, 'acct-split-avg', 'Split Avg');
+      const sleeve = makeSleeve();
+      execRepo.replaceSleeves([sleeve]);
+
+      const config = makeLiveConfig({ mode: 'DEMO', orderMode: 'MARKET' });
+      const service = new ExecutionService(
+        execRepo,
+        makeMarketDataStub(3000) as never,
+        { hasCredentials: () => true } as never,
+        new AlertService(() => '', '', '', () => {}),
+        () => config,
+        () => 10000,
+        () => {}
+      );
+
+      const finalize = (
+        service as unknown as {
+          finalizeFilledPosition: (params: Record<string, unknown>) => unknown;
+        }
+      ).finalizeFilledPosition.bind(service);
+
+      finalize({
+        orderId: 'ord-split-1',
+        exchangeOrderId: 'ex-split-1',
+        orderLinkId: 'lnk-split-1',
+        sleeve,
+        side: 'LONG',
+        qty: 1.0,
+        fillPrice: 3000,
+        benchmarkPrice: 3000,
+        stopLoss: 2900,
+        takeProfit: 3200,
+        trailingStopPrice: null,
+        slDistance: 100,
+        effectiveLeverage: 2,
+        orderType: 'MARKET',
+        isMaker: false,
+        reduceOnly: false,
+        timestamp: 1700006000000,
+        isReplay: false,
+      });
+
+      // Split 1: 0.4 @ 3010 (replaces synthetic fill)
+      await service.handlePrivateExecution({
+        execId: 'exec-split-a',
+        orderId: 'ex-split-1',
+        orderLinkId: 'lnk-split-1',
+        symbol: 'ETHUSDT',
+        side: 'Buy',
+        execType: 'Trade',
+        execQty: 0.4,
+        execPrice: 3010,
+        execFee: 0.6,
+        feeRate: 0.0005,
+        isMaker: false,
+        stopOrderType: '',
+        closedSize: 0,
+        execTime: 1700006001000,
+      });
+
+      // Split 2: 0.6 @ 3020 => weighted avg = (0.4 * 3010 + 0.6 * 3020) / 1.0 = 3016
+      await service.handlePrivateExecution({
+        execId: 'exec-split-b',
+        orderId: 'ex-split-1',
+        orderLinkId: 'lnk-split-1',
+        symbol: 'ETHUSDT',
+        side: 'Buy',
+        execType: 'Trade',
+        execQty: 0.6,
+        execPrice: 3020,
+        execFee: 0.9,
+        feeRate: 0.0005,
+        isMaker: false,
+        stopOrderType: '',
+        closedSize: 0,
+        execTime: 1700006002000,
+      });
+
+      const order = execRepo.getOrderById('ord-split-1');
+      assert.ok(order);
+      assert.ok(
+        Math.abs((order.avgFillPrice ?? 0) - 3016) < 1e-6,
+        `Expected weighted avgFillPrice 3016, got ${order.avgFillPrice}`
+      );
+      const summary = execRepo.getOrderFillSummary('ord-split-1');
+      assert.equal(summary.count, 2);
+      assert.ok(Math.abs(summary.totalQty - 1.0) < 1e-6);
+      service.shutdown();
+    } finally {
+      db.close();
+    }
+  }
+});

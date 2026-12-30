@@ -248,8 +248,8 @@ export default function App() {
   );
 
   const handleUtaAuthorizedGet = useCallback(
-    <T,>(url: string) => socket.authorizedRequest<T>(url, 'GET' as never),
-    [socket]
+    <T,>(url: string) => socket.authorizedRequest<T>(url, 'GET'),
+    [socket.authorizedRequest]
   );
 
   const handleSendDigest = useCallback(

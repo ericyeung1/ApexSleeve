@@ -47,7 +47,12 @@ import {
   buildDeterministicUtaDataset,
   runIsolatedUtaPortfolioBacktest,
 } from './utaPortfolioLabRunner';
-import { UtaPortfolioRepository, type Prem4hBar } from './utaPortfolioRepo';
+import { loadRealBybitUtaDataset, ONE_DAY_MS } from './bybitHistoryLoader';
+import {
+  UtaCorruptConfigError,
+  UtaPortfolioRepository,
+  type Prem4hBar,
+} from './utaPortfolioRepo';
 import { ExecutionRepository } from '../execution/executionRepository';
 import type { MarketDataService } from '../market-data/marketDataService';
 import { PortfolioRepository } from '../portfolio/portfolioRepository';
@@ -3781,8 +3786,8 @@ test('UpdateUtaConfigPatchSchema partialRecord + weight cap, LIKE wildcard escap
   });
   assert.equal(partialOk.success, true, 'Partial sleeveToggles & sleeveWeights patch must pass Zod v4');
 
-  // B. Enabled weights sum > 10.0 rejected
-  const overCap = UpdateUtaConfigPatchSchema.safeParse({
+  // B. Enabled weights sum > 10.0 rejected ONLY when all 7 sleeves are present in patch
+  const partialOverCapDeferred = UpdateUtaConfigPatchSchema.safeParse({
     sleeveWeights: {
       TREND_L: 3.0,
       FLSH_R2: 3.0,
@@ -3790,16 +3795,53 @@ test('UpdateUtaConfigPatchSchema partialRecord + weight cap, LIKE wildcard escap
       IDLS_V3: 2.0,
     },
   });
-  assert.equal(overCap.success, false, 'Sum of enabled sleeve weights > 10.0 must be rejected');
+  assert.equal(
+    partialOverCapDeferred.success,
+    true,
+    'Partial sleeveWeights patch without all 7 sleeves defers enabled-sum cap to merged spec check'
+  );
 
-  // Disabling the sleeve that pushes over 10.0 allows the patch
-  const disabledWithinCap = UpdateUtaConfigPatchSchema.safeParse({
-    sleeveToggles: { IDLS_V3: false },
+  const fullOverCap = UpdateUtaConfigPatchSchema.safeParse({
+    sleeveToggles: {
+      TREND_L: true,
+      FLSH_R2: true,
+      FLSH_Z25: true,
+      IDLS_V3: true,
+      PFADE: true,
+      XS_14D: true,
+      SPOT_BTC: true,
+    },
     sleeveWeights: {
       TREND_L: 3.0,
       FLSH_R2: 3.0,
       FLSH_Z25: 3.0,
       IDLS_V3: 2.0,
+      PFADE: 0.35,
+      XS_14D: 0.35,
+      SPOT_BTC: 0.5,
+    },
+  });
+  assert.equal(fullOverCap.success, false, 'Full 7-sleeve patch with enabled weights > 10.0 must be rejected');
+
+  // Disabling the sleeves that push over 10.0 allows the full 7-sleeve patch
+  const disabledWithinCap = UpdateUtaConfigPatchSchema.safeParse({
+    sleeveToggles: {
+      TREND_L: true,
+      FLSH_R2: true,
+      FLSH_Z25: true,
+      IDLS_V3: false,
+      PFADE: false,
+      XS_14D: false,
+      SPOT_BTC: true,
+    },
+    sleeveWeights: {
+      TREND_L: 3.0,
+      FLSH_R2: 3.0,
+      FLSH_Z25: 3.0,
+      IDLS_V3: 2.0,
+      PFADE: 0.35,
+      XS_14D: 0.35,
+      SPOT_BTC: 0.5,
     },
   });
   assert.equal(disabledWithinCap.success, true);
@@ -3839,7 +3881,7 @@ test('UpdateUtaConfigPatchSchema partialRecord + weight cap, LIKE wildcard escap
   assert.equal(zeroLimit.total, 2);
   assert.equal(zeroLimit.actions.length, 0);
 
-  // D. Corrupt spec_json does not crash and does not silently overwrite subaccount metadata on unrelated patches
+  // D. Corrupt spec_json does not crash on read and throws UtaCorruptConfigError in saveConfig without overwriting
   repo.getOrCreateConfig();
   const corruptIncompatibleJson = JSON.stringify({
     schemaVersion: 'broken.v0',
@@ -3864,9 +3906,13 @@ test('UpdateUtaConfigPatchSchema partialRecord + weight cap, LIKE wildcard escap
     'Valid subaccount metadata must be preserved when outer spec_json is incompatible'
   );
 
-  // Unrelated patch (no credentialsEnc update) must NOT silently overwrite corrupt spec_json in SQLite
+  // Unrelated patch (no credentialsEnc update) must throw UtaCorruptConfigError and preserve corrupt spec_json
   const blankSpec = createDefaultUtaPortfolioSpec();
-  repo.saveConfig(blankSpec, { lastEvaluatedAt: Date.now() });
+  assert.throws(
+    () => repo.saveConfig(blankSpec, { lastEvaluatedAt: Date.now() }),
+    (err: unknown) => err instanceof UtaCorruptConfigError && err.code === 'UTA_CORRUPT_CONFIG',
+    'saveConfig must throw UtaCorruptConfigError on corrupt/incompatible spec_json'
+  );
   const rawAfter = db
     .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
     .get() as { spec_json: string };
@@ -3876,17 +3922,273 @@ test('UpdateUtaConfigPatchSchema partialRecord + weight cap, LIKE wildcard escap
     'Unrelated saveConfig patch must not silently clobber corrupt/incompatible spec_json'
   );
 
-  // Syntactically invalid JSON also does not crash
+  // Syntactically invalid JSON also does not crash on read and throws UtaCorruptConfigError on saveConfig
   db.prepare('UPDATE uta_portfolio_configs SET spec_json = ? WHERE id = 1').run('{not valid json');
   const syntaxFallback = repo.getOrCreateConfig();
   assert.equal(syntaxFallback.spec.enabled, false);
-  repo.saveConfig(blankSpec, { paperEquityUsdt: 9999 });
+  assert.throws(
+    () => repo.saveConfig(blankSpec, { paperEquityUsdt: 9999 }),
+    (err: unknown) => err instanceof UtaCorruptConfigError
+  );
   const rawSyntaxAfter = db
     .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
     .get() as { spec_json: string };
   assert.equal(rawSyntaxAfter.spec_json, '{not valid json');
 
   db.close();
+});
+
+test('BybitClient.ensureMarginModeAndLeverage handles retCode 100028: benign on DEMO & PORTFOLIO_MARGIN, logged & rethrown otherwise', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // Case 1: DEMO ignores 100028 with a clear log and proceeds to set-leverage
+    const demoLogs: Array<{ level: string; message: string }> = [];
+    const demoPaths: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      demoPaths.push(url.pathname);
+      if (url.pathname.includes('/v5/position/switch-isolated')) {
+        return new Response(
+          JSON.stringify({ retCode: 100028, retMsg: 'Unified account is forbidden', result: {} }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const demoClient = new BybitV5Client('DEMO', 'K', 'S', 5000, {
+      onTicker: () => undefined,
+      onKline: () => undefined,
+      onWsHealthChange: () => undefined,
+      onLog: (level, _c, message) => demoLogs.push({ level, message }),
+    });
+    await demoClient.ensureMarginModeAndLeverage('BTCUSDT', 5, 'CROSS');
+    assert.ok(demoPaths.includes('/v5/position/set-leverage'));
+    assert.ok(demoLogs.some((l) => l.message.includes('100028') && l.message.includes('DEMO')));
+
+    // Case 2: MAINNET with confirmed PORTFOLIO_MARGIN ignores 100028 and proceeds to set-leverage
+    const pmLogs: Array<{ level: string; message: string }> = [];
+    const pmPaths: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      pmPaths.push(url.pathname);
+      if (url.pathname.includes('/v5/position/switch-isolated')) {
+        return new Response(
+          JSON.stringify({ retCode: 100028, retMsg: 'Unified account is forbidden', result: {} }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.pathname.includes('/v5/account/info')) {
+        return new Response(
+          JSON.stringify({ retCode: 0, retMsg: 'OK', result: { marginMode: 'PORTFOLIO_MARGIN' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const pmClient = new BybitV5Client('MAINNET', 'K', 'S', 5000, {
+      onTicker: () => undefined,
+      onKline: () => undefined,
+      onWsHealthChange: () => undefined,
+      onLog: (level, _c, message) => pmLogs.push({ level, message }),
+    });
+    await pmClient.ensureMarginModeAndLeverage('ETHUSDT', 5, 'CROSS');
+    assert.ok(pmPaths.includes('/v5/account/info'));
+    assert.ok(pmPaths.includes('/v5/position/set-leverage'));
+    assert.ok(pmLogs.some((l) => l.message.includes('PORTFOLIO_MARGIN')));
+
+    // Case 3: MAINNET with REGULAR_MARGIN (not Portfolio Margin) logs ERROR clearly and rethrows 100028
+    const regLogs: Array<{ level: string; message: string }> = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      if (url.pathname.includes('/v5/position/switch-isolated')) {
+        return new Response(
+          JSON.stringify({ retCode: 100028, retMsg: 'Unified account is forbidden', result: {} }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.pathname.includes('/v5/account/info')) {
+        return new Response(
+          JSON.stringify({ retCode: 0, retMsg: 'OK', result: { marginMode: 'REGULAR_MARGIN' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const regClient = new BybitV5Client('MAINNET', 'K', 'S', 5000, {
+      onTicker: () => undefined,
+      onKline: () => undefined,
+      onWsHealthChange: () => undefined,
+      onLog: (level, _c, message) => regLogs.push({ level, message }),
+    });
+    await assert.rejects(
+      () => regClient.ensureMarginModeAndLeverage('SOLUSDT', 10, 'ISOLATED'),
+      /100028|Unified account is forbidden/i
+    );
+    assert.ok(
+      regLogs.some((l) => l.level === 'ERROR' && l.message.includes('100028') && l.message.includes('REGULAR_MARGIN'))
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('loadRealBybitUtaDataset backfills prem_4h when earliestCachedOpen > earliestBtc4hOpen', async () => {
+  const nowDayOpen = Math.floor(Date.now() / ONE_DAY_MS) * ONE_DAY_MS;
+  const totalDays = 40;
+  const startDayOpen = nowDayOpen - totalDays * ONE_DAY_MS;
+  const btc1dRows: string[][] = [];
+  const btc4hRows: string[][] = [];
+  for (let d = 0; d < totalDays; d += 1) {
+    const dayOpen = startDayOpen + d * ONE_DAY_MS;
+    btc1dRows.push([String(dayOpen), '50000', '51000', '49500', '50500', '100', '5050000']);
+    for (let s = 0; s < 6; s += 1) {
+      const open4h = dayOpen + s * FOUR_HOURS_MS;
+      btc4hRows.push([String(open4h), '50000', '50500', '49800', '50200', '20', '1004000']);
+    }
+  }
+  const latest4hOpen = startDayOpen + (totalDays - 1) * ONE_DAY_MS + 5 * FOUR_HOURS_MS;
+
+  const premFetchedSymbols: string[] = [];
+  const premStub = {
+    getCachedPrem4h: (sym: string): Prem4hBar[] => {
+      if (premFetchedSymbols.includes(sym)) {
+        return [
+          {
+            symbol: sym,
+            openTime: startDayOpen,
+            closeTime: startDayOpen + FOUR_HOURS_MS - 1,
+            open: 0.0001,
+            high: 0.0002,
+            low: -0.0001,
+            close: 0.0001,
+          },
+          {
+            symbol: sym,
+            openTime: latest4hOpen,
+            closeTime: latest4hOpen + FOUR_HOURS_MS - 1,
+            open: 0.0001,
+            high: 0.0002,
+            low: -0.0001,
+            close: 0.0001,
+          },
+        ];
+      }
+      // Cached bars reach latestBtc4hOpen, but start LATER than earliestBtc4hOpen
+      return [
+        {
+          symbol: sym,
+          openTime: latest4hOpen - FOUR_HOURS_MS,
+          closeTime: latest4hOpen - 1,
+          open: 0.0001,
+          high: 0.0002,
+          low: -0.0001,
+          close: 0.0001,
+        },
+        {
+          symbol: sym,
+          openTime: latest4hOpen,
+          closeTime: latest4hOpen + FOUR_HOURS_MS - 1,
+          open: 0.0001,
+          high: 0.0002,
+          low: -0.0001,
+          close: 0.0001,
+        },
+      ];
+    },
+    fetchPrem4hForSymbol: async (sym: string) => {
+      premFetchedSymbols.push(sym);
+      return [];
+    },
+  };
+
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    );
+    if (url.pathname.includes('/v5/market/tickers')) {
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: { list: [] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.pathname.includes('/v5/market/kline')) {
+      const interval = url.searchParams.get('interval');
+      const end = Number(url.searchParams.get('end') ?? Date.now());
+      const rows = (interval === 'D' ? btc1dRows : btc4hRows).filter((r) => Number(r[0]) <= end);
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: { list: [...rows].reverse() },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const res = await loadRealBybitUtaDataset({
+    publicBybitClient: { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    premData: premStub as unknown as PremDataService,
+    days: 30,
+    symbols: ['BTCUSDT', 'ETHUSDT'],
+    refreshPrem4h: false,
+    fetchImpl: mockFetch,
+    minRequestIntervalMs: 0,
+  });
+
+  assert.ok(premFetchedSymbols.includes('BTCUSDT'), 'Must backfill BTCUSDT prem_4h when earliestCachedOpen > earliestBtc4hOpen');
+  assert.ok(premFetchedSymbols.includes('ETHUSDT'), 'Must backfill ETHUSDT prem_4h when earliestCachedOpen > earliestBtc4hOpen');
+  assert.equal(res.premBarsUsed, 4);
+});
+
+test('Lab runner priceAtDayOpen falls back to prevClose when open is 0 on a missing/zero-padded bar', () => {
+  const spec = createDefaultUtaPortfolioSpec();
+  // Enable only SPOT_BTC so BTC equity depends cleanly on priceAtDayOpen('BTCUSDT')
+  for (const id of Object.keys(spec.sleeves) as Array<keyof typeof spec.sleeves>) {
+    spec.sleeves[id].enabled = id === 'SPOT_BTC';
+  }
+  const dataset = buildDeterministicUtaDataset(40, 42);
+  // Zero out one mid-sim day's BTC open to simulate a corrupted/missing bar open=0
+  const targetIdx = dataset.timestamps1d.length - 5;
+  dataset.bars1dBySymbol.BTCUSDT[targetIdx] = {
+    ...dataset.bars1dBySymbol.BTCUSDT[targetIdx],
+    open: 0,
+  };
+
+  const run = runIsolatedUtaPortfolioBacktest({
+    spec,
+    dataset,
+    initialEquityUsdt: 10000,
+    days: 30,
+  });
+  assert.equal(run.metrics.bankrupt, false, 'Zero-open bar must fall back to prevClose and not trigger false bankruptcy');
+  assert.ok(run.metrics.finalEquityUsdt > 1000, 'Final equity should remain valid after zero-open bar fallback');
 });
 
 

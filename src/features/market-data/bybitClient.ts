@@ -343,6 +343,8 @@ export class BybitV5Client {
   private privateListeners: BybitPrivateListeners = {};
   private publicSubscribedSymbols = new Set<TradingSymbol>();
   private spotInstrumentCache = new Map<string, BybitSpotInstrumentInfo>();
+  private cachedAccountMarginMode: { mode: BybitAccountMarginMode | null; fetchedAt: number } | null =
+    null;
 
   private apiKey: string;
   private apiSecret: string;
@@ -367,6 +369,7 @@ export class BybitV5Client {
 
   public setMode(mode: TradingMode): void {
     this.mode = mode;
+    this.cachedAccountMarginMode = null;
   }
 
   public hasCredentials(): boolean {
@@ -383,6 +386,7 @@ export class BybitV5Client {
     this.apiKey = apiKey;
     this.apiSecret = apiSecret;
     this.recvWindow = recvWindow;
+    this.cachedAccountMarginMode = null;
   }
 
   public disconnectPrivateWs(): void {
@@ -880,6 +884,29 @@ export class BybitV5Client {
     };
   }
 
+  private async fetchAccountMarginMode(): Promise<BybitAccountMarginMode | null> {
+    const now = Date.now();
+    if (this.cachedAccountMarginMode && now - this.cachedAccountMarginMode.fetchedAt < 5 * 60_000) {
+      return this.cachedAccountMarginMode.mode;
+    }
+    try {
+      const info = await this.privateRequest<{ marginMode?: string }>(
+        'GET',
+        '/v5/account/info',
+        {}
+      );
+      const raw = String(info?.marginMode ?? '').trim().toUpperCase();
+      const mode: BybitAccountMarginMode | null =
+        raw === 'PORTFOLIO_MARGIN' || raw === 'REGULAR_MARGIN' || raw === 'ISOLATED_MARGIN'
+          ? raw
+          : null;
+      this.cachedAccountMarginMode = { mode, fetchedAt: now };
+      return mode;
+    } catch {
+      return null;
+    }
+  }
+
   public async ensureMarginModeAndLeverage(
     symbol: TradingSymbol,
     leverage: number,
@@ -898,7 +925,31 @@ export class BybitV5Client {
     } catch (err) {
       const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
       const msg = err instanceof Error ? err.message : String(err ?? '');
-      if (
+      if (retCode === 100028) {
+        if (this.mode === 'DEMO') {
+          this.callbacks.onLog(
+            'WARN',
+            'BybitClient',
+            `[${symbol}] switch-isolated returned 100028 ("Unified account is forbidden") in DEMO mode; ignoring as benign for Demo UTA and proceeding with set-leverage`
+          );
+        } else {
+          const accountMarginMode = await this.fetchAccountMarginMode();
+          if (accountMarginMode === 'PORTFOLIO_MARGIN') {
+            this.callbacks.onLog(
+              'INFO',
+              'BybitClient',
+              `[${symbol}] switch-isolated returned 100028 on confirmed PORTFOLIO_MARGIN UTA account; ignoring as benign and proceeding with set-leverage`
+            );
+          } else {
+            this.callbacks.onLog(
+              'ERROR',
+              'BybitClient',
+              `[${symbol}] switch-isolated rejected with retCode 100028 ("Unified account is forbidden"; requested=${marginMode}, accountMarginMode=${accountMarginMode ?? 'UNKNOWN'}). UTA linear margin mode is managed at account level via /v5/account/set-margin-mode; refusing to silently ignore.`
+            );
+            throw err;
+          }
+        }
+      } else if (
         !isBybitAlreadySetError(retCode, msg) &&
         !isBybitDemoBenignSettingError(this.mode, retCode, msg)
       ) {
@@ -963,6 +1014,7 @@ export class BybitV5Client {
         };
       }
 
+      this.cachedAccountMarginMode = { mode: setMarginMode, fetchedAt: Date.now() };
       return {
         ok: true,
         changed: true,

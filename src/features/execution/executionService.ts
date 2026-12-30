@@ -1297,8 +1297,7 @@ export class ExecutionService {
               symbol: sleeve.symbol,
               orderLinkId,
             });
-            const existing =
-              realtimeOrders.find((o) => o.orderLinkId === orderLinkId) ?? realtimeOrders[0];
+            const existing = realtimeOrders.find((o) => o.orderLinkId === orderLinkId);
             if (!existing) {
               confirmedSafeForMarketFallback = true;
             } else {
@@ -2642,6 +2641,7 @@ export class ExecutionService {
     const existingFillSummary = this.execRepo.getOrderFillSummary(order.id);
 
     if (wasAlreadyFinalized) {
+      let recordedSplit = false;
       if (existingFillSummary.syntheticCount > 0) {
         // Replace synthetic fill (exec_id=NULL) created during live Market/privateOrder finalize
         // with the authoritative exchange execution carrying execId & actual fee/price.
@@ -2664,17 +2664,13 @@ export class ExecutionService {
           chaseAttempts: order.chaseAttempts,
           filledAt: ev.execTime,
         });
-        this.execRepo.updateOrderState(order.id, {
-          avgFillPrice: ev.execPrice,
-          slippageBps: fillSlip.slippageBps,
-          slippageUsdt: fillSlip.slippageUsdt,
-        });
+        recordedSplit = true;
       } else if (
         ev.execId &&
         existingFillSummary.totalQty < order.qty - inst.qtyStep * 0.5
       ) {
         // Additional partial execution split for an already-finalized order
-        this.execRepo.recordFill({
+        recordedSplit = this.execRepo.recordFill({
           id: crypto.randomUUID(),
           execId: ev.execId,
           orderId: order.id,
@@ -2691,6 +2687,24 @@ export class ExecutionService {
           algoType: order.orderType,
           chaseAttempts: order.chaseAttempts,
           filledAt: ev.execTime,
+        });
+      }
+      if (recordedSplit) {
+        const updatedSummary = this.execRepo.getOrderFillSummary(order.id);
+        const weightedAvgFillPrice =
+          updatedSummary.totalQty > 0
+            ? updatedSummary.totalNotional / updatedSummary.totalQty
+            : ev.execPrice;
+        const aggSlip = computeSlippageMetrics({
+          side: order.side,
+          benchmarkPrice,
+          fillPrice: weightedAvgFillPrice,
+          qty: updatedSummary.totalQty > 0 ? updatedSummary.totalQty : order.filledQty,
+        });
+        this.execRepo.updateOrderState(order.id, {
+          avgFillPrice: weightedAvgFillPrice,
+          slippageBps: aggSlip.slippageBps,
+          slippageUsdt: aggSlip.slippageUsdt,
         });
       }
       this.onStateChanged?.();

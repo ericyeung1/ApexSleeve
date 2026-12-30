@@ -226,12 +226,13 @@ export function useTradingSocket() {
   const authorizedRequest = useCallback(
     async <T,>(
       url: string,
-      method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+      method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
       body?: Record<string, unknown>
     ): Promise<MutationResult<T>> => {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
+      const headers: Record<string, string> = {};
+      if (method !== 'GET') {
+        headers['Content-Type'] = 'application/json';
+      }
       if (authTokenRef.current) {
         headers.Authorization = `Bearer ${authTokenRef.current}`;
       }
@@ -240,7 +241,7 @@ export function useTradingSocket() {
         const res = await fetch(url, {
           method,
           headers,
-          body: body ? JSON.stringify(body) : undefined,
+          body: method !== 'GET' && body ? JSON.stringify(body) : undefined,
         });
         const data = (await res.json()) as {
           error?: string;

@@ -672,22 +672,25 @@ export class ExecutionRepository {
   public getOrderFillSummary(orderId: string): {
     count: number;
     totalQty: number;
+    totalNotional: number;
     syntheticCount: number;
   } {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) as cnt,
                 COALESCE(SUM(qty), 0) as total_qty,
+                COALESCE(SUM(qty * fill_price), 0) as total_notional,
                 COALESCE(SUM(CASE WHEN exec_id IS NULL THEN 1 ELSE 0 END), 0) as synth_cnt
          FROM fills
          WHERE account_id = ? AND order_id = ?`
       )
       .get(this.accountId, orderId) as
-      | { cnt: number; total_qty: number; synth_cnt: number }
+      | { cnt: number; total_qty: number; total_notional: number; synth_cnt: number }
       | undefined;
     return {
       count: Number(row?.cnt ?? 0),
       totalQty: Number(row?.total_qty ?? 0),
+      totalNotional: Number(row?.total_notional ?? 0),
       syntheticCount: Number(row?.synth_cnt ?? 0),
     };
   }
