@@ -884,15 +884,64 @@ export class AccountManager {
   }
 
   public getTickerUpdatePayload(accountId?: string) {
-    const state = this.getDashboardState(accountId);
+    const summaries = this.getAccountSummaries();
+    const target =
+      !accountId || accountId === CONSOLIDATED_ACCOUNT_ID
+        ? CONSOLIDATED_ACCOUNT_ID
+        : this.runtimes.has(accountId)
+          ? accountId
+          : CONSOLIDATED_ACCOUNT_ID;
+
+    if (target !== CONSOLIDATED_ACCOUNT_ID) {
+      const rt = this.getRuntime(target);
+      const positions = rt.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+      return {
+        selectedAccountId: rt.record.id,
+        accounts: summaries,
+        tickers: this.marketData.getTickers(),
+        orderbooks: this.marketData.getOrderbooks(),
+        positions,
+        kpis: rt.portfolioService.computeKpis(),
+        wsHealth: this.getScopedWsHealth(rt),
+        serverTime: Date.now(),
+      };
+    }
+
+    const runtimes = this.getAllRuntimes();
+    const allPositions: Position[] = runtimes
+      .flatMap((rt) => rt.execRepo.getPositions((sym) => this.marketData.getPrice(sym)))
+      .sort((a, b) => b.openedAt - a.openedAt);
+    const allTrades: TradeRecord[] = runtimes
+      .flatMap((rt) => rt.execRepo.getTrades({ limit: 400 }))
+      .sort((a, b) => b.closedAt - a.closedAt);
+    const mergedHistory = mergeEquityHistories(
+      runtimes.map((rt) => rt.portfolioRepo.getEquityHistory(200)),
+      200
+    );
+
+    const nowMs = Date.now();
+    const activeTimeframes = runtimes.map((rt) => rt.portfolioService.getPrimaryTimeframe());
+    const nextCandleCloseMs =
+      activeTimeframes.length > 0
+        ? Math.min(...activeTimeframes.map((tf) => getNextCloseMsForTimeframe(nowMs, tf)))
+        : getNextCloseMsForTimeframe(nowMs, '4H');
+
+    const kpis = computeConsolidatedKpis({
+      summaries,
+      allPositions,
+      allTrades,
+      mergedHistory,
+      nextCandleCloseMs,
+    });
+
     return {
-      selectedAccountId: state.selectedAccountId,
-      accounts: state.accounts,
-      tickers: state.tickers,
-      orderbooks: state.orderbooks,
-      positions: state.positions,
-      kpis: state.kpis,
-      wsHealth: state.wsHealth,
+      selectedAccountId: CONSOLIDATED_ACCOUNT_ID,
+      accounts: summaries,
+      tickers: this.marketData.getTickers(),
+      orderbooks: this.marketData.getOrderbooks(),
+      positions: allPositions,
+      kpis,
+      wsHealth: this.getScopedWsHealth(null),
       serverTime: Date.now(),
     };
   }
