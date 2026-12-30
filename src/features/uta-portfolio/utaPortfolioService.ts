@@ -50,6 +50,7 @@ import {
   alignPrem4hSeries,
   alignTo4hUtcOpen,
   computeCausalPremStats,
+  FOUR_HOURS_MS,
   PremDataService,
 } from './premDataService';
 import {
@@ -372,6 +373,8 @@ export class UtaPortfolioService {
   private liveOneWayInitialized = false;
   private schedulerTimer: NodeJS.Timeout | null = null;
   private isSchedulerTickRunning = false;
+  private readonly live4hBarCache = new Map<string, { current4hOpenMs: number; bars: UtaBar[] }>();
+  private readonly liveWarmupWarned4hOpen = new Map<string, number>();
 
   constructor(
     db: Database.Database,
@@ -973,60 +976,84 @@ export class UtaPortfolioService {
    * LIVE-safe closed-bar snapshot loader.
    * Refuses to rely on MarketDataService's synthetic fallback candles in LIVE mode:
    * fetches verified closed Bybit 4H bars (>= 600 depth for FLSH_Z25 540-bar z-score)
-   * when a symbol is not marked hydrated-real or has < 600 cached bars, and skips
-   * unverified symbols with a WARN log instead of trading synthetic bars.
+   * at most once per (symbol, 4H UTC window) and caches non-empty verified bars in memory
+   * so 60-second scheduler ticks do not trigger repeated Bybit REST refetches.
    */
   private async buildLiveClosedBarSnapshot(
     nowMs: number,
-    spec: UtaPortfolioSpec
+    spec: UtaPortfolioSpec,
+    gateOpts: { current4hOpenMs: number; needs4hBackfill: boolean }
   ): Promise<UtaClosedBarSnapshot> {
     const snapshot = this.buildClosedBarSnapshotFromMarketData(nowMs);
     const baseUrl = this.publicBybitClient.getPublicRestBaseUrl();
+    const { current4hOpenMs, needs4hBackfill } = gateOpts;
     const symbols = Object.keys(snapshot.bars4hBySymbol);
 
     for (const sym of symbols) {
-      const hasReal4h =
-        this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '4H') === true;
-      const cachedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
+      const cached = this.live4hBarCache.get(sym);
+      const hasFreshCache =
+        cached !== undefined &&
+        cached.current4hOpenMs === current4hOpenMs &&
+        cached.bars.length > 0;
 
-      if (!hasReal4h || cachedLen < 600) {
-        try {
-          const real4h = await fetchPaginatedBybitLinearKlines({
-            baseUrl,
-            symbol: sym,
-            interval: '240',
-            barsNeeded: 600,
-            spreadBps: snapshot.spreadBpsBySymbol?.[sym] ?? 4.0,
-            fetchImpl: this.fetchImpl,
-            minRequestIntervalMs: 40,
-            nowMs,
-          });
-          if (real4h.length > 0) {
-            snapshot.bars4hBySymbol[sym] = real4h;
-          } else if (!hasReal4h) {
-            delete snapshot.bars4hBySymbol[sym];
-            this.repo.appendLog(
-              'WARN',
-              'LiveWarmup',
-              `Skipped ${sym} in LIVE 4H evaluation: Bybit returned 0 closed 4H bars (refusing synthetic fallback).`
-            );
+      if (hasFreshCache) {
+        snapshot.bars4hBySymbol[sym] = cached.bars;
+      } else {
+        const hasReal4h =
+          this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '4H') === true;
+        const cachedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
+
+        if (!hasReal4h || cachedLen < 600) {
+          if (!needs4hBackfill) {
+            if (!hasReal4h) {
+              delete snapshot.bars4hBySymbol[sym];
+            }
             continue;
           }
-        } catch (err) {
-          if (!hasReal4h) {
-            delete snapshot.bars4hBySymbol[sym];
-            this.repo.appendLog(
-              'WARN',
-              'LiveWarmup',
-              `Skipped ${sym} in LIVE 4H evaluation: failed to fetch verified Bybit 4H bars (${err instanceof Error ? err.message : String(err)}).`
-            );
-            continue;
+          try {
+            const real4h = await fetchPaginatedBybitLinearKlines({
+              baseUrl,
+              symbol: sym,
+              interval: '240',
+              barsNeeded: 600,
+              spreadBps: snapshot.spreadBpsBySymbol?.[sym] ?? 4.0,
+              fetchImpl: this.fetchImpl,
+              minRequestIntervalMs: 40,
+              nowMs,
+            });
+            if (real4h.length > 0) {
+              this.live4hBarCache.set(sym, { current4hOpenMs, bars: real4h });
+              snapshot.bars4hBySymbol[sym] = real4h;
+            } else if (!hasReal4h) {
+              delete snapshot.bars4hBySymbol[sym];
+              this.repo.appendLog(
+                'WARN',
+                'LiveWarmup',
+                `Skipped ${sym} in LIVE 4H evaluation: Bybit returned 0 closed 4H bars (refusing synthetic fallback).`
+              );
+              continue;
+            }
+          } catch (err) {
+            if (!hasReal4h) {
+              delete snapshot.bars4hBySymbol[sym];
+              this.repo.appendLog(
+                'WARN',
+                'LiveWarmup',
+                `Skipped ${sym} in LIVE 4H evaluation: failed to fetch verified Bybit 4H bars (${err instanceof Error ? err.message : String(err)}).`
+              );
+              continue;
+            }
           }
         }
       }
 
       const verifiedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
-      if (spec.sleeves.FLSH_Z25.enabled && verifiedLen < 540) {
+      if (
+        spec.sleeves.FLSH_Z25.enabled &&
+        verifiedLen < 540 &&
+        this.liveWarmupWarned4hOpen.get(sym) !== current4hOpenMs
+      ) {
+        this.liveWarmupWarned4hOpen.set(sym, current4hOpenMs);
         this.repo.appendLog(
           'WARN',
           'LiveWarmup',
@@ -2100,7 +2127,16 @@ export class UtaPortfolioService {
     const client = this.ensureDedicatedBybitClient();
     const now = opts?.nowMs ?? opts?.snapshot?.nowMs ?? Date.now();
     const dateUtc = new Date(now).toISOString().slice(0, 10);
-    const snapshot = opts?.snapshot ?? (await this.buildLiveClosedBarSnapshot(now, spec));
+    const current4hOpenMs = alignTo4hUtcOpen(now);
+    const latestClosed4hOpenMs = current4hOpenMs - FOUR_HOURS_MS;
+    const needs4hBackfill =
+      opts?.force4h === true || stored.last4hClosedBarMs !== latestClosed4hOpenMs;
+    const snapshot =
+      opts?.snapshot ??
+      (await this.buildLiveClosedBarSnapshot(now, spec, {
+        current4hOpenMs,
+        needs4hBackfill,
+      }));
     const errors: string[] = [];
     let ordersPlaced = 0;
 
@@ -3011,6 +3047,8 @@ export class UtaPortfolioService {
       this.dedicatedBybitClient = null;
     }
     this.liveOneWayInitialized = false;
+    this.live4hBarCache.clear();
+    this.liveWarmupWarned4hOpen.clear();
   }
 
   public shutdown(): void {

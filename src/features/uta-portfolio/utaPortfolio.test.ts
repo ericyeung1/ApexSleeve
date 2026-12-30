@@ -2709,6 +2709,255 @@ test('flattenDedicatedSubaccount keeps Spot BTC by default, sells only when incl
   db.close();
 });
 
+// ---------------------------------------------------------------------------
+// 24. LIVE 4H bar cache eliminates 60-second Bybit REST refetch loop
+// ---------------------------------------------------------------------------
+
+test('LIVE cycle caches verified 4H bars per 4H UTC window (0 extra kline fetches on 60s tick) and refreshes on next 4H window', async () => {
+  const db = openDatabase(':memory:');
+  const window1OpenMs = Date.UTC(2026, 2, 20, 4, 0, 0);
+  const tick1NowMs = window1OpenMs + 60_000; // 04:01 UTC
+  const tick2NowMs = window1OpenMs + 120_000; // 04:02 UTC (same 4H window)
+  const tick3NowMs = window1OpenMs + FOUR_HOURS_MS + 60_000; // 08:01 UTC (next 4H window)
+
+  const klineCallsBySymbol = new Map<string, number>();
+  let totalKlineCalls = 0;
+  let fetchOpenPositionsCalls = 0;
+  let fetchFundingHistoryCalls = 0;
+
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    );
+    if (url.pathname.includes('/v5/market/kline')) {
+      totalKlineCalls += 1;
+      const sym = (url.searchParams.get('symbol') ?? '').toUpperCase();
+      klineCallsBySymbol.set(sym, (klineCallsBySymbol.get(sym) ?? 0) + 1);
+      const endMs = Number(url.searchParams.get('end') ?? String(tick3NowMs));
+      const latestOpen = alignTo4hUtcOpen(endMs);
+      const list: string[][] = Array.from({ length: 600 }, (_, idx) => {
+        const openTime = latestOpen - idx * FOUR_HOURS_MS;
+        const px = sym === 'BTCUSDT' ? 85_000 + (600 - idx) : 100 + (600 - idx) * 0.05;
+        return [
+          String(openTime),
+          String(px - 0.5),
+          String(px + 1),
+          String(px - 1),
+          String(px),
+          '50000',
+          String(px * 50000),
+        ];
+      });
+      return new Response(
+        JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const makeStubCandles = (sym: string, nowMs: number) => {
+    const curOpen = alignTo4hUtcOpen(nowMs);
+    return Array.from({ length: 100 }, (_, i) => {
+      const openTime = curOpen - (100 - i) * FOUR_HOURS_MS;
+      const px = sym === 'BTCUSDT' ? 85_000 : 120;
+      return {
+        symbol: sym,
+        timeframe: '4H' as const,
+        openTime,
+        closeTime: openTime + FOUR_HOURS_MS - 1,
+        open: px,
+        high: px + 1,
+        low: px - 1,
+        close: px,
+        volume: 1000,
+        confirmed: true,
+      };
+    });
+  };
+
+  let activeNowMs = tick1NowMs;
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    {
+      getPrice: (sym: string) => (sym === 'BTCUSDT' ? 85_000 : 120),
+      getInstrument: (sym: string) => ({
+        symbol: sym,
+        qtyStep: sym === 'BTCUSDT' ? 0.001 : 0.1,
+        minOrderQty: sym === 'BTCUSDT' ? 0.001 : 0.1,
+        tickSize: 0.01,
+        maxLeverage: 25,
+      }),
+      getCandles: (sym: string, tf: string) => {
+        if (tf === '4H' && (sym === 'BTCUSDT' || sym === 'SOLUSDT')) {
+          return makeStubCandles(sym, activeNowMs);
+        }
+        return [];
+      },
+      getTickers: () => ({
+        BTCUSDT: { symbol: 'BTCUSDT', price: 85_000, change24hPct: 0, updatedAt: activeNowMs },
+        SOLUSDT: { symbol: 'SOLUSDT', price: 120, change24hPct: 0, updatedAt: activeNowMs },
+      }),
+      hasHydratedRealCandles: () => false,
+    } as unknown as MarketDataService,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      fetchImpl: mockFetch,
+      liveClientFactory: () => ({
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        ensureMarginModeAndLeverage: async () => {},
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => ({ orderId: 'ord-cache-1', orderLinkId: params.orderLinkId }),
+        placeSpotMarketOrder: async (params) => ({
+          orderId: 'spot-cache-1',
+          orderLinkId: params.orderLinkId,
+        }),
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => {
+          fetchOpenPositionsCalls += 1;
+          return [
+            {
+              symbol: 'DOGEUSDT',
+              side: 'Sell' as const,
+              size: 100,
+              avgPrice: 0.2,
+              markPrice: 0.19,
+              unrealisedPnl: 1,
+              leverage: 5,
+              stopLoss: 0.24,
+              takeProfit: 0.12,
+              positionValue: 19,
+            },
+          ];
+        },
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 10_000,
+          totalMarginBalanceUsdt: 10_000,
+          availableBalanceUsdt: 9_000,
+          walletBalanceUsdt: 10_000,
+          unrealisedPnlUsdt: 1,
+          accountMmRatePct: 1,
+          accountImRatePct: 2,
+          totalInitialMarginUsdt: 200,
+          totalMaintenanceMarginUsdt: 100,
+          usdtBorrowBalance: 0,
+          btcSpotQty: 0,
+          btcSpotValueUsdt: 0,
+          timestamp: activeNowMs,
+        }),
+        fetchFundingHistory: async () => {
+          fetchFundingHistoryCalls += 1;
+          return [{ symbol: 'DOGEUSDT', fundingRate: -0.0001, fundingTime: activeNowMs - 3600_000 }];
+        },
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-cache-01',
+    subaccountLabel: 'UTA Cache Test Sub',
+    bybitUid: '9999001',
+    linkedApexAccountId: null,
+    apiKey: 'KEY_CACHE_TEST_01',
+    apiSecret: 'SECRET_CACHE_TEST_01',
+    recvWindow: 5000,
+  });
+
+  service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+    sleeveToggles: {
+      TREND_L: false,
+      FLSH_R2: false,
+      FLSH_Z25: true,
+      IDLS_V3: true,
+      PFADE: false,
+      XS_14D: false,
+      SPOT_BTC: false,
+    },
+  });
+
+  // Seed an open IDLS_V3 short so we can verify reconcile + 1h funding bleed run on EVERY tick
+  service.repo.replacePositions([
+    {
+      id: 'idls-doge-cache',
+      sleeveId: 'IDLS_V3',
+      symbol: 'DOGEUSDT',
+      side: 'SHORT',
+      marginMode: 'CROSS',
+      units: 1,
+      qty: 100,
+      entryPrice: 0.2,
+      markPrice: 0.2,
+      stopLoss: 0.24,
+      takeProfit: 0.12,
+      notionalUsdt: 20,
+      marginUsdt: 4,
+      effectiveLeverage: 5,
+      unrealizedPnlUsdt: 0,
+      cumulativeFundingUsdt: 0,
+      openedAt: window1OpenMs - 86_400_000,
+      holdDays: 1,
+    },
+  ]);
+
+  // Tick 1 (04:01 UTC): first evaluation in this 4H window -> fetches verified 4H klines for BTCUSDT & SOLUSDT
+  activeNowMs = tick1NowMs;
+  await service.runLiveExecutionCycle({ nowMs: tick1NowMs });
+  const callsAfterTick1 = totalKlineCalls;
+  assert.ok(callsAfterTick1 >= 2, `Expected initial 4H kline fetch on tick 1, got ${callsAfterTick1}`);
+  assert.equal(klineCallsBySymbol.get('BTCUSDT'), 1);
+  assert.equal(klineCallsBySymbol.get('SOLUSDT'), 1);
+  assert.equal(fetchOpenPositionsCalls, 1);
+  assert.equal(fetchFundingHistoryCalls, 1);
+
+  // Tick 2 (04:02 UTC, same 4H UTC window): MUST make 0 additional /v5/market/kline requests,
+  // while still running live reconcile & 1h funding bleed checks
+  activeNowMs = tick2NowMs;
+  await service.runLiveExecutionCycle({ nowMs: tick2NowMs });
+  assert.equal(
+    totalKlineCalls,
+    callsAfterTick1,
+    `Expected 0 additional /v5/market/kline calls on 60s tick in same 4H window, got +${totalKlineCalls - callsAfterTick1}`
+  );
+  assert.equal(fetchOpenPositionsCalls, 2, 'Expected reconcile to still run on tick 2');
+  assert.equal(fetchFundingHistoryCalls, 2, 'Expected 1h funding bleed check to still run on tick 2');
+
+  // Tick 3 (08:01 UTC, next 4H UTC window): MUST trigger a fresh /v5/market/kline fetch
+  activeNowMs = tick3NowMs;
+  await service.runLiveExecutionCycle({ nowMs: tick3NowMs });
+  assert.ok(
+    totalKlineCalls > callsAfterTick1,
+    `Expected fresh /v5/market/kline fetch on next 4H window (before=${callsAfterTick1}, after=${totalKlineCalls})`
+  );
+  assert.equal(klineCallsBySymbol.get('BTCUSDT'), 2);
+  assert.equal(klineCallsBySymbol.get('SOLUSDT'), 2);
+  assert.equal(fetchOpenPositionsCalls, 3);
+  assert.equal(fetchFundingHistoryCalls, 3);
+
+  service.shutdown();
+  db.close();
+});
+
+
 
 
 
