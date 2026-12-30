@@ -5,6 +5,8 @@ import {
   ManualOrderInputSchema,
   PartialCloseInputSchema,
   PositionSideSchema,
+  StrategyActionCategorySchema,
+  StrategyActionOutcomeSchema,
   SwitchModeInputSchema,
   SymbolSchema,
   TestAlertInputSchema,
@@ -494,6 +496,56 @@ export function createPortfolioRoutes(deps: {
       res.json({ order, state: accountManager.getDashboardState(viewScope) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Cancel order failed' });
+    }
+  });
+
+  router.get('/strategy-actions', (req, res) => {
+    try {
+      const accountId = readAccountId(req) ?? CONSOLIDATED_ACCOUNT_ID;
+      const rawCategory = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : '';
+      const rawOutcome = typeof req.query.outcome === 'string' ? req.query.outcome.trim().toUpperCase() : '';
+      const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : undefined;
+      const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 150));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+
+      const categoryParsed = rawCategory ? StrategyActionCategorySchema.safeParse(rawCategory) : null;
+      if (categoryParsed && !categoryParsed.success) {
+        res.status(400).json({ error: 'Invalid category filter' });
+        return;
+      }
+      const outcomeParsed = rawOutcome ? StrategyActionOutcomeSchema.safeParse(rawOutcome) : null;
+      if (outcomeParsed && !outcomeParsed.success) {
+        res.status(400).json({ error: 'Invalid outcome filter' });
+        return;
+      }
+
+      const data = accountManager.getStrategyActions({
+        accountId,
+        category: categoryParsed?.success ? categoryParsed.data : undefined,
+        outcome: outcomeParsed?.success ? outcomeParsed.data : undefined,
+        symbol,
+        search,
+        limit,
+        offset,
+      });
+      res.json(data);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to load strategy action history',
+      });
+    }
+  });
+
+  router.post('/strategy-actions/scan-now', auth.requireAuth, async (req, res) => {
+    try {
+      const scope = readAccountId(req) ?? CONSOLIDATED_ACCOUNT_ID;
+      const records = await accountManager.runStrategyScanSnapshot(scope);
+      res.json({ ok: true, count: records.length, actions: records });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to run strategy scan snapshot',
+      });
     }
   });
 

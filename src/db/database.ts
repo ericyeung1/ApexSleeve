@@ -617,6 +617,38 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE account_wallet_snapshots ADD COLUMN total_maintenance_margin_usdt REAL;
     `,
   },
+  {
+    id: 12,
+    name: 'v12_strategy_action_history',
+    sql: `
+      CREATE TABLE IF NOT EXISTS strategy_action_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        timestamp INTEGER NOT NULL,
+        strategy_id TEXT,
+        strategy_name TEXT NOT NULL,
+        timeframe TEXT,
+        category TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        symbol TEXT,
+        side TEXT,
+        summary TEXT NOT NULL,
+        scanned_count INTEGER NOT NULL DEFAULT 0,
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        symbols_scanned_json TEXT NOT NULL DEFAULT '[]',
+        scanned_coins_json TEXT NOT NULL DEFAULT '[]',
+        details_json TEXT,
+        bar_close_time INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_strategy_actions_account_ts
+        ON strategy_action_history(account_id, timestamp DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_strategy_actions_account_cat
+        ON strategy_action_history(account_id, category, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_strategy_actions_account_sym
+        ON strategy_action_history(account_id, symbol, timestamp DESC);
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

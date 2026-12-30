@@ -2,11 +2,19 @@ import type Database from 'better-sqlite3';
 import {
   createDefaultUtaPortfolioSpec,
   UtaPortfolioSpecSchema,
+  type UtaActionCategory,
+  type UtaActionOutcome,
+  type UtaActionRecord,
+  type UtaActionStats,
+  type UtaLabDataSourceMode,
   type UtaLabRunDetail,
   type UtaLabRunSummary,
   type UtaPortfolioLogEntry,
+  type UtaPortfolioMode,
   type UtaPortfolioPosition,
   type UtaPortfolioSpec,
+  type UtaScannedCoinItem,
+  type UtaSleeveId,
 } from '../../../shared/schemas/utaPortfolioSpec';
 
 export interface Prem4hBar {
@@ -27,7 +35,39 @@ export interface StoredUtaConfigRecord {
   paperSpotBtcQty: number;
   lastEvaluatedAt: number | null;
   lastRebalanceDateUtc: string | null;
+  last4hClosedBarMs: number | null;
+  last1dClosedBarMs: number | null;
+  xsRebalanceDayCounter: number;
+  lastLiveReconcileAt: number | null;
   updatedAt: number;
+}
+
+export interface RecordUtaActionInput {
+  timestamp?: number;
+  mode: UtaPortfolioMode;
+  sleeveId: UtaSleeveId | 'PORTFOLIO';
+  timeframe?: '4H' | '1D' | '1H' | 'INTRABAR' | null;
+  category: UtaActionCategory;
+  actionType: string;
+  outcome: UtaActionOutcome;
+  symbol?: string | null;
+  side?: 'LONG' | 'SHORT' | null;
+  summary: string;
+  scannedCount?: number;
+  passedCount?: number;
+  symbolsScanned?: string[];
+  scannedCoins?: UtaScannedCoinItem[];
+  details?: Record<string, unknown> | null;
+}
+
+export interface UtaActionQueryFilters {
+  sleeveId?: string;
+  category?: UtaActionCategory;
+  outcome?: UtaActionOutcome;
+  symbol?: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
 }
 
 /**
@@ -36,6 +76,9 @@ export interface StoredUtaConfigRecord {
  * and live strategy rows are never modified or touched.
  */
 export class UtaPortfolioRepository {
+  private logInsertCount = 0;
+  private actionInsertCount = 0;
+
   constructor(private readonly db: Database.Database) {
     this.ensureSchema();
   }
@@ -119,14 +162,77 @@ export class UtaPortfolioRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_uta_portfolio_logs_ts
         ON uta_portfolio_logs(id DESC);
+
+      CREATE TABLE IF NOT EXISTS uta_portfolio_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        sleeve_id TEXT NOT NULL,
+        timeframe TEXT,
+        category TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        symbol TEXT,
+        side TEXT,
+        summary TEXT NOT NULL,
+        scanned_count INTEGER NOT NULL DEFAULT 0,
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        symbols_scanned_json TEXT NOT NULL DEFAULT '[]',
+        scanned_coins_json TEXT NOT NULL DEFAULT '[]',
+        details_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_uta_portfolio_actions_ts
+        ON uta_portfolio_actions(timestamp DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_uta_portfolio_actions_sleeve
+        ON uta_portfolio_actions(sleeve_id, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_uta_portfolio_actions_cat
+        ON uta_portfolio_actions(category, timestamp DESC);
     `);
+
+    // Safe additive column migrations strictly scoped to uta_portfolio_* tables
+    this.ensureColumn('uta_portfolio_configs', 'last_4h_bar_ms', 'INTEGER');
+    this.ensureColumn('uta_portfolio_configs', 'last_1d_bar_ms', 'INTEGER');
+    this.ensureColumn(
+      'uta_portfolio_configs',
+      'xs_rebalance_day_counter',
+      'INTEGER NOT NULL DEFAULT 0'
+    );
+    this.ensureColumn('uta_portfolio_configs', 'last_live_reconcile_at', 'INTEGER');
+
+    this.ensureColumn('uta_portfolio_positions', 'last_add_price', 'REAL');
+    this.ensureColumn('uta_portfolio_positions', 'entry_day_utc', 'TEXT');
+    this.ensureColumn('uta_portfolio_positions', 'hold_days', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('uta_portfolio_positions', 'isolated_liq_price', 'REAL');
+    this.ensureColumn('uta_portfolio_positions', 'order_id', 'TEXT');
+
+    this.ensureColumn(
+      'uta_portfolio_runs',
+      'data_source_mode',
+      `TEXT NOT NULL DEFAULT 'SYNTHETIC_DEMO'`
+    );
+    this.ensureColumn('uta_portfolio_runs', 'data_source_note', `TEXT NOT NULL DEFAULT ''`);
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    if (!table.startsWith('uta_portfolio_') || !/^[a-z0-9_]+$/.test(table)) {
+      throw new Error(`Refused schema migration on non-UTA table: ${table}`);
+    }
+    if (!/^[a-z0-9_]+$/.test(column)) {
+      throw new Error(`Refused schema migration with invalid column name: ${column}`);
+    }
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   public getOrCreateConfig(): StoredUtaConfigRecord {
     const row = this.db
       .prepare(
         `SELECT spec_json, credentials_enc, paper_equity_usdt, paper_usdt_cash_usdt,
-                paper_spot_btc_qty, last_evaluated_at, last_rebalance_date_utc, updated_at
+                paper_spot_btc_qty, last_evaluated_at, last_rebalance_date_utc,
+                last_4h_bar_ms, last_1d_bar_ms, xs_rebalance_day_counter,
+                last_live_reconcile_at, updated_at
          FROM uta_portfolio_configs WHERE id = 1`
       )
       .get() as
@@ -138,6 +244,10 @@ export class UtaPortfolioRepository {
           paper_spot_btc_qty: number;
           last_evaluated_at: number | null;
           last_rebalance_date_utc: string | null;
+          last_4h_bar_ms: number | null;
+          last_1d_bar_ms: number | null;
+          xs_rebalance_day_counter: number | null;
+          last_live_reconcile_at: number | null;
           updated_at: number;
         }
       | undefined;
@@ -153,6 +263,10 @@ export class UtaPortfolioRepository {
         paperSpotBtcQty: row.paper_spot_btc_qty,
         lastEvaluatedAt: row.last_evaluated_at,
         lastRebalanceDateUtc: row.last_rebalance_date_utc,
+        last4hClosedBarMs: row.last_4h_bar_ms ?? null,
+        last1dClosedBarMs: row.last_1d_bar_ms ?? null,
+        xsRebalanceDayCounter: row.xs_rebalance_day_counter ?? 0,
+        lastLiveReconcileAt: row.last_live_reconcile_at ?? null,
         updatedAt: row.updated_at,
       };
     }
@@ -163,19 +277,25 @@ export class UtaPortfolioRepository {
       .prepare(
         `INSERT INTO uta_portfolio_configs (
           id, spec_json, credentials_enc, paper_equity_usdt, paper_usdt_cash_usdt,
-          paper_spot_btc_qty, last_evaluated_at, last_rebalance_date_utc, updated_at
-        ) VALUES (1, ?, NULL, ?, ?, ?, NULL, NULL, ?)`
+          paper_spot_btc_qty, last_evaluated_at, last_rebalance_date_utc,
+          last_4h_bar_ms, last_1d_bar_ms, xs_rebalance_day_counter,
+          last_live_reconcile_at, updated_at
+        ) VALUES (1, ?, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?)`
       )
-      .run(JSON.stringify(defaultSpec), 10_000, 5_000, 0, now);
+      .run(JSON.stringify(defaultSpec), 10_000, 10_000, 0, now);
 
     return {
       spec: defaultSpec,
       credentialsEnc: null,
       paperEquityUsdt: 10_000,
-      paperUsdtCashUsdt: 5_000,
+      paperUsdtCashUsdt: 10_000,
       paperSpotBtcQty: 0,
       lastEvaluatedAt: null,
       lastRebalanceDateUtc: null,
+      last4hClosedBarMs: null,
+      last1dClosedBarMs: null,
+      xsRebalanceDayCounter: 0,
+      lastLiveReconcileAt: null,
       updatedAt: now,
     };
   }
@@ -189,6 +309,10 @@ export class UtaPortfolioRepository {
       paperSpotBtcQty?: number;
       lastEvaluatedAt?: number | null;
       lastRebalanceDateUtc?: string | null;
+      last4hClosedBarMs?: number | null;
+      last1dClosedBarMs?: number | null;
+      xsRebalanceDayCounter?: number;
+      lastLiveReconcileAt?: number | null;
     }
   ): StoredUtaConfigRecord {
     const existing = this.getOrCreateConfig();
@@ -207,6 +331,22 @@ export class UtaPortfolioRepository {
       patch && patch.lastRebalanceDateUtc !== undefined
         ? patch.lastRebalanceDateUtc
         : existing.lastRebalanceDateUtc;
+    const next4h =
+      patch && patch.last4hClosedBarMs !== undefined
+        ? patch.last4hClosedBarMs
+        : existing.last4hClosedBarMs;
+    const next1d =
+      patch && patch.last1dClosedBarMs !== undefined
+        ? patch.last1dClosedBarMs
+        : existing.last1dClosedBarMs;
+    const nextXsCounter =
+      patch && patch.xsRebalanceDayCounter !== undefined
+        ? patch.xsRebalanceDayCounter
+        : existing.xsRebalanceDayCounter;
+    const nextReconcile =
+      patch && patch.lastLiveReconcileAt !== undefined
+        ? patch.lastLiveReconcileAt
+        : existing.lastLiveReconcileAt;
 
     this.db
       .prepare(
@@ -218,6 +358,10 @@ export class UtaPortfolioRepository {
              paper_spot_btc_qty = ?,
              last_evaluated_at = ?,
              last_rebalance_date_utc = ?,
+             last_4h_bar_ms = ?,
+             last_1d_bar_ms = ?,
+             xs_rebalance_day_counter = ?,
+             last_live_reconcile_at = ?,
              updated_at = ?
          WHERE id = 1`
       )
@@ -229,6 +373,10 @@ export class UtaPortfolioRepository {
         nextBtc,
         nextEval,
         nextRebal,
+        next4h,
+        next1d,
+        nextXsCounter,
+        nextReconcile,
         now
       );
 
@@ -240,6 +388,10 @@ export class UtaPortfolioRepository {
       paperSpotBtcQty: nextBtc,
       lastEvaluatedAt: nextEval,
       lastRebalanceDateUtc: nextRebal,
+      last4hClosedBarMs: next4h,
+      last1dClosedBarMs: next1d,
+      xsRebalanceDayCounter: nextXsCounter,
+      lastLiveReconcileAt: nextReconcile,
       updatedAt: now,
     };
   }
@@ -316,10 +468,11 @@ export class UtaPortfolioRepository {
     const clearStmt = this.db.prepare('DELETE FROM uta_portfolio_positions');
     const insertStmt = this.db.prepare(`
       INSERT INTO uta_portfolio_positions (
-        id, sleeve_id, symbol, side, margin_mode, units, qty, entry_price, mark_price,
-        stop_loss, take_profit, notional_usdt, margin_usdt, effective_leverage,
-        unrealized_pnl_usdt, cumulative_funding_usdt, opened_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, sleeve_id, symbol, side, margin_mode, units, qty, entry_price, last_add_price,
+        mark_price, stop_loss, take_profit, isolated_liq_price, notional_usdt, margin_usdt,
+        effective_leverage, unrealized_pnl_usdt, cumulative_funding_usdt, opened_at,
+        entry_day_utc, hold_days, order_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const tx = this.db.transaction((items: readonly UtaPortfolioPosition[]) => {
       clearStmt.run();
@@ -333,15 +486,20 @@ export class UtaPortfolioRepository {
           p.units,
           p.qty,
           p.entryPrice,
+          p.lastAddPrice ?? p.entryPrice,
           p.markPrice,
           p.stopLoss,
           p.takeProfit,
+          p.isolatedLiqPrice ?? null,
           p.notionalUsdt,
           p.marginUsdt,
           p.effectiveLeverage,
           p.unrealizedPnlUsdt,
           p.cumulativeFundingUsdt,
-          p.openedAt
+          p.openedAt,
+          p.entryDayUtc ?? new Date(p.openedAt).toISOString().slice(0, 10),
+          p.holdDays ?? 0,
+          p.orderId ?? null
         );
       }
     });
@@ -351,9 +509,10 @@ export class UtaPortfolioRepository {
   public listPositions(): UtaPortfolioPosition[] {
     const rows = this.db
       .prepare(
-        `SELECT id, sleeve_id, symbol, side, margin_mode, units, qty, entry_price, mark_price,
-                stop_loss, take_profit, notional_usdt, margin_usdt, effective_leverage,
-                unrealized_pnl_usdt, cumulative_funding_usdt, opened_at
+        `SELECT id, sleeve_id, symbol, side, margin_mode, units, qty, entry_price,
+                last_add_price, mark_price, stop_loss, take_profit, isolated_liq_price,
+                notional_usdt, margin_usdt, effective_leverage, unrealized_pnl_usdt,
+                cumulative_funding_usdt, opened_at, entry_day_utc, hold_days, order_id
          FROM uta_portfolio_positions
          ORDER BY opened_at DESC`
       )
@@ -366,15 +525,20 @@ export class UtaPortfolioRepository {
       units: number;
       qty: number;
       entry_price: number;
+      last_add_price: number | null;
       mark_price: number;
       stop_loss: number | null;
       take_profit: number | null;
+      isolated_liq_price: number | null;
       notional_usdt: number;
       margin_usdt: number;
       effective_leverage: number;
       unrealized_pnl_usdt: number;
       cumulative_funding_usdt: number;
       opened_at: number;
+      entry_day_utc: string | null;
+      hold_days: number | null;
+      order_id: string | null;
     }>;
 
     return rows.map((r) => ({
@@ -386,15 +550,20 @@ export class UtaPortfolioRepository {
       units: r.units,
       qty: r.qty,
       entryPrice: r.entry_price,
+      lastAddPrice: r.last_add_price ?? r.entry_price,
       markPrice: r.mark_price,
       stopLoss: r.stop_loss,
       takeProfit: r.take_profit,
+      isolatedLiqPrice: r.isolated_liq_price ?? null,
       notionalUsdt: r.notional_usdt,
       marginUsdt: r.margin_usdt,
       effectiveLeverage: r.effective_leverage,
       unrealizedPnlUsdt: r.unrealized_pnl_usdt,
       cumulativeFundingUsdt: r.cumulative_funding_usdt,
       openedAt: r.opened_at,
+      entryDayUtc: r.entry_day_utc ?? new Date(r.opened_at).toISOString().slice(0, 10),
+      holdDays: r.hold_days ?? 0,
+      orderId: r.order_id ?? null,
     }));
   }
 
@@ -402,15 +571,17 @@ export class UtaPortfolioRepository {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO uta_portfolio_runs (
-          id, name, status, days, initial_equity_usdt, final_equity_usdt,
-          total_return_pct, cagr_pct, sharpe, max_drawdown_pct, total_trades,
-          enabled_sleeves_json, detail_json, created_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, name, status, data_source_mode, data_source_note, days, initial_equity_usdt,
+          final_equity_usdt, total_return_pct, cagr_pct, sharpe, max_drawdown_pct,
+          total_trades, enabled_sleeves_json, detail_json, created_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         detail.id,
         detail.name,
         detail.status,
+        detail.dataSourceMode,
+        detail.dataSourceNote,
         detail.days,
         detail.initialEquityUsdt,
         detail.finalEquityUsdt,
@@ -429,9 +600,10 @@ export class UtaPortfolioRepository {
   public listLabRuns(limit: number = 20): UtaLabRunSummary[] {
     const rows = this.db
       .prepare(
-        `SELECT id, name, status, days, initial_equity_usdt, final_equity_usdt,
-                total_return_pct, cagr_pct, sharpe, max_drawdown_pct, total_trades,
-                enabled_sleeves_json, created_at, completed_at
+        `SELECT id, name, status, data_source_mode, data_source_note, days,
+                initial_equity_usdt, final_equity_usdt, total_return_pct, cagr_pct,
+                sharpe, max_drawdown_pct, total_trades, enabled_sleeves_json,
+                created_at, completed_at
          FROM uta_portfolio_runs
          ORDER BY created_at DESC
          LIMIT ?`
@@ -440,6 +612,8 @@ export class UtaPortfolioRepository {
       id: string;
       name: string;
       status: 'COMPLETED' | 'FAILED';
+      data_source_mode: UtaLabDataSourceMode | null;
+      data_source_note: string | null;
       days: number;
       initial_equity_usdt: number;
       final_equity_usdt: number;
@@ -457,6 +631,8 @@ export class UtaPortfolioRepository {
       id: r.id,
       name: r.name,
       status: r.status,
+      dataSourceMode: r.data_source_mode ?? 'SYNTHETIC_DEMO',
+      dataSourceNote: r.data_source_note ?? '',
       days: r.days,
       initialEquityUsdt: r.initial_equity_usdt,
       finalEquityUsdt: r.final_equity_usdt,
@@ -473,10 +649,17 @@ export class UtaPortfolioRepository {
 
   public getLabRun(id: string): UtaLabRunDetail | null {
     const row = this.db
-      .prepare('SELECT detail_json FROM uta_portfolio_runs WHERE id = ?')
-      .get(id) as { detail_json: string } | undefined;
+      .prepare('SELECT detail_json, data_source_mode, data_source_note FROM uta_portfolio_runs WHERE id = ?')
+      .get(id) as
+      | { detail_json: string; data_source_mode: UtaLabDataSourceMode | null; data_source_note: string | null }
+      | undefined;
     if (!row) return null;
-    return JSON.parse(row.detail_json) as UtaLabRunDetail;
+    const parsed = JSON.parse(row.detail_json) as UtaLabRunDetail;
+    return {
+      ...parsed,
+      dataSourceMode: parsed.dataSourceMode ?? row.data_source_mode ?? 'SYNTHETIC_DEMO',
+      dataSourceNote: parsed.dataSourceNote ?? row.data_source_note ?? '',
+    };
   }
 
   public appendLog(
@@ -490,6 +673,15 @@ export class UtaPortfolioRepository {
         'INSERT INTO uta_portfolio_logs (timestamp, level, component, message) VALUES (?, ?, ?, ?)'
       )
       .run(ts, level, component, message);
+    this.logInsertCount += 1;
+    if (this.logInsertCount % 50 === 0) {
+      this.db
+        .prepare(
+          `DELETE FROM uta_portfolio_logs
+           WHERE id NOT IN (SELECT id FROM uta_portfolio_logs ORDER BY id DESC LIMIT 1000)`
+        )
+        .run();
+    }
     return {
       id: Number(res.lastInsertRowid),
       timestamp: ts,
@@ -506,5 +698,247 @@ export class UtaPortfolioRepository {
       )
       .all(limit) as UtaPortfolioLogEntry[];
     return rows;
+  }
+
+  public recordAction(input: RecordUtaActionInput): UtaActionRecord {
+    const timestamp = input.timestamp ?? Date.now();
+    const scannedCoins = (input.scannedCoins ?? []).slice(0, 120);
+    const symbolsScanned =
+      input.symbolsScanned && input.symbolsScanned.length > 0
+        ? Array.from(new Set(input.symbolsScanned)).slice(0, 200)
+        : Array.from(new Set(scannedCoins.map((c) => c.symbol))).slice(0, 200);
+    const scannedCount = Math.max(0, Math.floor(input.scannedCount ?? symbolsScanned.length));
+    const passedCount = Math.max(0, Math.floor(input.passedCount ?? 0));
+    const detailsJson = input.details ? JSON.stringify(input.details) : null;
+
+    const res = this.db
+      .prepare(`
+        INSERT INTO uta_portfolio_actions (
+          timestamp, mode, sleeve_id, timeframe, category, action_type, outcome,
+          symbol, side, summary, scanned_count, passed_count,
+          symbols_scanned_json, scanned_coins_json, details_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        timestamp,
+        input.mode,
+        input.sleeveId,
+        input.timeframe ?? null,
+        input.category,
+        input.actionType,
+        input.outcome,
+        input.symbol ?? null,
+        input.side ?? null,
+        input.summary,
+        scannedCount,
+        passedCount,
+        JSON.stringify(symbolsScanned),
+        JSON.stringify(scannedCoins),
+        detailsJson
+      );
+
+    this.actionInsertCount += 1;
+    if (this.actionInsertCount % 100 === 0) {
+      this.db
+        .prepare(`
+          DELETE FROM uta_portfolio_actions
+          WHERE id NOT IN (
+            SELECT id FROM uta_portfolio_actions ORDER BY timestamp DESC, id DESC LIMIT 5000
+          )
+        `)
+        .run();
+    }
+
+    return {
+      id: Number(res.lastInsertRowid),
+      timestamp,
+      mode: input.mode,
+      sleeveId: input.sleeveId,
+      timeframe: input.timeframe ?? null,
+      category: input.category,
+      actionType: input.actionType,
+      outcome: input.outcome,
+      symbol: input.symbol ?? null,
+      side: input.side ?? null,
+      summary: input.summary,
+      scannedCount,
+      passedCount,
+      symbolsScanned,
+      scannedCoins,
+      details: input.details ?? null,
+    };
+  }
+
+  public listActions(filters: UtaActionQueryFilters = {}): {
+    total: number;
+    actions: UtaActionRecord[];
+  } {
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (filters.sleeveId && filters.sleeveId !== 'ALL') {
+      where.push('sleeve_id = ?');
+      params.push(filters.sleeveId);
+    }
+    if (filters.category) {
+      where.push('category = ?');
+      params.push(filters.category);
+    }
+    if (filters.outcome) {
+      where.push('outcome = ?');
+      params.push(filters.outcome);
+    }
+    if (filters.symbol) {
+      const symUpper = filters.symbol.trim().toUpperCase();
+      if (symUpper) {
+        where.push('(UPPER(COALESCE(symbol, \'\')) = ? OR UPPER(symbols_scanned_json) LIKE ?)');
+        params.push(symUpper, `%"${symUpper}"%`);
+      }
+    }
+    if (filters.search) {
+      const q = filters.search.trim().toLowerCase();
+      if (q) {
+        const pattern = `%${q}%`;
+        where.push(
+          '(LOWER(summary) LIKE ? OR LOWER(action_type) LIKE ? OR LOWER(sleeve_id) LIKE ? OR LOWER(COALESCE(symbol, \'\')) LIKE ? OR LOWER(symbols_scanned_json) LIKE ?)'
+        );
+        params.push(pattern, pattern, pattern, pattern, pattern);
+      }
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM uta_portfolio_actions ${whereSql}`)
+      .get(...params) as { cnt: number };
+
+    const limit = Math.max(1, Math.min(500, filters.limit ?? 150));
+    const offset = Math.max(0, filters.offset ?? 0);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM uta_portfolio_actions
+        ${whereSql}
+        ORDER BY timestamp DESC, id DESC
+        LIMIT ? OFFSET ?
+      `)
+      .all(...params, limit, offset) as Array<{
+      id: number;
+      timestamp: number;
+      mode: UtaPortfolioMode;
+      sleeve_id: UtaSleeveId | 'PORTFOLIO';
+      timeframe: '4H' | '1D' | '1H' | 'INTRABAR' | null;
+      category: UtaActionCategory;
+      action_type: string;
+      outcome: UtaActionOutcome;
+      symbol: string | null;
+      side: 'LONG' | 'SHORT' | null;
+      summary: string;
+      scanned_count: number;
+      passed_count: number;
+      symbols_scanned_json: string;
+      scanned_coins_json: string;
+      details_json: string | null;
+    }>;
+
+    const actions: UtaActionRecord[] = rows.map((r) => {
+      let symbolsScanned: string[] = [];
+      let scannedCoins: UtaScannedCoinItem[] = [];
+      let details: Record<string, unknown> | null = null;
+      try {
+        symbolsScanned = JSON.parse(r.symbols_scanned_json) as string[];
+      } catch {
+        symbolsScanned = [];
+      }
+      try {
+        scannedCoins = JSON.parse(r.scanned_coins_json) as UtaScannedCoinItem[];
+      } catch {
+        scannedCoins = [];
+      }
+      try {
+        details = r.details_json ? (JSON.parse(r.details_json) as Record<string, unknown>) : null;
+      } catch {
+        details = null;
+      }
+      return {
+        id: r.id,
+        timestamp: r.timestamp,
+        mode: r.mode,
+        sleeveId: r.sleeve_id,
+        timeframe: r.timeframe,
+        category: r.category,
+        actionType: r.action_type,
+        outcome: r.outcome,
+        symbol: r.symbol,
+        side: r.side,
+        summary: r.summary,
+        scannedCount: r.scanned_count,
+        passedCount: r.passed_count,
+        symbolsScanned,
+        scannedCoins,
+        details,
+      };
+    });
+
+    return { total: countRow?.cnt ?? 0, actions };
+  }
+
+  public getActionStats(): UtaActionStats {
+    const agg = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total_events,
+          SUM(CASE WHEN category = 'SCAN' THEN 1 ELSE 0 END) AS scans_count,
+          SUM(CASE WHEN category IN ('ENTRY', 'PYRAMID_ADD') THEN 1 ELSE 0 END) AS entries_count,
+          SUM(CASE WHEN category = 'EXIT' THEN 1 ELSE 0 END) AS exits_count,
+          SUM(CASE WHEN category = 'SKIPPED' THEN 1 ELSE 0 END) AS skipped_count,
+          SUM(CASE WHEN category = 'REBALANCE' THEN 1 ELSE 0 END) AS rebalances_count,
+          SUM(CASE WHEN category = 'RISK' THEN 1 ELSE 0 END) AS risk_count,
+          MAX(timestamp) AS last_action_at
+        FROM uta_portfolio_actions
+      `)
+      .get() as {
+      total_events: number;
+      scans_count: number | null;
+      entries_count: number | null;
+      exits_count: number | null;
+      skipped_count: number | null;
+      rebalances_count: number | null;
+      risk_count: number | null;
+      last_action_at: number | null;
+    };
+
+    const symRows = this.db
+      .prepare(`
+        SELECT symbol, symbols_scanned_json
+        FROM uta_portfolio_actions
+        ORDER BY timestamp DESC, id DESC
+        LIMIT 300
+      `)
+      .all() as Array<{ symbol: string | null; symbols_scanned_json: string }>;
+
+    const uniqueSymbols = new Set<string>();
+    for (const r of symRows) {
+      if (r.symbol) uniqueSymbols.add(r.symbol);
+      try {
+        const list = JSON.parse(r.symbols_scanned_json) as string[];
+        for (const s of list) {
+          if (typeof s === 'string' && s) uniqueSymbols.add(s);
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    return {
+      totalEvents: agg?.total_events ?? 0,
+      scansCount: agg?.scans_count ?? 0,
+      entriesCount: agg?.entries_count ?? 0,
+      exitsCount: agg?.exits_count ?? 0,
+      skippedCount: agg?.skipped_count ?? 0,
+      rebalancesCount: agg?.rebalances_count ?? 0,
+      riskCount: agg?.risk_count ?? 0,
+      uniqueCoinsScanned: uniqueSymbols.size,
+      lastActionAt: agg?.last_action_at ?? null,
+    };
   }
 }

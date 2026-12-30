@@ -8,6 +8,7 @@ import {
   type AccountProvisionResult,
   type DashboardState,
   type PresetName,
+  type StrategyActionRecord,
   type TradingMode,
   type UpdateBotConfigInput,
 } from '../../shared/schemas/trading';
@@ -23,6 +24,7 @@ import {
 } from '../utils/strategySetup';
 import { BacktestPanel, type AppliedOptimizationParams } from './BacktestPanel';
 import { ProvisioningChecklistCard } from './ProvisioningChecklistCard';
+import { StrategyActionHistoryPanel } from './StrategyActionHistoryPanel';
 import { StrategyLabPanel, type LabWriteRequestFn } from './StrategyLabPanel';
 import { StrategySetupForm } from './StrategySetupForm';
 import {
@@ -30,7 +32,12 @@ import {
   type StrategyValidationResponse,
 } from './StrategyUploadPanel';
 
-type StrategyWorkspaceTab = 'live-sleeves' | 'library' | 'quick-backtest' | 'strategy-lab';
+type StrategyWorkspaceTab =
+  | 'live-sleeves'
+  | 'action-history'
+  | 'library'
+  | 'quick-backtest'
+  | 'strategy-lab';
 
 function formatEngineLabel(engine: string, short = false): string {
   switch (engine) {
@@ -95,6 +102,15 @@ interface SleevesStrategyViewProps {
     data?: { accountId: string; provisioning: AccountProvisionResult };
   }>;
   onLabWriteRequest: LabWriteRequestFn;
+  latestStrategyAction: StrategyActionRecord | null;
+  onTriggerScanSnapshot: (
+    accountId?: string
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: { ok: boolean; action: StrategyActionRecord };
+  }>;
+  initialWorkspaceTab?: StrategyWorkspaceTab;
 }
 
 export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
@@ -111,11 +127,14 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
   onDeleteStrategySpec,
   onSyncAccountToStrategy,
   onLabWriteRequest,
+  latestStrategyAction,
+  onTriggerScanSnapshot,
+  initialWorkspaceTab = 'live-sleeves',
 }) => {
   const { config, sleeves, accounts, isConsolidated, selectedAccountId, selectedAccountName, kpis } =
     state;
   const customStrategies = state.customStrategies ?? [];
-  const [workspaceTab, setWorkspaceTab] = useState<StrategyWorkspaceTab>('live-sleeves');
+  const [workspaceTab, setWorkspaceTab] = useState<StrategyWorkspaceTab>(initialWorkspaceTab);
 
   // Unified Setup Draft (1:1 parity with Strategy Lab)
   const [liveDraft, setLiveDraft] = useState<StrategySetupDraft>(() =>
@@ -509,6 +528,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         {(
           [
             { id: 'live-sleeves', label: 'Live Sleeves' },
+            { id: 'action-history', label: 'Action History' },
             { id: 'library', label: `Strategy Library (${customStrategies.length})` },
             { id: 'quick-backtest', label: 'Quick Backtest (Presets)' },
             { id: 'strategy-lab', label: 'Strategy Lab' },
@@ -535,7 +555,10 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
         })}
       </div>
 
-      {isConsolidated && accounts.length > 1 && workspaceTab !== 'strategy-lab' && (
+      {isConsolidated &&
+        accounts.length > 1 &&
+        workspaceTab !== 'strategy-lab' &&
+        workspaceTab !== 'action-history' && (
         <section className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="text-xs text-text-secondary min-w-0">
             Viewing{' '}
@@ -569,6 +592,17 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
             </select>
           </div>
         </section>
+      )}
+
+      {/* ACTION & COIN SCAN HISTORY */}
+      {workspaceTab === 'action-history' && (
+        <StrategyActionHistoryPanel
+          selectedAccountId={selectedAccountId}
+          targetAccountId={targetAccountId}
+          isConsolidated={isConsolidated}
+          latestAction={latestStrategyAction}
+          onTriggerScanSnapshot={onTriggerScanSnapshot}
+        />
       )}
 
       {/* LIVE SLEEVES — Unified 5-Section StrategySetupForm (1:1 Parity with Strategy Lab) */}

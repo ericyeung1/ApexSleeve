@@ -159,6 +159,7 @@ export class AccountRepository {
     const tx = this.db.transaction(() => {
       this.db.prepare('DELETE FROM agent_proposals WHERE account_id = ?').run(accountId);
       this.db.prepare('DELETE FROM agent_runs WHERE account_id = ?').run(accountId);
+      this.db.prepare('DELETE FROM strategy_action_history WHERE account_id = ?').run(accountId);
       this.db.prepare('DELETE FROM audit_logs WHERE account_id = ?').run(accountId);
       this.db.prepare('DELETE FROM equity_snapshots WHERE account_id = ?').run(accountId);
       this.db.prepare('DELETE FROM funding_events WHERE account_id = ?').run(accountId);

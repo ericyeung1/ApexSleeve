@@ -30,6 +30,7 @@ const UtaPortfolioView = lazy(() =>
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('overview');
   const [strategyEngineTab, setStrategyEngineTab] = useState<'single' | 'portfolio'>('single');
+  const [openHistoryOnSleeves, setOpenHistoryOnSleeves] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [killModalOpen, setKillModalOpen] = useState(false);
   const [refreshingPortfolio, setRefreshingPortfolio] = useState(false);
@@ -258,10 +259,26 @@ export default function App() {
     [guardWrite, socket]
   );
 
+  const handleTriggerScanSnapshot = useCallback(
+    (accountId?: string) => guardWrite(() => socket.triggerStrategyScanSnapshot(accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleSelectNavTab = useCallback((tab: NavTabId) => {
+    setOpenHistoryOnSleeves(false);
+    setActiveTab(tab);
+  }, []);
+
+  const handleOpenFullHistory = useCallback((engine: 'single' | 'portfolio') => {
+    setStrategyEngineTab(engine);
+    setOpenHistoryOnSleeves(true);
+    setActiveTab('sleeves');
+  }, []);
+
   return (
     <LayoutShell
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={handleSelectNavTab}
       selectedAccountId={socket.selectedAccountId}
       onSelectAccount={socket.selectAccount}
       state={socket.state}
@@ -319,7 +336,10 @@ export default function App() {
               onRefreshPortfolio={handleRefreshPortfolio}
               refreshingPortfolio={refreshingPortfolio}
               onSelectAccount={socket.selectAccount}
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleSelectNavTab}
+              latestStrategyAction={socket.latestStrategyAction}
+              onTriggerScanSnapshot={handleTriggerScanSnapshot}
+              onOpenFullHistory={handleOpenFullHistory}
             />
           )}
 
@@ -406,10 +426,16 @@ export default function App() {
                   onDeleteStrategySpec={handleDeleteStrategySpec}
                   onSyncAccountToStrategy={handleSyncAccountToStrategy}
                   onLabWriteRequest={handleLabWriteRequest}
+                  latestStrategyAction={socket.latestStrategyAction}
+                  onTriggerScanSnapshot={handleTriggerScanSnapshot}
+                  initialWorkspaceTab={openHistoryOnSleeves ? 'action-history' : 'live-sleeves'}
                 />
               ) : (
                 <Suspense fallback={<DashboardSkeleton />}>
-                  <UtaPortfolioView onAuthorizedRequest={handleLabWriteRequest} />
+                  <UtaPortfolioView
+                    onAuthorizedRequest={handleLabWriteRequest}
+                    initialSubTab={openHistoryOnSleeves ? 'history' : 'sleeves'}
+                  />
                 </Suspense>
               )}
             </div>

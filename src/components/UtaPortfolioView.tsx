@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   Copy,
   Download,
   FlaskConical,
+  History,
   KeyRound,
   Layers,
   Play,
@@ -18,14 +19,17 @@ import {
   buildPortableUtaPortfolioExport,
   formatUtaExportFilename,
   PROTECTED_LIVE_RUN_ID,
+  type UtaFlattenResult,
+  type UtaLabDataSourceMode,
   type UtaLabRunDetail,
   type UtaPortfolioMode,
   type UtaPortfolioStateResponse,
   type UtaSleeveId,
 } from '../../shared/schemas/utaPortfolioSpec';
 import type { MutationResult } from '../hooks/useTradingSocket';
+import { UtaActionHistoryPanel } from './UtaActionHistoryPanel';
 
-type UtaSubTab = 'sleeves' | 'lab' | 'safety';
+type UtaSubTab = 'sleeves' | 'history' | 'lab' | 'safety';
 
 interface UtaPortfolioViewProps {
   onAuthorizedRequest: <T>(
@@ -33,6 +37,7 @@ interface UtaPortfolioViewProps {
     method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     body?: Record<string, unknown>
   ) => Promise<MutationResult<T>>;
+  initialSubTab?: UtaSubTab;
 }
 
 const SLEEVE_ORDER: UtaSleeveId[] = [
@@ -44,6 +49,43 @@ const SLEEVE_ORDER: UtaSleeveId[] = [
   'XS_14D',
   'SPOT_BTC',
 ];
+
+const SUB_TABS: Array<{
+  id: UtaSubTab;
+  label: string;
+  mobileLabel: string;
+  Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
+}> = [
+  { id: 'sleeves', label: '7 Sleeves', mobileLabel: '7 Sleeves', Icon: Layers },
+  { id: 'history', label: 'Action History', mobileLabel: 'History', Icon: History },
+  { id: 'lab', label: 'Isolated Lab', mobileLabel: 'Lab', Icon: FlaskConical },
+  { id: 'safety', label: 'Subaccount & Safety', mobileLabel: 'Safety', Icon: KeyRound },
+];
+
+function handleFiniteNumberChange(
+  e: React.ChangeEvent<HTMLInputElement>,
+  setter: (value: number) => void
+): void {
+  const next = e.target.valueAsNumber;
+  if (Number.isFinite(next)) {
+    setter(next);
+  }
+}
+
+const LabMetricCard: React.FC<{
+  label: string;
+  value: string;
+  subText: string;
+  subClassName?: string;
+}> = ({ label, value, subText, subClassName = 'text-text-secondary' }) => (
+  <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
+    <div className="text-[11px] text-text-muted">{label}</div>
+    <div className="mt-1 font-mono text-base font-semibold tabular-nums text-text-primary">
+      {value}
+    </div>
+    <div className={`text-[11px] font-mono tabular-nums ${subClassName}`}>{subText}</div>
+  </div>
+);
 
 function formatUsd(value: number): string {
   const abs = Math.abs(value);
@@ -95,8 +137,10 @@ function getSleeveSummaryText(sleeveId: UtaSleeveId): string {
 
 export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   onAuthorizedRequest,
+  initialSubTab = 'sleeves',
 }) => {
-  const [subTab, setSubTab] = useState<UtaSubTab>('sleeves');
+  const [subTab, setSubTab] = useState<UtaSubTab>(initialSubTab);
+  const [historyRefreshSignal, setHistoryRefreshSignal] = useState(0);
   const [state, setState] = useState<UtaPortfolioStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -146,14 +190,17 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   const [savingSafety, setSavingSafety] = useState(false);
   const [evaluatingPaper, setEvaluatingPaper] = useState(false);
   const [fetchingPrem, setFetchingPrem] = useState(false);
+  const [flattening, setFlattening] = useState(false);
 
   // Lab runner state
+  const [labDataSourceMode, setLabDataSourceMode] = useState<UtaLabDataSourceMode>('BYBIT_REAL');
   const [labInitialEquity, setLabInitialEquity] = useState(2000);
   const [labDays, setLabDays] = useState(180);
   const [labRebalFeeBps, setLabRebalFeeBps] = useState(10);
   const [labBorrowAprPct, setLabBorrowAprPct] = useState(12);
   const [labRunning, setLabRunning] = useState(false);
   const [selectedRun, setSelectedRun] = useState<UtaLabRunDetail | null>(null);
+  const hasLoadedInitialRunRef = useRef(false);
 
   const syncDraftsFromState = useCallback((data: UtaPortfolioStateResponse) => {
     const toggles = {} as Record<UtaSleeveId, boolean>;
@@ -190,8 +237,11 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       const data = (await res.json()) as UtaPortfolioStateResponse;
       setState(data);
       syncDraftsFromState(data);
-      if (data.recentRuns.length > 0 && !selectedRun) {
-        const latestRes = await fetch(`/api/uta-portfolio/runs/${encodeURIComponent(data.recentRuns[0].id)}`);
+      if (data.recentRuns.length > 0 && !hasLoadedInitialRunRef.current) {
+        hasLoadedInitialRunRef.current = true;
+        const latestRes = await fetch(
+          `/api/uta-portfolio/runs/${encodeURIComponent(data.recentRuns[0].id)}`
+        );
         if (latestRes.ok) {
           setSelectedRun((await latestRes.json()) as UtaLabRunDetail);
         }
@@ -201,7 +251,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [selectedRun, syncDraftsFromState]);
+  }, [syncDraftsFromState]);
 
   useEffect(() => {
     void fetchUtaState();
@@ -413,6 +463,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     setEvaluatingPaper(false);
     if (res.ok && res.data) {
       setState(res.data);
+      setHistoryRefreshSignal((v) => v + 1);
       setStatusNotice({
         type: 'ok',
         text: `Evaluated isolated paper rebalance snapshot ($${res.data.runtime.paperEquityUsdt.toLocaleString()}).`,
@@ -442,6 +493,31 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     }
   };
 
+  const handleEmergencyFlatten = async () => {
+    setFlattening(true);
+    setStatusNotice(null);
+    const res = await onAuthorizedRequest<UtaFlattenResult>(
+      '/api/uta-portfolio/flatten',
+      'POST'
+    );
+    setFlattening(false);
+    if (res.ok && res.data) {
+      await fetchUtaState();
+      setHistoryRefreshSignal((v) => v + 1);
+      setStatusNotice({
+        type: res.data.ok ? 'ok' : 'error',
+        text: res.data.ok
+          ? `Flattened dedicated subaccount "${res.data.subaccountId}": closed ${res.data.closedPositions.length} position(s), cancelled orders.`
+          : `Flatten completed with errors (${res.data.errors.join('; ')})`,
+      });
+    } else if (!res.needsAuth) {
+      setStatusNotice({
+        type: 'error',
+        text: res.error ?? 'Emergency flatten failed',
+      });
+    }
+  };
+
   const handleRunLabBacktest = async (e: React.FormEvent) => {
     e.preventDefault();
     setLabRunning(true);
@@ -450,11 +526,12 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       '/api/uta-portfolio/lab/run',
       'POST',
       {
+        dataSourceMode: labDataSourceMode,
         initialEquityUsdt: labInitialEquity,
         days: labDays,
         rebalanceFeeBps: labRebalFeeBps,
         usdtBorrowAprPct: labBorrowAprPct,
-        useLiveBybitPremFetch: false,
+        useLiveBybitPremFetch: labDataSourceMode === 'BYBIT_REAL',
       }
     );
     setLabRunning(false);
@@ -463,7 +540,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       await fetchUtaState();
       setStatusNotice({
         type: 'ok',
-        text: `Backtest complete: Final ${formatUsd(res.data.finalEquityUsdt)} | CAGR ${formatSignedPct(res.data.cagrPct)} | Sharpe ${res.data.sharpe.toFixed(2)}.`,
+        text: `Backtest complete [${res.data.dataSourceMode}]: Final ${formatUsd(res.data.finalEquityUsdt)} | CAGR ${formatSignedPct(res.data.cagrPct)} | Sharpe ${res.data.sharpe.toFixed(2)}.`,
       });
     } else if (!res.needsAuth) {
       setStatusNotice({ type: 'error', text: res.error ?? 'UTA Lab backtest failed' });
@@ -569,52 +646,32 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
             <div
               role="tablist"
               aria-label="UTA Portfolio sections"
-              className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto items-center gap-1 rounded-lg bg-surface p-1 border border-border-subtle"
+              className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto items-center gap-1 rounded-lg bg-surface p-1 border border-border-subtle"
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={subTab === 'sleeves'}
-                onClick={() => setSubTab('sleeves')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap min-h-[36px] ${
-                  subTab === 'sleeves'
-                    ? 'bg-accent-primary text-white'
-                    : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
-                }`}
-              >
-                <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>7 Sleeves</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={subTab === 'lab'}
-                onClick={() => setSubTab('lab')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap min-h-[36px] ${
-                  subTab === 'lab'
-                    ? 'bg-accent-primary text-white'
-                    : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
-                }`}
-              >
-                <FlaskConical className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="sm:hidden">Lab</span>
-                <span className="hidden sm:inline">Isolated Lab</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={subTab === 'safety'}
-                onClick={() => setSubTab('safety')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap min-h-[36px] ${
-                  subTab === 'safety'
-                    ? 'bg-accent-primary text-white'
-                    : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
-                }`}
-              >
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="sm:hidden">Safety</span>
-                <span className="hidden sm:inline">Subaccount &amp; Safety</span>
-              </button>
+              {SUB_TABS.map(({ id, label, mobileLabel, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={subTab === id}
+                  onClick={() => setSubTab(id)}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap min-h-[36px] ${
+                    subTab === id
+                      ? 'bg-accent-primary text-white'
+                      : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden={true} />
+                  {mobileLabel === label ? (
+                    <span>{label}</span>
+                  ) : (
+                    <>
+                      <span className="sm:hidden">{mobileLabel}</span>
+                      <span className="hidden sm:inline">{label}</span>
+                    </>
+                  )}
+                </button>
+              ))}
             </div>
           </div>
         </div>
@@ -675,6 +732,16 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                 data-testid="uta-runtime-mode"
               >
                 {spec.mode} · {spec.enabled ? 'ENABLED' : 'DISABLED'}
+              </span>
+              <span
+                data-testid="uta-scheduler-badge"
+                className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                  runtime.schedulerRunning
+                    ? 'border-semantic-green/40 bg-semantic-green-muted/30 text-semantic-green'
+                    : 'border-border-strong bg-surface-elevated text-text-muted'
+                }`}
+              >
+                {runtime.schedulerRunning ? 'SCHED ON' : 'SCHED IDLE'}
               </span>
             </div>
             <div className="mt-0.5 text-[11px] text-text-muted truncate">
@@ -923,8 +990,21 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
               </div>
               <form
                 onSubmit={(e) => void handleRunLabBacktest(e)}
-                className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 items-end w-full lg:w-auto"
+                className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end w-full lg:w-auto"
               >
+                <label className="col-span-2 sm:col-span-1 flex flex-col gap-1 text-[11px] text-text-muted">
+                  <span>Data Source</span>
+                  <select
+                    aria-label="UTA Lab Data Source Mode"
+                    data-testid="uta-lab-datasource-select"
+                    value={labDataSourceMode}
+                    onChange={(e) => setLabDataSourceMode(e.target.value as UtaLabDataSourceMode)}
+                    className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-text-primary min-h-[38px]"
+                  >
+                    <option value="BYBIT_REAL">BYBIT_REAL (Live V5)</option>
+                    <option value="SYNTHETIC_DEMO">SYNTHETIC_DEMO</option>
+                  </select>
+                </label>
                 <label className="flex flex-col gap-1 text-[11px] text-text-muted">
                   <span>Start Equity ($)</span>
                   <input
@@ -932,7 +1012,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     min="100"
                     step="100"
                     value={labInitialEquity}
-                    onChange={(e) => setLabInitialEquity(Number(e.target.value) || 2000)}
+                    onChange={(e) => handleFiniteNumberChange(e, setLabInitialEquity)}
                     className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -943,7 +1023,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     min="30"
                     max="730"
                     value={labDays}
-                    onChange={(e) => setLabDays(Number(e.target.value) || 180)}
+                    onChange={(e) => handleFiniteNumberChange(e, setLabDays)}
                     className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -955,7 +1035,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     max="100"
                     step="1"
                     value={labRebalFeeBps}
-                    onChange={(e) => setLabRebalFeeBps(Number(e.target.value) || 0)}
+                    onChange={(e) => handleFiniteNumberChange(e, setLabRebalFeeBps)}
                     className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -967,7 +1047,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     max="100"
                     step="0.5"
                     value={labBorrowAprPct}
-                    onChange={(e) => setLabBorrowAprPct(Number(e.target.value) || 0)}
+                    onChange={(e) => handleFiniteNumberChange(e, setLabBorrowAprPct)}
                     className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -988,70 +1068,63 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
             <div className="space-y-5" data-testid="uta-lab-results">
               {/* Run Metrics Grid */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
-                  <div className="text-[11px] text-text-muted">Final Equity</div>
-                  <div className="mt-1 font-mono text-base font-semibold tabular-nums text-text-primary">
-                    {formatUsd(selectedRun.metrics.finalEquityUsdt)}
-                  </div>
-                  <div
-                    className={`text-[11px] font-mono tabular-nums ${
-                      selectedRun.metrics.totalReturnPct >= 0
-                        ? 'text-semantic-green'
-                        : 'text-semantic-red'
-                    }`}
-                  >
-                    {formatSignedPct(selectedRun.metrics.totalReturnPct)} ({selectedRun.days}d)
-                  </div>
-                </div>
-
-                <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
-                  <div className="text-[11px] text-text-muted">CAGR / Sharpe</div>
-                  <div className="mt-1 font-mono text-base font-semibold tabular-nums text-text-primary">
-                    {formatSignedPct(selectedRun.metrics.cagrPct)}
-                  </div>
-                  <div className="text-[11px] font-mono tabular-nums text-text-secondary">
-                    Sharpe {selectedRun.metrics.sharpe.toFixed(2)} · Max DD{' '}
-                    {selectedRun.metrics.maxDrawdownPct.toFixed(1)}%
-                  </div>
-                </div>
-
-                <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
-                  <div className="text-[11px] text-text-muted">Trades &amp; Win Rate</div>
-                  <div className="mt-1 font-mono text-base font-semibold tabular-nums text-text-primary">
-                    {selectedRun.metrics.totalTrades} trades
-                  </div>
-                  <div className="text-[11px] font-mono tabular-nums text-text-secondary">
-                    Win {selectedRun.metrics.winRatePct.toFixed(1)}% · Avg Lev{' '}
-                    {selectedRun.metrics.avgGrossLeverage.toFixed(2)}x
-                  </div>
-                </div>
-
-                <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3.5">
-                  <div className="text-[11px] text-text-muted">Rebal Fees &amp; Borrow APR</div>
-                  <div className="mt-1 font-mono text-base font-semibold tabular-nums text-text-primary">
-                    {formatUsd(
-                      selectedRun.metrics.totalRebalanceFeesUsdt +
-                        selectedRun.metrics.totalBorrowInterestUsdt
-                    )}
-                  </div>
-                  <div className="text-[11px] font-mono tabular-nums text-text-muted">
-                    Rebal {formatUsd(selectedRun.metrics.totalRebalanceFeesUsdt)} · Borrow{' '}
-                    {formatUsd(selectedRun.metrics.totalBorrowInterestUsdt)}
-                  </div>
-                </div>
+                <LabMetricCard
+                  label="Final Equity"
+                  value={formatUsd(selectedRun.metrics.finalEquityUsdt)}
+                  subText={`${formatSignedPct(selectedRun.metrics.totalReturnPct)} (${selectedRun.days}d)`}
+                  subClassName={
+                    selectedRun.metrics.totalReturnPct >= 0
+                      ? 'text-semantic-green'
+                      : 'text-semantic-red'
+                  }
+                />
+                <LabMetricCard
+                  label="CAGR / Sharpe"
+                  value={formatSignedPct(selectedRun.metrics.cagrPct)}
+                  subText={`Sharpe ${selectedRun.metrics.sharpe.toFixed(2)} · Max DD ${selectedRun.metrics.maxDrawdownPct.toFixed(1)}%`}
+                />
+                <LabMetricCard
+                  label="Trades & Win Rate"
+                  value={`${selectedRun.metrics.totalTrades} trades`}
+                  subText={`Win ${selectedRun.metrics.winRatePct.toFixed(1)}% · Avg Lev ${selectedRun.metrics.avgGrossLeverage.toFixed(2)}x`}
+                />
+                <LabMetricCard
+                  label="Rebal Fees & Borrow APR"
+                  value={formatUsd(
+                    selectedRun.metrics.totalRebalanceFeesUsdt +
+                      selectedRun.metrics.totalBorrowInterestUsdt
+                  )}
+                  subText={`Rebal ${formatUsd(selectedRun.metrics.totalRebalanceFeesUsdt)} · Borrow ${formatUsd(selectedRun.metrics.totalBorrowInterestUsdt)}`}
+                  subClassName="text-text-muted"
+                />
               </div>
 
               {/* Equity Curve SVG */}
               {equitySvg && (
                 <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 sm:p-5">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                    <div>
-                      <h4 className="text-sm font-semibold text-text-primary">
-                        Portfolio Equity Curve · {selectedRun.name}
-                      </h4>
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-sm font-semibold text-text-primary">
+                          Portfolio Equity Curve · {selectedRun.name}
+                        </h4>
+                        <span
+                          data-testid="uta-run-datasource-badge"
+                          className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                            selectedRun.dataSourceMode === 'BYBIT_REAL'
+                              ? 'border-semantic-green/50 bg-semantic-green-muted/35 text-semantic-green'
+                              : 'border-semantic-amber/50 bg-semantic-amber-muted/40 text-semantic-amber'
+                          }`}
+                        >
+                          {selectedRun.dataSourceMode === 'BYBIT_REAL'
+                            ? 'BYBIT_REAL DATA'
+                            : 'SYNTHETIC_DEMO (NOT REAL BYBIT)'}
+                        </span>
+                      </div>
                       <p className="text-[11px] font-mono text-text-muted tabular-nums">
                         {equitySvg.startDate} to {equitySvg.endDate} · Low{' '}
                         {formatUsd(equitySvg.minVal)} · Peak {formatUsd(equitySvg.maxVal)}
+                        {selectedRun.dataSourceNote ? ` · ${selectedRun.dataSourceNote}` : ''}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1080,7 +1153,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                         >
                           {state.recentRuns.map((r) => (
                             <option key={r.id} value={r.id}>
-                              {r.name} ({formatSignedPct(r.totalReturnPct)})
+                              [{r.dataSourceMode}] {r.name} ({formatSignedPct(r.totalReturnPct)})
                             </option>
                           ))}
                         </select>
@@ -1217,6 +1290,21 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                 </button>
               )}
             </div>
+
+            {!runtime.encryptionKeyConfigured && (
+              <div
+                data-testid="uta-encryption-warning"
+                className="rounded-md border border-semantic-red/50 bg-semantic-red-muted/30 px-3.5 py-2.5 text-xs text-semantic-red flex items-start gap-2"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <span className="font-semibold">Fail-Closed Encryption Active:</span> Neither{' '}
+                  <span className="font-mono">ACCOUNT_ENCRYPTION_KEY</span> nor{' '}
+                  <span className="font-mono">APP_AUTH_SECRET</span> is set. Configure one before
+                  binding API keys or enabling LIVE mode.
+                </div>
+              </div>
+            )}
 
             {spec.subaccount.dedicatedSubaccountId && (
               <div className="rounded-md border border-semantic-green/40 bg-semantic-green-muted/25 px-3.5 py-2.5 text-xs space-y-1">
@@ -1429,7 +1517,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     max="5.0"
                     step="0.1"
                     value={probeMmrBuffer}
-                    onChange={(e) => setProbeMmrBuffer(Number(e.target.value) || 1.2)}
+                    onChange={(e) => handleFiniteNumberChange(e, setProbeMmrBuffer)}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1459,9 +1547,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       min="0"
                       step="500000"
                       value={shortCapEquityThreshold}
-                      onChange={(e) =>
-                        setShortCapEquityThreshold(Number(e.target.value) || 5_000_000)
-                      }
+                      onChange={(e) => handleFiniteNumberChange(e, setShortCapEquityThreshold)}
                       className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
                     />
                   </label>
@@ -1472,7 +1558,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       min="1000"
                       step="25000"
                       value={shortCapMaxPerSlot}
-                      onChange={(e) => setShortCapMaxPerSlot(Number(e.target.value) || 350_000)}
+                      onChange={(e) => handleFiniteNumberChange(e, setShortCapMaxPerSlot)}
                       className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
                     />
                   </label>
@@ -1515,6 +1601,21 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       : `Fetch prem_4h (${runtime.premCacheBars} bars)`}
                   </span>
                 </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    flattening ||
+                    !spec.subaccount.dedicatedSubaccountId ||
+                    !spec.subaccount.hasStoredCredentials
+                  }
+                  onClick={() => void handleEmergencyFlatten()}
+                  data-testid="uta-emergency-flatten-btn"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-semantic-red/60 bg-semantic-red-muted/35 px-3 py-2 text-xs font-semibold text-semantic-red hover:bg-semantic-red-muted/55 disabled:opacity-45 min-h-[38px]"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{flattening ? 'Flattening...' : 'Emergency Flatten (UTA Sub)'}</span>
+                </button>
               </div>
             </form>
 
@@ -1552,6 +1653,13 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
             )}
           </section>
         </div>
+      )}
+      {subTab === 'history' && (
+        <UtaActionHistoryPanel
+          onRunPaperEval={handleRunPaperEval}
+          evaluatingPaper={evaluatingPaper}
+          refreshSignal={historyRefreshSignal}
+        />
       )}
     </div>
   );

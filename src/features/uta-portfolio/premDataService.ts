@@ -198,74 +198,102 @@ export class PremDataService {
 
   /**
    * Fetches confirmed closed 4H premium index bars from Bybit V5
-   * `/v5/market/premium-index-price-kline` with exponential backoff and stores
-   * them strictly in `uta_portfolio_prem_cache`.
+   * `/v5/market/premium-index-price-kline` with exponential backoff and backward
+   * cursor pagination (up to 6,000 bars), storing them strictly in `uta_portfolio_prem_cache`.
    */
   public async fetchPrem4hForSymbol(
     symbol: string,
     opts?: { limit?: number; endTimeMs?: number; maxRetries?: number }
   ): Promise<Prem4hBar[]> {
     const cleanSymbol = symbol.trim().toUpperCase();
-    const limit = Math.max(1, Math.min(1000, opts?.limit ?? 600));
+    const targetBars = Math.max(1, Math.min(6000, opts?.limit ?? 600));
     const maxRetries = opts?.maxRetries ?? 3;
     const baseUrl = this.publicBybitClient.getPublicRestBaseUrl();
     const currentOpen = alignTo4hUtcOpen(Date.now());
+    const maxPages = Math.min(6, Math.ceil(targetBars / 950) + (targetBars > 1000 ? 1 : 0));
 
     this.isIdle = false;
     try {
-      let attempt = 0;
-      let delayMs = 300;
-      while (true) {
-        try {
-          await this.paceRateLimit();
-          const params = new URLSearchParams({
-            category: 'linear',
-            symbol: cleanSymbol,
-            interval: '240',
-            limit: String(limit),
-          });
-          if (opts?.endTimeMs && Number.isFinite(opts.endTimeMs)) {
-            params.set('end', String(Math.floor(opts.endTimeMs)));
-          }
+      const byOpen = new Map<number, Prem4hBar>();
+      let endCursorMs: number | undefined =
+        opts?.endTimeMs && Number.isFinite(opts.endTimeMs) ? Math.floor(opts.endTimeMs) : undefined;
 
-          const url = `${baseUrl}/v5/market/premium-index-price-kline?${params.toString()}`;
-          const res = await this.fetchImpl(url, {
-            method: 'GET',
-            headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(7000),
-          });
+      for (let page = 0; page < maxPages && byOpen.size < targetBars; page += 1) {
+        const pageLimit = Math.min(1000, Math.max(1, targetBars - byOpen.size + (page > 0 ? 5 : 0)));
+        let attempt = 0;
+        let delayMs = 300;
+        let rawList: string[][] = [];
 
-          if (!res.ok) {
-            throw new Error(`Bybit premium kline HTTP ${res.status}`);
-          }
-          const body = (await res.json()) as BybitPremiumKlineResponse;
-          if (body.retCode !== 0) {
-            throw new Error(`Bybit premium kline error ${body.retCode}: ${body.retMsg}`);
-          }
-
-          const rawList = body.result?.list ?? [];
-          const parsed: Prem4hBar[] = [];
-          for (const row of rawList) {
-            if (!Array.isArray(row) || row.length < 5) continue;
-            const openTime = Number(row[0]);
-            const open = Number(row[1]);
-            const high = Number(row[2]);
-            const low = Number(row[3]);
-            const close = Number(row[4]);
-            if (
-              !Number.isFinite(openTime) ||
-              !Number.isFinite(open) ||
-              !Number.isFinite(high) ||
-              !Number.isFinite(low) ||
-              !Number.isFinite(close)
-            ) {
-              continue;
+        while (true) {
+          try {
+            await this.paceRateLimit();
+            const params = new URLSearchParams({
+              category: 'linear',
+              symbol: cleanSymbol,
+              interval: '240',
+              limit: String(pageLimit),
+            });
+            if (endCursorMs !== undefined && endCursorMs > 0) {
+              params.set('end', String(endCursorMs));
             }
-            // Enforce exact 4H UTC boundary and strictly confirmed (closed) bars
-            if (openTime % FOUR_HOURS_MS !== 0 || openTime >= currentOpen) {
-              continue;
+
+            const url = `${baseUrl}/v5/market/premium-index-price-kline?${params.toString()}`;
+            const res = await this.fetchImpl(url, {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+              signal: AbortSignal.timeout(7000),
+            });
+
+            if (!res.ok) {
+              throw new Error(`Bybit premium kline HTTP ${res.status}`);
             }
-            parsed.push({
+            const body = (await res.json()) as BybitPremiumKlineResponse;
+            if (body.retCode !== 0) {
+              throw new Error(`Bybit premium kline error ${body.retCode}: ${body.retMsg}`);
+            }
+            rawList = body.result?.list ?? [];
+            break;
+          } catch (err) {
+            attempt += 1;
+            if (attempt >= maxRetries) {
+              if (byOpen.size > 0) {
+                rawList = [];
+                break;
+              }
+              throw err;
+            }
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            delayMs *= 2;
+          }
+        }
+
+        if (rawList.length === 0) break;
+
+        let oldestInPage = Infinity;
+        let added = 0;
+        for (const row of rawList) {
+          if (!Array.isArray(row) || row.length < 5) continue;
+          const openTime = Number(row[0]);
+          const open = Number(row[1]);
+          const high = Number(row[2]);
+          const low = Number(row[3]);
+          const close = Number(row[4]);
+          if (
+            !Number.isFinite(openTime) ||
+            !Number.isFinite(open) ||
+            !Number.isFinite(high) ||
+            !Number.isFinite(low) ||
+            !Number.isFinite(close)
+          ) {
+            continue;
+          }
+          if (openTime < oldestInPage) oldestInPage = openTime;
+          // Enforce exact 4H UTC boundary and strictly confirmed (closed) bars
+          if (openTime % FOUR_HOURS_MS !== 0 || openTime >= currentOpen) {
+            continue;
+          }
+          if (!byOpen.has(openTime)) {
+            byOpen.set(openTime, {
               symbol: cleanSymbol,
               openTime,
               closeTime: openTime + FOUR_HOURS_MS - 1,
@@ -274,22 +302,19 @@ export class PremDataService {
               low,
               close,
             });
+            added += 1;
           }
-
-          parsed.sort((a, b) => a.openTime - b.openTime);
-          if (parsed.length > 0) {
-            this.repo.upsertPrem4hBars(parsed);
-          }
-          return parsed;
-        } catch (err) {
-          attempt += 1;
-          if (attempt >= maxRetries) {
-            throw err;
-          }
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-          delayMs *= 2;
         }
+
+        if (!Number.isFinite(oldestInPage) || added === 0) break;
+        endCursorMs = oldestInPage - 1;
       }
+
+      const parsed = Array.from(byOpen.values()).sort((a, b) => a.openTime - b.openTime);
+      if (parsed.length > 0) {
+        this.repo.upsertPrem4hBars(parsed);
+      }
+      return parsed;
     } finally {
       this.isIdle = true;
     }

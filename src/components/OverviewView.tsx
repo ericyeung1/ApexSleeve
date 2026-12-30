@@ -13,6 +13,7 @@ import type {
   NetExposureStatus,
   PortfolioRefreshResponse,
   Position,
+  StrategyActionRecord,
   UpdatePositionStopsInput,
 } from '../../shared/schemas/trading';
 import type { MutationResult } from '../hooks/useTradingSocket';
@@ -26,6 +27,7 @@ import {
 import { getModeTextClass } from '../utils/modeStyles';
 import { EditStopsModal } from './EditStopsModal';
 import { ManualOrderModal } from './ManualOrderModal';
+import { OverviewStrategyActivityPanel } from './OverviewStrategyActivityPanel';
 import { PartialCloseModal } from './PartialCloseModal';
 import { RebalancePreviewPanel } from './RebalancePreviewPanel';
 import { EmptyPanelState } from './StateViews';
@@ -55,6 +57,15 @@ interface OverviewViewProps {
   refreshingPortfolio?: boolean;
   onSelectAccount: (accountId: string) => void;
   onNavigateTab: (tab: NavTabId) => void;
+  latestStrategyAction?: StrategyActionRecord | null;
+  onTriggerScanSnapshot?: (
+    accountId?: string
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: { ok: boolean; action: StrategyActionRecord };
+  }>;
+  onOpenFullHistory?: (engine: 'single' | 'portfolio') => void;
 }
 
 function formatExposureStatusLabel(status: NetExposureStatus): { label: string; className: string } {
@@ -97,6 +108,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   refreshingPortfolio = false,
   onSelectAccount,
   onNavigateTab,
+  latestStrategyAction = null,
+  onTriggerScanSnapshot,
+  onOpenFullHistory,
 }) => {
   const {
     kpis,
@@ -731,6 +745,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </section>
       )}
+
+      {/* Recent Strategy Activity (Account · Strategy · Action Performed) */}
+      <OverviewStrategyActivityPanel
+        selectedAccountId={selectedAccountId}
+        targetAccountId={isConsolidated ? (accounts[0]?.id ?? 'default') : selectedAccountId}
+        isConsolidated={isConsolidated}
+        latestStrategyAction={latestStrategyAction}
+        onTriggerScanSnapshot={onTriggerScanSnapshot}
+        onOpenFullHistory={(engine) => {
+          if (onOpenFullHistory) {
+            onOpenFullHistory(engine);
+          } else {
+            onNavigateTab('sleeves');
+          }
+        }}
+      />
 
       {/* Live Positions — Desktop Compact Table + Mobile Stacked Cards */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">

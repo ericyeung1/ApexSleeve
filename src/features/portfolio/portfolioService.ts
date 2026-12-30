@@ -16,7 +16,9 @@ import {
   type RebalancePreviewCandidate,
   type RebalancePreviewExit,
   type RebalancePreviewResponse,
+  type ScannedCoinItem,
   type SleeveState,
+  type StrategyActionRecord,
   type SystemLog,
   type SystemLogLevel,
   type Timeframe,
@@ -51,7 +53,7 @@ import { collectPhase2Notices } from '../strategy-engine/strategyRoutes';
 import {
   shouldSyncLiveEquityBaseline,
 } from '../accounts/portfolioSyncMath';
-import type { PortfolioRepository } from './portfolioRepository';
+import type { PortfolioRepository, RecordStrategyActionInput } from './portfolioRepository';
 
 function getUtcDateString(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
@@ -168,6 +170,7 @@ export class PortfolioService {
   private executionService!: ExecutionService;
   private onStateChanged?: () => void;
   private onLogAppended?: (log: SystemLog) => void;
+  private onActionAppended?: (action: StrategyActionRecord) => void;
   private getAgentDeskSummary?: () => { agentRuns: AgentRun[]; pendingProposalCount: number };
   private rebalanceTimer: NodeJS.Timeout | null = null;
   private activeCompiledSpec: CompiledStrategySpec | null = null;
@@ -371,6 +374,24 @@ export class PortfolioService {
     for (const notice of notices) {
       this.log('WARN', 'StrategyEngine', notice);
     }
+    this.recordStrategyAction({
+      strategyId: spec.id,
+      strategyName: spec.name,
+      timeframe: spec.universe.timeframe,
+      category: 'CONFIG',
+      actionType: 'STRATEGY_ACTIVATED',
+      outcome: 'EXECUTED',
+      summary: `Activated "${spec.name}" (${spec.universe.symbolMode}, ${customSleeves.length} sleeves @ ${spec.universe.timeframe})`,
+      scannedCount: supportedSymbols.length,
+      passedCount: supportedSymbols.length,
+      symbolsScanned: supportedSymbols,
+      details: {
+        symbolMode: spec.universe.symbolMode,
+        sizingMode: spec.risk.sizingMode,
+        maxLeverage: spec.risk.maxLeverage,
+        marginMode: spec.risk.marginMode,
+      },
+    });
 
     this.onStateChanged?.();
     return { notices };
@@ -638,6 +659,47 @@ export class PortfolioService {
       'DynamicScanner',
       `Scanned Bybit linear perps -> ${candidates.length} passed liquidity/age/spread -> capped to top ${topNSymbols.length} (rankBy=${spec.universe.rankBy}, tracking ${mergedSymbols.length} total incl. open positions)`
     );
+
+    const topNSet = new Set(topNSymbols);
+    const scannedCoins: ScannedCoinItem[] = candidates.slice(0, Math.max(topN, 30)).map((c, idx) => {
+      const fSnap = this.marketData.getFundingSnapshot(c.symbol);
+      return {
+        symbol: c.symbol,
+        rank: idx + 1,
+        price: c.lastPrice,
+        ret24hPct: Number(c.price24hPct.toFixed(2)),
+        turnover24hUsdt: Math.round(c.turnover24h),
+        spreadBps: Number(c.spreadBps.toFixed(2)),
+        funding24hPct: fSnap ? Number((fSnap.sumFunding24h * 100).toFixed(4)) : null,
+        fundingIntervalHour: c.fundingIntervalHour,
+        listingAgeDays: c.listingAgeDays,
+        decision: topNSet.has(c.symbol) ? 'SELECTED_TOP_N' : 'PASSED_BELOW_CUTOFF',
+        reason: topNSet.has(c.symbol)
+          ? `Ranked #${idx + 1} (${spec.universe.rankBy}) — selected into Top-${topN}`
+          : `Passed liquidity/age/spread filters (rank #${idx + 1}, outside Top-${topN})`,
+      };
+    });
+    this.recordStrategyAction({
+      strategyId: spec.id,
+      strategyName: spec.name,
+      timeframe: spec.universe.timeframe,
+      category: 'SCAN',
+      actionType: 'DYNAMIC_UNIVERSE_SCAN',
+      outcome: 'SCANNED',
+      summary: `Scanned Bybit linear perps (${candidates.length} passed filters) -> selected Top-${topNSymbols.length} by ${spec.universe.rankBy}: ${topNSymbols.slice(0, 6).join(', ')}${topNSymbols.length > 6 ? ` +${topNSymbols.length - 6} more` : ''}`,
+      scannedCount: candidates.length,
+      passedCount: topNSymbols.length,
+      symbolsScanned: candidates.slice(0, 80).map((c) => c.symbol),
+      scannedCoins,
+      details: {
+        rankBy: spec.universe.rankBy,
+        topN,
+        minDailyQuoteVolumeUsdt: spec.universe.minDailyQuoteVolumeUsdt ?? 10_000_000,
+        minListingAgeDays: spec.universe.minListingAgeDays ?? 5,
+        maxSpreadBps: spec.universe.maxSpreadBps ?? 10,
+        trackedWithOpenCount: mergedSymbols.length,
+      },
+    });
     this.onStateChanged?.();
     return mergedSymbols;
   }
@@ -675,6 +737,15 @@ export class PortfolioService {
         'StrategyEngine',
         `Deactivated custom strategy "${prevId ?? 'unknown'}" and restored built-in preset ${restoredPreset}`
       );
+      this.recordStrategyAction({
+        strategyId: null,
+        strategyName: restoredPreset,
+        category: 'CONFIG',
+        actionType: 'STRATEGY_DEACTIVATED',
+        outcome: 'EXECUTED',
+        summary: `Deactivated custom strategy "${prevId ?? 'unknown'}" and restored ${restoredPreset}`,
+        symbolsScanned: restoredSymbols,
+      });
       this.onStateChanged?.();
     }
   }
@@ -716,6 +787,12 @@ export class PortfolioService {
       'AccountControl',
       `${paused ? 'Paused' : 'Resumed'} automated strategy execution for ${this.accountName}`
     );
+    this.recordStrategyAction({
+      category: 'CONFIG',
+      actionType: paused ? 'BOT_PAUSED' : 'BOT_RESUMED',
+      outcome: 'EXECUTED',
+      summary: `${paused ? 'Paused' : 'Resumed'} automated strategy execution`,
+    });
     this.onStateChanged?.();
     return this.getConfig();
   }
@@ -791,11 +868,21 @@ export class PortfolioService {
 
   public attachExecutionService(
     executionService: ExecutionService,
-    hooks: { onStateChanged: () => void; onLogAppended: (log: SystemLog) => void }
+    hooks: {
+      onStateChanged: () => void;
+      onLogAppended: (log: SystemLog) => void;
+      onActionAppended?: (action: StrategyActionRecord) => void;
+    }
   ): void {
     this.executionService = executionService;
     this.onStateChanged = hooks.onStateChanged;
     this.onLogAppended = hooks.onLogAppended;
+    this.onActionAppended = hooks.onActionAppended;
+    if (typeof executionService.setActionRecorder === 'function') {
+      executionService.setActionRecorder((evt) => {
+        this.recordStrategyAction(evt);
+      });
+    }
     const persistedTs =
       typeof executionService.getPersistedLastSpotRebalanceAt === 'function'
         ? executionService.getPersistedLastSpotRebalanceAt()
@@ -821,6 +908,71 @@ export class PortfolioService {
         return 'Market';
       });
     }
+  }
+
+  public recordStrategyAction(
+    input: Omit<RecordStrategyActionInput, 'strategyId' | 'strategyName' | 'timeframe'> & {
+      strategyId?: string | null;
+      strategyName?: string;
+      timeframe?: string | null;
+    }
+  ): StrategyActionRecord {
+    const activeSpec = this.activeCompiledSpec?.spec ?? null;
+    const record = this.portfolioRepo.recordStrategyAction({
+      ...input,
+      strategyId:
+        input.strategyId !== undefined
+          ? input.strategyId
+          : (activeSpec?.id ?? this.config.activeCustomStrategyId ?? null),
+      strategyName: input.strategyName ?? activeSpec?.name ?? this.config.preset,
+      timeframe:
+        input.timeframe !== undefined ? input.timeframe : this.getPrimaryTimeframe(),
+    });
+    this.onActionAppended?.(record);
+    return record;
+  }
+
+  public async runStrategyScanSnapshot(): Promise<StrategyActionRecord> {
+    const preview = await this.previewNextRebalance();
+    const scannedCoins: ScannedCoinItem[] = preview.candidates.map((c) => ({
+      symbol: c.symbol,
+      rank: c.rank,
+      price: c.lastPrice,
+      ret24hPct: c.ret24hPct,
+      turnover24hUsdt: c.turnover24hUsdt,
+      spreadBps: c.spreadBps,
+      funding24hPct: c.sumFunding24hPct,
+      fundingIntervalHour: c.fundingIntervalHour,
+      decision: c.status,
+      reason: c.detail,
+    }));
+    const wouldEnterCount = preview.candidates.filter((c) => c.status === 'WOULD_ENTER').length;
+    const topPreviewSyms = preview.candidates.slice(0, 6).map((c) => c.symbol);
+    const summary = `Scanned ${preview.candidates.length} coin(s) · ${wouldEnterCount} eligible entry · ${preview.exits.length} projected exit(s) · ${preview.benchmarkSymbol} gate ${preview.benchmarkGatePassed ? 'PASS' : 'BLOCKED'}${topPreviewSyms.length > 0 ? ` (${topPreviewSyms.join(', ')})` : ''}`;
+
+    return this.recordStrategyAction({
+      strategyId: this.activeCompiledSpec?.spec.id ?? this.config.activeCustomStrategyId ?? null,
+      strategyName: preview.strategyName,
+      timeframe: preview.timeframe,
+      category: 'SCAN',
+      actionType: 'LIVE_SCAN_SNAPSHOT',
+      outcome: 'SCANNED',
+      summary,
+      scannedCount: preview.candidates.length,
+      passedCount: wouldEnterCount,
+      symbolsScanned: preview.candidates.map((c) => c.symbol),
+      scannedCoins,
+      details: {
+        benchmarkSymbol: preview.benchmarkSymbol,
+        benchmarkRet24hPct: preview.benchmarkRet24hPct,
+        benchmarkGatePassed: preview.benchmarkGatePassed,
+        openPositionsCount: preview.openPositionsCount,
+        projectedExitsCount: preview.projectedExitsCount,
+        maxConcurrentPositions: preview.maxConcurrentPositions,
+        availableSlotsAfterExits: preview.availableSlotsAfterExits,
+        nextCloseAt: preview.nextCloseAt,
+      },
+    });
   }
 
   public getConfig(): BotConfig {
@@ -916,6 +1068,53 @@ export class PortfolioService {
     await this.executionService.reconcileWithExchange();
     this.recordEquitySnapshot();
     this.startMonthlyRebalanceMonitor();
+
+    // Seed an initial scan snapshot if this account has zero recorded strategy actions yet
+    try {
+      const existingStats = this.portfolioRepo.getStrategyActionStats();
+      if (existingStats.totalEvents === 0) {
+        const currentSleeves = this.execRepo.getSleeves();
+        const uniqueSyms = Array.from(new Set(currentSleeves.map((s) => s.symbol)));
+        const scannedCoins: ScannedCoinItem[] = uniqueSyms.map((sym, idx) => {
+          const t = this.marketData.getTickers()[sym];
+          const ob = this.marketData.getOrderbook(sym);
+          const sleeveForSym = currentSleeves.find((s) => s.symbol === sym);
+          const posForSym = this.execRepo
+            .getPositions((s) => this.marketData.getPrice(s))
+            .find((p) => p.symbol === sym);
+          return {
+            symbol: sym,
+            rank: idx + 1,
+            price: t?.price ?? this.marketData.getPrice(sym),
+            ret24hPct: t ? Number(t.change24hPct.toFixed(2)) : null,
+            spreadBps: Number((ob?.spreadBps ?? 0).toFixed(2)),
+            signal:
+              sleeveForSym && sleeveForSym.rawSignal > 0
+                ? 'LONG'
+                : sleeveForSym && sleeveForSym.rawSignal < 0
+                  ? 'SHORT'
+                  : 'FLAT',
+            decision: posForSym ? 'OPEN_POSITION' : 'MONITORING',
+            reason: posForSym
+              ? `Active ${posForSym.side} position @ ${posForSym.entryPrice}`
+              : 'Synced & monitoring for next confirmed bar close',
+          };
+        });
+        this.recordStrategyAction({
+          category: 'SCAN',
+          actionType: 'INITIAL_UNIVERSE_SYNC',
+          outcome: 'SCANNED',
+          summary: `Initialized ${this.activeCompiledSpec?.spec.name ?? this.config.preset} tracking ${uniqueSyms.length} coin(s): ${uniqueSyms.slice(0, 6).join(', ')}${uniqueSyms.length > 6 ? ` +${uniqueSyms.length - 6} more` : ''}`,
+          scannedCount: uniqueSyms.length,
+          passedCount: uniqueSyms.length,
+          symbolsScanned: uniqueSyms,
+          scannedCoins,
+          details: { mode: this.config.mode, sleeveCount: currentSleeves.length },
+        });
+      }
+    } catch {
+      // Non-fatal during bootstrap
+    }
   }
 
   private recordSimulatedFundingSettlement(timestamp: number): void {
@@ -1252,6 +1451,8 @@ export class PortfolioService {
     const sleeveById = new Map(this.execRepo.getSleeves().map((s) => [s.id, s]));
     let exitsExecuted = 0;
     let entriesExecuted = 0;
+    let skippedCount = 0;
+    const batchCoins: ScannedCoinItem[] = [];
 
     // 3. EXITS FIRST — free slots and collateral margin before considering new entries
     const openPositionsFresh = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
@@ -1299,7 +1500,17 @@ export class PortfolioService {
         lastEvaluatedCloseTime: benchmarkCandle.closeTime,
       });
 
-      if (!sleeve.enabled || this.config.botPaused) continue;
+      if (!sleeve.enabled || this.config.botPaused) {
+        batchCoins.push({
+          symbol: pos.symbol,
+          price: this.marketData.getPrice(pos.symbol),
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          signal: pos.side,
+          decision: 'HOLD_PAUSED',
+          reason: this.config.botPaused ? 'Bot paused — exit check skipped' : 'Sleeve disabled',
+        });
+        continue;
+      }
 
       if (evalRes.action === 'EXIT_TO_FLAT') {
         const exitReason = evalRes.exitReason ?? 'SIGNAL_EXIT';
@@ -1318,6 +1529,36 @@ export class PortfolioService {
           timestamp: Date.now(),
         });
         exitsExecuted += 1;
+        batchCoins.push({
+          symbol: pos.symbol,
+          price: execPrice,
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          signal: 'EXIT',
+          decision: 'EXITED',
+          reason: `${exitReason}: ${evalRes.reason}`,
+        });
+        this.recordStrategyAction({
+          strategyId: spec.id,
+          strategyName: spec.name,
+          timeframe: tf,
+          category: 'EXIT',
+          actionType: exitReason,
+          outcome: 'EXECUTED',
+          symbol: pos.symbol,
+          side: pos.side,
+          summary: `Closed ${pos.side} ${pos.symbol} @ ${execPrice} (${exitReason}: ${evalRes.reason})`,
+          barCloseTime: benchmarkCandle.closeTime,
+          details: { sleeveId: pos.sleeveId, exitPrice: execPrice, barsHeld, exitReason },
+        });
+      } else {
+        batchCoins.push({
+          symbol: pos.symbol,
+          price: this.marketData.getPrice(pos.symbol),
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          signal: pos.side,
+          decision: 'HELD_OPEN',
+          reason: `Holding open ${pos.side} (bar ${barsHeld}): ${evalRes.reason}`,
+        });
       }
     }
 
@@ -1354,19 +1595,37 @@ export class PortfolioService {
       this.execRepo.getSleeves().map((s) => [s.symbol, s])
     );
     const minHistoryBars = spec.universe.minHistoryBars ?? 0;
+    let slotsFullHit = false;
 
-    for (const candidateSym of topCandidates) {
+    for (let idx = 0; idx < topCandidates.length; idx += 1) {
+      const candidateSym = topCandidates[idx];
+      const rank = idx + 1;
       const sleeve = refreshedSleevesBySym.get(candidateSym);
       if (!sleeve) continue;
+      const livePrice = this.marketData.getPrice(candidateSym);
+      const fundingSnap = this.marketData.getFundingSnapshot(candidateSym);
+      const ticker = this.marketData.getTickers()[candidateSym];
+      const spreadBps = this.marketData.getSpreadBps(candidateSym);
       const existingPos = this.execRepo.getPositionBySleeveId(sleeve.id);
-      if (existingPos) continue;
+      if (existingPos) {
+        batchCoins.push({
+          symbol: candidateSym,
+          rank,
+          price: livePrice,
+          ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+          spreadBps: Number(spreadBps.toFixed(2)),
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          decision: 'ALREADY_OPEN',
+          reason: `Already holding ${existingPos.side} position`,
+        });
+        continue;
+      }
 
       const candles = this.marketData.getCandles(candidateSym, tf, 280);
       const closedCount = candles.filter((c) => c.confirmed).length;
       const series = computeSeriesIndicators(candles);
       const latest = series.at(-1);
       const barsSinceStop = this.getBarsSinceLastStop(sleeve.id, tf, benchmarkCandle.closeTime);
-      const fundingSnap = this.marketData.getFundingSnapshot(candidateSym);
 
       if (minHistoryBars > 0 && closedCount < minHistoryBars) {
         this.execRepo.updateSleeve({
@@ -1375,6 +1634,17 @@ export class PortfolioService {
           ema20: latest?.ema20 ?? sleeve.ema20,
           atr14: latest?.atr14 ?? sleeve.atr14,
           lastEvaluatedCloseTime: benchmarkCandle.closeTime,
+        });
+        skippedCount += 1;
+        batchCoins.push({
+          symbol: candidateSym,
+          rank,
+          price: livePrice,
+          ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+          spreadBps: Number(spreadBps.toFixed(2)),
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          decision: 'FILTERED_HISTORY',
+          reason: `Only ${closedCount}/${minHistoryBars} closed ${tf} bars available`,
         });
         continue;
       }
@@ -1408,17 +1678,57 @@ export class PortfolioService {
         lastEvaluatedCloseTime: benchmarkCandle.closeTime,
       });
 
-      if (!sleeve.enabled || this.config.botPaused) continue;
+      if (!sleeve.enabled || this.config.botPaused) {
+        skippedCount += 1;
+        batchCoins.push({
+          symbol: candidateSym,
+          rank,
+          price: livePrice,
+          ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+          spreadBps: Number(spreadBps.toFixed(2)),
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          signal: evalRes.action,
+          decision: 'SKIPPED_PAUSED',
+          reason: this.config.botPaused ? 'Bot paused' : 'Sleeve disabled',
+        });
+        continue;
+      }
 
       if (evalRes.action === 'OPEN_LONG' || evalRes.action === 'OPEN_SHORT') {
+        const side = evalRes.action === 'OPEN_LONG' ? 'LONG' : 'SHORT';
         const openCount = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym)).length;
-        if (openCount >= spec.universe.maxConcurrentPositions) {
+        if (slotsFullHit || openCount >= spec.universe.maxConcurrentPositions) {
+          slotsFullHit = true;
+          skippedCount += 1;
           this.log(
             'RISK',
             'StrategyEngine',
             `${candidateSym}: ${spec.name} entry skipped — maxConcurrentPositions (${spec.universe.maxConcurrentPositions}) reached`
           );
-          break;
+          batchCoins.push({
+            symbol: candidateSym,
+            rank,
+            price: livePrice,
+            ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+            spreadBps: Number(spreadBps.toFixed(2)),
+            funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+            signal: side,
+            decision: 'SLOTS_FULL',
+            reason: `Max concurrent positions (${spec.universe.maxConcurrentPositions}) reached`,
+          });
+          this.recordStrategyAction({
+            strategyId: spec.id,
+            strategyName: spec.name,
+            timeframe: tf,
+            category: 'SKIPPED',
+            actionType: 'SLOTS_FULL',
+            outcome: 'SKIPPED',
+            symbol: candidateSym,
+            side,
+            summary: `Skipped ${side} ${candidateSym} (rank #${rank}) — maxConcurrentPositions (${spec.universe.maxConcurrentPositions}) reached`,
+            barCloseTime: benchmarkCandle.closeTime,
+          });
+          continue;
         }
         const execPrice = this.marketData.getPrice(candidateSym);
         const refreshed = this.execRepo.getSleeveById(sleeve.id);
@@ -1426,7 +1736,7 @@ export class PortfolioService {
         if (refreshed && (latest?.atr14 !== null || evalRes.slPct !== null)) {
           const opened = await this.executionService.openSleevePosition({
             sleeve: refreshed,
-            side: evalRes.action === 'OPEN_LONG' ? 'LONG' : 'SHORT',
+            side,
             entryPrice: execPrice,
             atr14: effectiveAtr,
             timestamp: Date.now(),
@@ -1446,8 +1756,65 @@ export class PortfolioService {
           });
           if (opened) {
             entriesExecuted += 1;
+            batchCoins.push({
+              symbol: candidateSym,
+              rank,
+              price: execPrice,
+              ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+              spreadBps: Number(spreadBps.toFixed(2)),
+              funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+              signal: side,
+              decision: 'ENTERED',
+              reason: `Opened ${side} ${opened.qty} @ ${opened.entryPrice} (SL ${opened.stopLoss})`,
+            });
+            this.recordStrategyAction({
+              strategyId: spec.id,
+              strategyName: spec.name,
+              timeframe: tf,
+              category: 'ENTRY',
+              actionType: side === 'LONG' ? 'OPEN_LONG' : 'OPEN_SHORT',
+              outcome: 'EXECUTED',
+              symbol: candidateSym,
+              side,
+              summary: `Opened ${side} ${candidateSym} (rank #${rank}) · qty ${opened.qty} @ ${opened.entryPrice} (SL ${opened.stopLoss}${opened.takeProfit ? ` / TP ${opened.takeProfit}` : ''})`,
+              barCloseTime: benchmarkCandle.closeTime,
+              details: {
+                rank,
+                entryPrice: opened.entryPrice,
+                qty: opened.qty,
+                notionalUsdt: opened.notionalUsdt,
+                stopLoss: opened.stopLoss,
+                takeProfit: opened.takeProfit,
+                reason: evalRes.reason,
+              },
+            });
+          } else {
+            skippedCount += 1;
+            batchCoins.push({
+              symbol: candidateSym,
+              rank,
+              price: execPrice,
+              ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+              spreadBps: Number(spreadBps.toFixed(2)),
+              funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+              signal: side,
+              decision: 'BLOCKED_EXECUTION',
+              reason: 'Entry rejected by execution risk/spread/sizing guard',
+            });
           }
         }
+      } else {
+        batchCoins.push({
+          symbol: candidateSym,
+          rank,
+          price: livePrice,
+          ret24hPct: ticker ? Number(ticker.change24hPct.toFixed(2)) : null,
+          spreadBps: Number(spreadBps.toFixed(2)),
+          funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+          signal: 'FLAT',
+          decision: 'NO_SIGNAL',
+          reason: evalRes.reason,
+        });
       }
     }
 
@@ -1456,6 +1823,27 @@ export class PortfolioService {
       'DynamicRebalance',
       `[${spec.name}] Atomic ${tf} cross-sectional cycle complete: ${exitsExecuted} exit(s), ${entriesExecuted} entry(ies) from top ${topCandidates.length} candidates`
     );
+    this.recordStrategyAction({
+      strategyId: spec.id,
+      strategyName: spec.name,
+      timeframe: tf,
+      category: 'EVALUATION',
+      actionType: 'DYNAMIC_REBALANCE_BATCH',
+      outcome: exitsExecuted > 0 || entriesExecuted > 0 ? 'EXECUTED' : 'HOLD',
+      summary: `${tf} cross-sectional cycle: scanned ${topCandidates.length} Top-N + ${openPositionsFresh.length} open -> ${entriesExecuted} entry(ies), ${exitsExecuted} exit(s), ${skippedCount} skipped`,
+      scannedCount: batchCoins.length,
+      passedCount: entriesExecuted + exitsExecuted,
+      symbolsScanned: batchCoins.map((c) => c.symbol),
+      scannedCoins: batchCoins,
+      barCloseTime: benchmarkCandle.closeTime,
+      details: {
+        exitsExecuted,
+        entriesExecuted,
+        skippedCount,
+        topCandidatesCount: topCandidates.length,
+        openBeforeCount: openPositionsFresh.length,
+      },
+    });
     this.checkAndUpdateDrawdownBreaker();
     this.recordEquitySnapshot();
     this.onStateChanged?.();
@@ -1584,6 +1972,29 @@ export class PortfolioService {
         });
 
         if (!sleeve.enabled || this.config.botPaused) {
+          this.recordStrategyAction({
+            strategyId: spec.id,
+            strategyName: spec.name,
+            timeframe: candle.timeframe,
+            category: 'SKIPPED',
+            actionType: 'CANDLE_EVAL_PAUSED',
+            outcome: 'SKIPPED',
+            symbol: candle.symbol,
+            summary: `Evaluated ${candle.symbol} (${candle.timeframe} close ${candle.close}) — skipped (${this.config.botPaused ? 'bot paused' : 'sleeve disabled'})`,
+            scannedCount: 1,
+            passedCount: 0,
+            symbolsScanned: [candle.symbol],
+            scannedCoins: [
+              {
+                symbol: candle.symbol,
+                price: candle.close,
+                signal: evalRes.action,
+                decision: 'SKIPPED_PAUSED',
+                reason: this.config.botPaused ? 'Bot paused' : 'Sleeve disabled',
+              },
+            ],
+            barCloseTime: candle.closeTime,
+          });
           continue;
         }
 
@@ -1603,10 +2014,27 @@ export class PortfolioService {
             reason: exitReason,
             timestamp: Date.now(),
           });
+          this.recordStrategyAction({
+            strategyId: spec.id,
+            strategyName: spec.name,
+            timeframe: candle.timeframe,
+            category: 'EXIT',
+            actionType: exitReason,
+            outcome: 'EXECUTED',
+            symbol: candle.symbol,
+            side: currentPos.side,
+            summary: `Closed ${currentPos.side} ${candle.symbol} @ ${execPrice} (${exitReason}: ${evalRes.reason})`,
+            scannedCount: 1,
+            passedCount: 1,
+            symbolsScanned: [candle.symbol],
+            barCloseTime: candle.closeTime,
+            details: { sleeveId: sleeve.id, exitPrice: execPrice, exitReason },
+          });
         } else if (
           (evalRes.action === 'OPEN_LONG' || evalRes.action === 'OPEN_SHORT') &&
           !currentPos
         ) {
+          const side = evalRes.action === 'OPEN_LONG' ? 'LONG' : 'SHORT';
           const openCount = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym)).length;
           if (openCount >= spec.universe.maxConcurrentPositions) {
             this.log(
@@ -1614,15 +2042,30 @@ export class PortfolioService {
               'StrategyEngine',
               `${sleeve.symbol}: ${spec.name} entry skipped — maxConcurrentPositions (${spec.universe.maxConcurrentPositions}) reached`
             );
+            this.recordStrategyAction({
+              strategyId: spec.id,
+              strategyName: spec.name,
+              timeframe: candle.timeframe,
+              category: 'SKIPPED',
+              actionType: 'SLOTS_FULL',
+              outcome: 'SKIPPED',
+              symbol: candle.symbol,
+              side,
+              summary: `Skipped ${side} ${candle.symbol} — maxConcurrentPositions (${spec.universe.maxConcurrentPositions}) reached`,
+              scannedCount: 1,
+              passedCount: 0,
+              symbolsScanned: [candle.symbol],
+              barCloseTime: candle.closeTime,
+            });
             continue;
           }
 
           const refreshed = this.execRepo.getSleeveById(sleeve.id);
           const effectiveAtr = latest.atr14 ?? execPrice * 0.02;
           if (refreshed && (latest.atr14 !== null || evalRes.slPct !== null)) {
-            await this.executionService.openSleevePosition({
+            const opened = await this.executionService.openSleevePosition({
               sleeve: refreshed,
-              side: evalRes.action === 'OPEN_LONG' ? 'LONG' : 'SHORT',
+              side,
               entryPrice: execPrice,
               atr14: effectiveAtr,
               timestamp: Date.now(),
@@ -1640,7 +2083,51 @@ export class PortfolioService {
                   ? 'Limit'
                   : 'Market',
             });
+            if (opened) {
+              this.recordStrategyAction({
+                strategyId: spec.id,
+                strategyName: spec.name,
+                timeframe: candle.timeframe,
+                category: 'ENTRY',
+                actionType: side === 'LONG' ? 'OPEN_LONG' : 'OPEN_SHORT',
+                outcome: 'EXECUTED',
+                symbol: candle.symbol,
+                side,
+                summary: `Opened ${side} ${candle.symbol} · qty ${opened.qty} @ ${opened.entryPrice} (SL ${opened.stopLoss})`,
+                scannedCount: 1,
+                passedCount: 1,
+                symbolsScanned: [candle.symbol],
+                barCloseTime: candle.closeTime,
+                details: { sleeveId: sleeve.id, entryPrice: opened.entryPrice, qty: opened.qty, stopLoss: opened.stopLoss },
+              });
+            }
           }
+        } else {
+          this.recordStrategyAction({
+            strategyId: spec.id,
+            strategyName: spec.name,
+            timeframe: candle.timeframe,
+            category: 'EVALUATION',
+            actionType: 'CLOSED_CANDLE_EVAL',
+            outcome: 'HOLD',
+            symbol: candle.symbol,
+            side: currentPos?.side ?? null,
+            summary: `Evaluated ${candle.symbol} (${candle.timeframe} close ${candle.close}) -> ${evalRes.action}: ${evalRes.reason}`,
+            scannedCount: 1,
+            passedCount: 0,
+            symbolsScanned: [candle.symbol],
+            scannedCoins: [
+              {
+                symbol: candle.symbol,
+                price: candle.close,
+                funding24hPct: fundingSnap ? Number((fundingSnap.sumFunding24h * 100).toFixed(4)) : null,
+                signal: evalRes.action,
+                decision: currentPos ? 'HOLD_POSITION' : 'NO_SIGNAL',
+                reason: evalRes.reason,
+              },
+            ],
+            barCloseTime: candle.closeTime,
+          });
         }
         continue;
       }
@@ -1698,16 +2185,31 @@ export class PortfolioService {
           reason: 'SIGNAL_EXIT',
           timestamp: Date.now(),
         });
+        this.recordStrategyAction({
+          timeframe: candle.timeframe,
+          category: 'EXIT',
+          actionType: 'SIGNAL_EXIT',
+          outcome: 'EXECUTED',
+          symbol: candle.symbol,
+          side: currentPos.side,
+          summary: `${sleeve.engine} closed ${currentPos.side} ${candle.symbol} @ ${execPrice} (signal exit)`,
+          scannedCount: 1,
+          passedCount: 1,
+          symbolsScanned: [candle.symbol],
+          barCloseTime: candle.closeTime,
+          details: { sleeveId: sleeve.id, engine: sleeve.engine, exitPrice: execPrice },
+        });
       } else if (
         (decision.action === 'OPEN_LONG' || decision.action === 'OPEN_SHORT') &&
         !currentPos &&
         latest.atr14 !== null
       ) {
+        const side = decision.action === 'OPEN_LONG' ? 'LONG' : 'SHORT';
         const refreshed = this.execRepo.getSleeveById(sleeve.id);
         if (refreshed) {
-          await this.executionService.openSleevePosition({
+          const opened = await this.executionService.openSleevePosition({
             sleeve: refreshed,
-            side: decision.action === 'OPEN_LONG' ? 'LONG' : 'SHORT',
+            side,
             entryPrice: execPrice,
             atr14: latest.atr14,
             timestamp: Date.now(),
@@ -1720,7 +2222,48 @@ export class PortfolioService {
                 }
               : {}),
           });
+          if (opened) {
+            this.recordStrategyAction({
+              timeframe: candle.timeframe,
+              category: 'ENTRY',
+              actionType: side === 'LONG' ? 'OPEN_LONG' : 'OPEN_SHORT',
+              outcome: 'EXECUTED',
+              symbol: candle.symbol,
+              side,
+              summary: `${sleeve.engine} opened ${side} ${candle.symbol} · qty ${opened.qty} @ ${opened.entryPrice} (SL ${opened.stopLoss})`,
+              scannedCount: 1,
+              passedCount: 1,
+              symbolsScanned: [candle.symbol],
+              barCloseTime: candle.closeTime,
+              details: { sleeveId: sleeve.id, engine: sleeve.engine, entryPrice: opened.entryPrice, qty: opened.qty, stopLoss: opened.stopLoss },
+            });
+          }
         }
+      } else {
+        this.recordStrategyAction({
+          timeframe: candle.timeframe,
+          category: 'EVALUATION',
+          actionType: 'CLOSED_CANDLE_EVAL',
+          outcome: 'HOLD',
+          symbol: candle.symbol,
+          side: currentPos?.side ?? null,
+          summary: `${sleeve.engine} evaluated ${candle.symbol} (${candle.timeframe} close ${candle.close}) -> ${decision.action}`,
+          scannedCount: 1,
+          passedCount: 0,
+          symbolsScanned: [candle.symbol],
+          scannedCoins: [
+            {
+              symbol: candle.symbol,
+              price: candle.close,
+              signal: decision.rawSignal > 0 ? 'LONG' : decision.rawSignal < 0 ? 'SHORT' : 'FLAT',
+              decision: currentPos ? 'HOLD_POSITION' : 'NO_SIGNAL',
+              reason: decision.nextLockoutDirection
+                ? `Lockout active (${decision.nextLockoutDirection})`
+                : `Signal ${decision.action}`,
+            },
+          ],
+          barCloseTime: candle.closeTime,
+        });
       }
     }
 
@@ -1785,6 +2328,13 @@ export class PortfolioService {
         'RiskBreaker',
         `Max Daily Drawdown Breaker TRIPPED (-${check.drawdownPct}% >= -${this.config.maxDailyDrawdownPct}%). New entries paused.`
       );
+      this.recordStrategyAction({
+        category: 'RISK',
+        actionType: 'DRAWDOWN_BREAKER_TRIPPED',
+        outcome: 'BLOCKED',
+        summary: `Daily drawdown breaker tripped (-${check.drawdownPct}% >= -${this.config.maxDailyDrawdownPct}%) — new entries halted`,
+        details: { drawdownPct: check.drawdownPct, limitPct: this.config.maxDailyDrawdownPct },
+      });
     }
   }
 
@@ -1991,6 +2541,12 @@ export class PortfolioService {
     this.dayStartDate = getUtcDateString(Date.now());
     this.persistConfig();
     this.log('RISK', 'RiskBreaker', 'Daily drawdown breaker manually reset and bot resumed');
+    this.recordStrategyAction({
+      category: 'RISK',
+      actionType: 'DRAWDOWN_BREAKER_RESET',
+      outcome: 'EXECUTED',
+      summary: 'Daily drawdown breaker reset and automated entries resumed',
+    });
     this.onStateChanged?.();
     return this.getConfig();
   }
@@ -2013,6 +2569,13 @@ export class PortfolioService {
       'Portfolio',
       `${source === 'MANUAL' ? 'Manual' : 'Monthly auto'} rebalance complete: $${perSleeve.toFixed(2)} equal allocation across ${sleeves.length} sleeves`
     );
+    this.recordStrategyAction({
+      category: 'REBALANCE',
+      actionType: source === 'MANUAL' ? 'MANUAL_SLEEVE_REBALANCE' : 'MONTHLY_SLEEVE_REBALANCE',
+      outcome: 'EXECUTED',
+      summary: `${source === 'MANUAL' ? 'Manual' : 'Monthly'} sleeve rebalance: $${perSleeve.toFixed(2)} equal allocation across ${sleeves.length} sleeve(s)`,
+      details: { perSleeveEquity: perSleeve, sleeveCount: sleeves.length, totalAllocated },
+    });
     this.onStateChanged?.();
     return { perSleeveEquity: perSleeve, sleeveCount: sleeves.length };
   }

@@ -8,6 +8,7 @@ import type {
   DashboardState,
   ManualOrderInput,
   PortfolioRefreshResponse,
+  StrategyActionRecord,
   SystemLog,
   TestAlertResult,
   TradingMode,
@@ -40,6 +41,7 @@ export function useTradingSocket() {
   const [error, setError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [alertBanner, setAlertBanner] = useState<SystemLog | null>(null);
+  const [latestStrategyAction, setLatestStrategyAction] = useState<StrategyActionRecord | null>(null);
 
   // Keep operator session token strictly in React memory (never localStorage/sessionStorage)
   const authTokenRef = useRef<string | null>(null);
@@ -174,6 +176,11 @@ export function useTradingSocket() {
                 recentLogs: [msg.payload, ...prev.recentLogs].slice(0, 150),
               };
             });
+          } else if (msg.type === 'action:append') {
+            const scope = selectedAccountRef.current;
+            if (scope === 'ALL' || msg.payload.accountId === scope) {
+              setLatestStrategyAction(msg.payload);
+            }
           }
         } catch {
           // Ignore invalid WS frames
@@ -341,6 +348,15 @@ export function useTradingSocket() {
   const triggerSync = useCallback(
     (targetAccountId?: string) =>
       authorizedRequest(withScopeQuery('/api/sync', targetAccountId), 'POST'),
+    [authorizedRequest, withScopeQuery]
+  );
+
+  const triggerStrategyScanSnapshot = useCallback(
+    (targetAccountId?: string) =>
+      authorizedRequest<{ ok: boolean; action: StrategyActionRecord }>(
+        withScopeQuery('/api/strategy-actions/scan-now', targetAccountId),
+        'POST'
+      ),
     [authorizedRequest, withScopeQuery]
   );
 
@@ -637,6 +653,7 @@ export function useTradingSocket() {
     error,
     wsConnected,
     alertBanner,
+    latestStrategyAction,
     dismissAlertBanner: () => setAlertBanner(null),
     retry: () => fetchState(),
     submitAuth,
@@ -646,6 +663,7 @@ export function useTradingSocket() {
     switchMode,
     triggerRebalance,
     triggerSync,
+    triggerStrategyScanSnapshot,
     resetDrawdownBreaker,
     resumeBot,
     closePosition,

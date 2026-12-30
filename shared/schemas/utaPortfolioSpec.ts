@@ -10,6 +10,9 @@ export const PROTECTED_LIVE_RUN_ID = '20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED' as c
 export const UtaPortfolioModeSchema = z.enum(['BACKTEST_ONLY', 'PAPER', 'LIVE']);
 export type UtaPortfolioMode = z.infer<typeof UtaPortfolioModeSchema>;
 
+export const UtaLabDataSourceModeSchema = z.enum(['BYBIT_REAL', 'SYNTHETIC_DEMO']);
+export type UtaLabDataSourceMode = z.infer<typeof UtaLabDataSourceModeSchema>;
+
 export const UtaSleeveIdSchema = z.enum([
   'TREND_L',
   'FLSH_R2',
@@ -305,8 +308,10 @@ export const UtaLabRunRequestSchema = z
     days: z.number().int().min(30).max(730).default(180),
     rebalanceFeeBps: z.number().min(0).max(100).optional(),
     usdtBorrowAprPct: z.number().min(0).max(100).optional(),
+    dataSourceMode: UtaLabDataSourceModeSchema.default('BYBIT_REAL'),
+    symbols: z.array(z.string().trim().min(4).max(24)).max(30).optional(),
     useLiveBybitPremFetch: z.boolean().default(false),
-    seed: z.number().int().min(1).max(999_999).default(20261229),
+    seed: z.number().int().min(1).max(2_147_483_647).default(20261229),
   })
   .strict();
 export type UtaLabRunRequest = z.infer<typeof UtaLabRunRequestSchema>;
@@ -382,6 +387,8 @@ export interface UtaLabRunSummary {
   id: string;
   name: string;
   status: 'COMPLETED' | 'FAILED';
+  dataSourceMode: UtaLabDataSourceMode;
+  dataSourceNote: string;
   createdAt: number;
   completedAt: number;
   days: number;
@@ -412,15 +419,20 @@ export interface UtaPortfolioPosition {
   units: number;
   qty: number;
   entryPrice: number;
+  lastAddPrice?: number;
   markPrice: number;
   stopLoss: number | null;
   takeProfit: number | null;
+  isolatedLiqPrice?: number | null;
   notionalUsdt: number;
   marginUsdt: number;
   effectiveLeverage: number;
   unrealizedPnlUsdt: number;
   cumulativeFundingUsdt: number;
   openedAt: number;
+  entryDayUtc?: string;
+  holdDays?: number;
+  orderId?: string | null;
 }
 
 export interface UtaPortfolioLogEntry {
@@ -431,14 +443,35 @@ export interface UtaPortfolioLogEntry {
   message: string;
 }
 
+export interface UtaFlattenResult {
+  ok: boolean;
+  mode: UtaPortfolioMode;
+  subaccountId: string;
+  ordersCancelled: boolean;
+  closedPositions: Array<{
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    qty: number;
+    orderId: string | null;
+  }>;
+  errors: string[];
+  timestamp: number;
+}
+
 export interface UtaPortfolioStateResponse {
   spec: UtaPortfolioSpec;
   computedGrossTarget: number;
   runtime: {
     active: boolean;
     mode: UtaPortfolioMode;
+    schedulerRunning: boolean;
+    liveClientConnected: boolean;
+    encryptionKeyConfigured: boolean;
     lastEvaluatedAt: number | null;
     lastRebalanceDateUtc: string | null;
+    last4hClosedBarMs: number | null;
+    last1dClosedBarMs: number | null;
+    lastLiveReconcileAt: number | null;
     paperEquityUsdt: number;
     paperUsdtCashUsdt: number;
     paperSpotBtcQty: number;
@@ -454,6 +487,7 @@ export interface UtaPortfolioStateResponse {
   positions: UtaPortfolioPosition[];
   recentRuns: UtaLabRunSummary[];
   recentLogs: UtaPortfolioLogEntry[];
+  actionCount?: number;
   availableSubaccounts: Array<{
     id: string;
     name: string;
@@ -461,6 +495,72 @@ export interface UtaPortfolioStateResponse {
     bybitUid: string;
     blockedReason: string | null;
   }>;
+}
+
+export type UtaActionCategory =
+  | 'SCAN'
+  | 'ENTRY'
+  | 'PYRAMID_ADD'
+  | 'EXIT'
+  | 'SKIPPED'
+  | 'REBALANCE'
+  | 'RISK'
+  | 'CONFIG';
+
+export type UtaActionOutcome =
+  | 'EXECUTED'
+  | 'SCANNED'
+  | 'SKIPPED'
+  | 'HOLD'
+  | 'BLOCKED'
+  | 'FAILED';
+
+export interface UtaScannedCoinItem {
+  symbol: string;
+  sleeveId?: UtaSleeveId | null;
+  rank?: number | null;
+  price?: number | null;
+  metricLabel?: string | null;
+  turnoverUsdt?: number | null;
+  decision: string;
+  reason?: string;
+}
+
+export interface UtaActionRecord {
+  id: number;
+  timestamp: number;
+  mode: UtaPortfolioMode;
+  sleeveId: UtaSleeveId | 'PORTFOLIO';
+  timeframe: '4H' | '1D' | '1H' | 'INTRABAR' | null;
+  category: UtaActionCategory;
+  actionType: string;
+  outcome: UtaActionOutcome;
+  symbol: string | null;
+  side: 'LONG' | 'SHORT' | null;
+  summary: string;
+  scannedCount: number;
+  passedCount: number;
+  symbolsScanned: string[];
+  scannedCoins: UtaScannedCoinItem[];
+  details: Record<string, unknown> | null;
+}
+
+export interface UtaActionStats {
+  totalEvents: number;
+  scansCount: number;
+  entriesCount: number;
+  exitsCount: number;
+  skippedCount: number;
+  rebalancesCount: number;
+  riskCount: number;
+  uniqueCoinsScanned: number;
+  lastActionAt: number | null;
+}
+
+export interface UtaActionHistoryResponse {
+  total: number;
+  stats: UtaActionStats;
+  actions: UtaActionRecord[];
 }
 
 export function computeEnabledGrossTarget(spec: UtaPortfolioSpec): number {

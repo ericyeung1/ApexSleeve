@@ -1044,6 +1044,10 @@ export const WsBroadcastMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('log:append'),
     payload: SystemLogSchema,
   }),
+  z.object({
+    type: z.literal('action:append'),
+    payload: z.lazy(() => StrategyActionRecordSchema),
+  }),
 ]);
 export type WsBroadcastMessage = z.infer<typeof WsBroadcastMessageSchema>;
 
@@ -1702,5 +1706,91 @@ export const LabPortfolioCombineResultSchema = z.object({
   equityCurve: z.array(BacktestEquityPointSchema),
 });
 export type LabPortfolioCombineResult = z.infer<typeof LabPortfolioCombineResultSchema>;
+
+// ============================================================================
+// Strategy Action & Scan Tracking History (v12)
+// ============================================================================
+export const StrategyActionCategorySchema = z.enum([
+  'SCAN',
+  'EVALUATION',
+  'ENTRY',
+  'EXIT',
+  'SKIPPED',
+  'REBALANCE',
+  'RISK',
+  'CONFIG',
+]);
+export type StrategyActionCategory = z.infer<typeof StrategyActionCategorySchema>;
+
+export const StrategyActionOutcomeSchema = z.enum([
+  'EXECUTED',
+  'SCANNED',
+  'SKIPPED',
+  'HOLD',
+  'BLOCKED',
+  'FAILED',
+]);
+export type StrategyActionOutcome = z.infer<typeof StrategyActionOutcomeSchema>;
+
+export const ScannedCoinItemSchema = z.object({
+  symbol: z.string(),
+  rank: z.number().int().positive().nullable().optional(),
+  price: z.number().nullable().optional(),
+  ret24hPct: z.number().nullable().optional(),
+  turnover24hUsdt: z.number().nullable().optional(),
+  spreadBps: z.number().nullable().optional(),
+  funding24hPct: z.number().nullable().optional(),
+  fundingIntervalHour: z.number().int().positive().nullable().optional(),
+  listingAgeDays: z.number().nullable().optional(),
+  signal: z.string().nullable().optional(),
+  decision: z.string(),
+  reason: z.string().optional(),
+});
+export type ScannedCoinItem = z.infer<typeof ScannedCoinItemSchema>;
+
+export const StrategyActionRecordSchema = z.object({
+  id: z.number().int(),
+  accountId: z.string(),
+  accountName: z.string(),
+  timestamp: z.number().int(),
+  strategyId: z.string().nullable(),
+  strategyName: z.string(),
+  timeframe: z.string().nullable(),
+  category: StrategyActionCategorySchema,
+  actionType: z.string(),
+  outcome: StrategyActionOutcomeSchema,
+  symbol: z.string().nullable(),
+  side: PositionSideSchema.nullable(),
+  summary: z.string(),
+  scannedCount: z.number().int().nonnegative(),
+  passedCount: z.number().int().nonnegative(),
+  symbolsScanned: z.array(z.string()),
+  scannedCoins: z.array(ScannedCoinItemSchema),
+  details: z.record(z.string(), z.unknown()).nullable(),
+  barCloseTime: z.number().int().nullable(),
+});
+export type StrategyActionRecord = z.infer<typeof StrategyActionRecordSchema>;
+
+export const StrategyActionStatsSchema = z.object({
+  totalEvents: z.number().int().nonnegative(),
+  scansCount: z.number().int().nonnegative(),
+  entriesCount: z.number().int().nonnegative(),
+  exitsCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  rebalancesCount: z.number().int().nonnegative(),
+  riskCount: z.number().int().nonnegative(),
+  uniqueCoinsScanned: z.number().int().nonnegative(),
+  lastActionAt: z.number().int().nullable(),
+});
+export type StrategyActionStats = z.infer<typeof StrategyActionStatsSchema>;
+
+export const StrategyActionHistoryResponseSchema = z.object({
+  accountId: z.string(),
+  total: z.number().int().nonnegative(),
+  stats: StrategyActionStatsSchema,
+  actions: z.array(StrategyActionRecordSchema),
+});
+export type StrategyActionHistoryResponse = z.infer<typeof StrategyActionHistoryResponseSchema>;
+
 
 

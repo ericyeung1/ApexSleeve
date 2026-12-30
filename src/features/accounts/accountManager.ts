@@ -19,6 +19,11 @@ import type {
   PortfolioRefreshResponse,
   Position,
   PresetName,
+  StrategyActionCategory,
+  StrategyActionHistoryResponse,
+  StrategyActionOutcome,
+  StrategyActionRecord,
+  StrategyActionStats,
   SystemLog,
   Timeframe,
   TradeRecord,
@@ -93,6 +98,7 @@ export interface AccountRuntime {
 export interface AccountManagerHooks {
   onStateChanged: (accountId: string) => void;
   onLogAppended: (log: SystemLog) => void;
+  onActionAppended?: (action: StrategyActionRecord) => void;
 }
 
 function getNextCloseMsForTimeframe(nowMs: number, timeframe: string): number {
@@ -427,6 +433,7 @@ export class AccountManager {
     portfolioService.attachExecutionService(executionService, {
       onStateChanged: () => this.hooks.onStateChanged(row.id),
       onLogAppended: (log) => this.hooks.onLogAppended(log),
+      onActionAppended: (action) => this.hooks.onActionAppended?.(action),
     });
 
     executionService.setStateChangeListener(() => this.hooks.onStateChanged(row.id));
@@ -1055,6 +1062,99 @@ export class AccountManager {
       .flatMap((rt) => rt.portfolioRepo.getRecentLogs(limit))
       .sort((a, b) => b.timestamp - a.timestamp)
       .slice(0, limit);
+  }
+
+  public getStrategyActions(filters?: {
+    accountId?: string;
+    category?: StrategyActionCategory;
+    outcome?: StrategyActionOutcome;
+    symbol?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): StrategyActionHistoryResponse {
+    const scope =
+      filters?.accountId && filters.accountId !== CONSOLIDATED_ACCOUNT_ID && this.runtimes.has(filters.accountId)
+        ? filters.accountId
+        : CONSOLIDATED_ACCOUNT_ID;
+
+    if (scope !== CONSOLIDATED_ACCOUNT_ID) {
+      const rt = this.getRuntime(scope);
+      const { total, actions } = rt.portfolioRepo.getStrategyActions(filters);
+      const stats = rt.portfolioRepo.getStrategyActionStats();
+      return { accountId: scope, total, stats, actions };
+    }
+
+    const runtimes = this.getAllRuntimes();
+    const limit = Math.max(1, Math.min(500, filters?.limit ?? 150));
+    const offset = Math.max(0, filters?.offset ?? 0);
+    const perAccountFetch = Math.min(500, limit + offset);
+
+    let total = 0;
+    const mergedActions: StrategyActionRecord[] = [];
+    const uniqueCoins = new Set<string>();
+    const stats: StrategyActionStats = {
+      totalEvents: 0,
+      scansCount: 0,
+      entriesCount: 0,
+      exitsCount: 0,
+      skippedCount: 0,
+      rebalancesCount: 0,
+      riskCount: 0,
+      uniqueCoinsScanned: 0,
+      lastActionAt: null,
+    };
+
+    for (const rt of runtimes) {
+      const res = rt.portfolioRepo.getStrategyActions({
+        category: filters?.category,
+        outcome: filters?.outcome,
+        symbol: filters?.symbol,
+        search: filters?.search,
+        limit: perAccountFetch,
+        offset: 0,
+      });
+      total += res.total;
+      mergedActions.push(...res.actions);
+      const s = rt.portfolioRepo.getStrategyActionStats();
+      stats.totalEvents += s.totalEvents;
+      stats.scansCount += s.scansCount;
+      stats.entriesCount += s.entriesCount;
+      stats.exitsCount += s.exitsCount;
+      stats.skippedCount += s.skippedCount;
+      stats.rebalancesCount += s.rebalancesCount;
+      stats.riskCount += s.riskCount;
+      if (s.lastActionAt !== null && (stats.lastActionAt === null || s.lastActionAt > stats.lastActionAt)) {
+        stats.lastActionAt = s.lastActionAt;
+      }
+      for (const act of res.actions) {
+        if (act.symbol) uniqueCoins.add(act.symbol);
+        for (const sym of act.symbolsScanned) uniqueCoins.add(sym);
+      }
+    }
+
+    mergedActions.sort((a, b) => (b.timestamp !== a.timestamp ? b.timestamp - a.timestamp : b.id - a.id));
+    stats.uniqueCoinsScanned = uniqueCoins.size;
+
+    return {
+      accountId: CONSOLIDATED_ACCOUNT_ID,
+      total,
+      stats,
+      actions: mergedActions.slice(offset, offset + limit),
+    };
+  }
+
+  public async runStrategyScanSnapshot(accountId?: string): Promise<StrategyActionRecord[]> {
+    const targets =
+      !accountId || accountId === CONSOLIDATED_ACCOUNT_ID
+        ? this.getAllRuntimes()
+        : [this.getRuntime(accountId)];
+    const records: StrategyActionRecord[] = [];
+    for (const rt of targets) {
+      const rec = await rt.portfolioService.runStrategyScanSnapshot();
+      records.push(rec);
+    }
+    return records;
   }
 
   public async createAccount(input: CreateBybitAccountInput): Promise<AccountSummary> {

@@ -56,12 +56,42 @@ export interface PyramidUnitSizingResult {
   slDistance: number;
   stopLoss: number;
   effectiveLeverage: number;
+  /** Actual exchange / isolated position leverage applied (tier leverage capped by instrument & probe MMR buffer). */
+  positionLeverage: number;
   probeBufferApplied: boolean;
   isolatedCapApplied: boolean;
   notionalUsdt: number;
   marginUsdt: number;
   qty: number;
   rejectedReason: string | null;
+}
+
+/**
+ * Fallback Bybit-like instrument precision when live instrument metadata is unavailable.
+ */
+export function defaultInstrumentForPrice(
+  price: number
+): Pick<InstrumentInfo, 'qtyStep' | 'minOrderQty' | 'tickSize' | 'maxLeverage'> {
+  if (price >= 10_000) return { qtyStep: 0.001, minOrderQty: 0.001, tickSize: 0.1, maxLeverage: 50 };
+  if (price >= 500) return { qtyStep: 0.01, minOrderQty: 0.01, tickSize: 0.05, maxLeverage: 50 };
+  if (price >= 10) return { qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.01, maxLeverage: 25 };
+  if (price >= 1) return { qtyStep: 1, minOrderQty: 1, tickSize: 0.001, maxLeverage: 25 };
+  return { qtyStep: 10, minOrderQty: 10, tickSize: 0.0001, maxLeverage: 25 };
+}
+
+/**
+ * Computes approximate Bybit isolated-margin LONG liquidation price:
+ * entryPrice * (1 - 1 / positionLeverage + mmr).
+ */
+export function computeIsolatedLongLiqPrice(
+  entryPrice: number,
+  positionLeverage: number,
+  mmr: number = 0.005
+): number | null {
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0) return null;
+  const lev = Math.max(1, positionLeverage);
+  const liq = entryPrice * (1 - 1 / lev + mmr);
+  return Number.isFinite(liq) && liq > 0 ? Number(liq.toFixed(6)) : null;
 }
 
 export interface IntrabarExitInput {
@@ -440,6 +470,7 @@ export function computePyramidUnitSize(input: PyramidUnitSizingInput): PyramidUn
       slDistance,
       stopLoss,
       effectiveLeverage: 0,
+      positionLeverage: 0,
       probeBufferApplied: false,
       isolatedCapApplied: false,
       notionalUsdt: 0,
@@ -486,11 +517,13 @@ export function computePyramidUnitSize(input: PyramidUnitSizingInput): PyramidUn
   }
 
   const qty = floorToQtyStep(desiredNotional / input.entryPrice, input.instrument.qtyStep);
+  const positionLeverage = Number(maxAllowedLev.toFixed(4));
   if (qty < input.instrument.minOrderQty) {
     return {
       slDistance,
       stopLoss,
-      effectiveLeverage: Number(maxAllowedLev.toFixed(4)),
+      effectiveLeverage: positionLeverage,
+      positionLeverage,
       probeBufferApplied,
       isolatedCapApplied,
       notionalUsdt: 0,
@@ -508,6 +541,7 @@ export function computePyramidUnitSize(input: PyramidUnitSizingInput): PyramidUn
     slDistance,
     stopLoss,
     effectiveLeverage: Number(effectiveLeverage.toFixed(4)),
+    positionLeverage,
     probeBufferApplied,
     isolatedCapApplied,
     notionalUsdt: Number(actualNotional.toFixed(2)),
@@ -615,6 +649,24 @@ export function applyAltcoinShortCapacityCap(params: {
   return { notionalUsdt: params.desiredNotionalUsdt, capped: false };
 }
 
+function filterLiquid4hUniverse<
+  T extends { symbol: string; ageBars: number; qvMed20: number | null },
+>(
+  symbols: readonly T[],
+  config: { minAgeBars: number; minQvMed20Usdt: number; topNByQvMed20: number }
+): T[] {
+  return symbols
+    .filter(
+      (s) =>
+        !isTradFiOrNonCryptoSymbol(s.symbol) &&
+        s.ageBars >= config.minAgeBars &&
+        s.qvMed20 !== null &&
+        s.qvMed20 >= config.minQvMed20Usdt
+    )
+    .sort((a, b) => (b.qvMed20 ?? 0) - (a.qvMed20 ?? 0))
+    .slice(0, config.topNByQvMed20);
+}
+
 /**
  * Evaluates Trend_L (I12_180p) entry candidates strictly causally at closed bar index `idx`.
  * Signal uses bar `idx` (i.e. close[t-1]) so execution occurs at open[t] = open[idx+1].
@@ -645,16 +697,7 @@ export function evaluateTrendLCandidates(params: {
   }
 
   // Filter eligible universe: age >= 120 bars & qv_med20 >= $10M, then Top-5 by qv_med20
-  const liquid = params.symbols
-    .filter(
-      (s) =>
-        !isTradFiOrNonCryptoSymbol(s.symbol) &&
-        s.ageBars >= config.minAgeBars &&
-        s.qvMed20 !== null &&
-        s.qvMed20 >= config.minQvMed20Usdt
-    )
-    .sort((a, b) => (b.qvMed20 ?? 0) - (a.qvMed20 ?? 0))
-    .slice(0, config.topNByQvMed20);
+  const liquid = filterLiquid4hUniverse(params.symbols, config);
 
   const candidates: RankedCandidate[] = [];
   for (const s of liquid) {
@@ -731,16 +774,7 @@ export function evaluateFlshR2Candidates(params: {
   const { config, btcClose, btcEma200 } = params;
   if (!config.enabled || btcEma200 === null || !(btcClose > btcEma200)) return [];
 
-  const liquid = params.symbols
-    .filter(
-      (s) =>
-        !isTradFiOrNonCryptoSymbol(s.symbol) &&
-        s.ageBars >= config.minAgeBars &&
-        s.qvMed20 !== null &&
-        s.qvMed20 >= config.minQvMed20Usdt
-    )
-    .sort((a, b) => (b.qvMed20 ?? 0) - (a.qvMed20 ?? 0))
-    .slice(0, config.topNByQvMed20);
+  const liquid = filterLiquid4hUniverse(params.symbols, config);
 
   const candidates: RankedCandidate[] = [];
   for (const s of liquid) {
@@ -804,16 +838,7 @@ export function evaluateFlshZ25Candidates(params: {
   const { config, btcClose, btcEma200 } = params;
   if (!config.enabled || btcEma200 === null || !(btcClose > btcEma200)) return [];
 
-  const liquid = params.symbols
-    .filter(
-      (s) =>
-        !isTradFiOrNonCryptoSymbol(s.symbol) &&
-        s.ageBars >= config.minAgeBars &&
-        s.qvMed20 !== null &&
-        s.qvMed20 >= config.minQvMed20Usdt
-    )
-    .sort((a, b) => (b.qvMed20 ?? 0) - (a.qvMed20 ?? 0))
-    .slice(0, config.topNByQvMed20);
+  const liquid = filterLiquid4hUniverse(params.symbols, config);
 
   const candidates: RankedCandidate[] = [];
   for (const s of liquid) {
@@ -860,6 +885,43 @@ export function evaluateFlshZ25Exit(params: {
     return { shouldExit: true, reason: 'PREM_Z540_OVERHEAT_AND_BELOW_EMA20' };
   }
   return { shouldExit: false, reason: null };
+}
+
+/**
+ * Unified 4H sleeve exit dispatcher for Trend_L, FLSH_R2, and FLSH_Z25.
+ */
+export function evaluate4hSleeveExit(params: {
+  sleeveId: 'TREND_L' | 'FLSH_R2' | 'FLSH_Z25';
+  spec: UtaPortfolioSpec;
+  close: number;
+  ema20: number | null;
+  superTrendDir: 1 | -1 | 0;
+  premAvg6: number | null;
+  premZ540: number | null;
+}): { shouldExit: boolean; reason: string | null } {
+  if (params.sleeveId === 'TREND_L') {
+    return evaluateTrendLExit({
+      config: params.spec.sleeves.TREND_L,
+      close: params.close,
+      ema20: params.ema20,
+      superTrendDir: params.superTrendDir,
+      premAvg6: params.premAvg6,
+    });
+  }
+  if (params.sleeveId === 'FLSH_R2') {
+    return evaluateFlshR2Exit({
+      config: params.spec.sleeves.FLSH_R2,
+      superTrendDir: params.superTrendDir,
+      premAvg6: params.premAvg6,
+    });
+  }
+  return evaluateFlshZ25Exit({
+    config: params.spec.sleeves.FLSH_Z25,
+    close: params.close,
+    ema20: params.ema20,
+    superTrendDir: params.superTrendDir,
+    premZ540: params.premZ540,
+  });
 }
 
 /**

@@ -24,6 +24,7 @@ import {
   computeCausalDonchianHigh,
   computeCausalQvMed20_4h,
   computeDailyRebalanceAndBorrowCosts,
+  computeIsolatedLongLiqPrice,
   computePyramidUnitSize,
   computeSuperTrendWilder,
   computeWilderAtr,
@@ -665,17 +666,26 @@ test('Daily rebalance fee (10 bps), 12% USDT borrow APR, and full isolated Lab b
   assert.ok(Number.isFinite(run.metrics.cagrPct));
 
   // Verify higher rebalance fees strictly reduce final equity on identical deterministic dataset
-  const runZeroFee = runIsolatedUtaPortfolioBacktest({
+  // (at $10k initial equity so both runs take the same trade count without an ETH minOrderQty cliff)
+  const runWithFee10k = runIsolatedUtaPortfolioBacktest({
     spec,
-    initialEquityUsdt: 2000,
+    initialEquityUsdt: 10_000,
+    days: 60,
+    rebalanceFeeBps: 10,
+    usdtBorrowAprPct: 12,
+    dataset,
+  });
+  const runZeroFee10k = runIsolatedUtaPortfolioBacktest({
+    spec,
+    initialEquityUsdt: 10_000,
     days: 60,
     rebalanceFeeBps: 0,
     usdtBorrowAprPct: 0,
     dataset,
   });
-  assert.equal(runZeroFee.metrics.totalRebalanceFeesUsdt, 0);
-  assert.equal(runZeroFee.metrics.totalBorrowInterestUsdt, 0);
-  assert.ok(runZeroFee.finalEquityUsdt >= run.finalEquityUsdt);
+  assert.equal(runZeroFee10k.metrics.totalRebalanceFeesUsdt, 0);
+  assert.equal(runZeroFee10k.metrics.totalBorrowInterestUsdt, 0);
+  assert.ok(runZeroFee10k.finalEquityUsdt >= runWithFee10k.finalEquityUsdt);
 });
 
 test('Safety Gate & DB Isolation: refuses attaching to 20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED, requires dedicated subaccount for LIVE, and isolates uta_portfolio_* tables', () => {
@@ -881,4 +891,1205 @@ test('Portable strategy export strips subaccount credentials & LIVE flags, appli
   assert.ok(!filename.includes('..'));
   assert.ok(!filename.includes('/'));
 });
+
+// ============================================================================
+// AUDIT FIX TESTS: BYBIT_REAL DATA, ALL-7-SLEEVE PAPER, LIVE LOOP & FLATTEN,
+// AND FAIL-CLOSED CREDENTIAL ENCRYPTION
+// ============================================================================
+
+function createTestAccountManager(protectedRun: boolean = true) {
+  const protectedRuntime = {
+    record: {
+      id: 'default',
+      name: 'Main Live IDLS_V2',
+      label: 'Primary',
+      bybitUid: '99887766',
+      mode: 'MAINNET',
+      credentialSource: 'ENV',
+      envPrefix: 'BYBIT',
+      credentialsEnc: null,
+      apiKeyMasked: 'abcd••••wxyz',
+      recvWindow: 5000,
+      initialPaperEquity: 25000,
+      isDefault: true,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    portfolioService: {
+      getConfig: () => ({
+        mode: 'MAINNET',
+        preset: 'CUSTOM_STRATEGY',
+        activeCustomStrategyId: PROTECTED_LIVE_RUN_ID,
+      }),
+      getActiveCustomStrategy: () => ({
+        id: 'idls-v2-btc-neutral-q',
+        name: 'IDLS-v2 BTC Neutral Q',
+        backtestRef: { runId: PROTECTED_LIVE_RUN_ID },
+      }),
+    },
+  } as unknown as AccountRuntime;
+
+  return {
+    getAllRuntimes: () => (protectedRun ? [protectedRuntime] : []),
+    getRuntime: (id?: string) => {
+      if (protectedRun && id === 'default') return protectedRuntime;
+      throw new Error('Not found');
+    },
+    hasAccount: (id: string) => protectedRun && id === 'default',
+  };
+}
+
+function createBasicMockMarketData() {
+  return {
+    getPrice: () => 95000,
+    getInstrument: (sym: string) => ({
+      symbol: sym as 'BTCUSDT',
+      qtyStep: sym === 'BTCUSDT' ? 0.001 : 0.1,
+      minOrderQty: sym === 'BTCUSDT' ? 0.001 : 0.1,
+      tickSize: sym === 'BTCUSDT' ? 0.1 : 0.001,
+      maxLeverage: 50,
+    }),
+    getCandles: () => [],
+    getTickers: () => ({}),
+  };
+}
+
+test('Audit Fix 1: BYBIT_REAL loads real Bybit V5 OHLCV + funding + prem_4h into runner and fails closed with zero silent synthetic fallback', async () => {
+  const spec = createDefaultUtaPortfolioSpec();
+
+  // Direct runner call with default dataSourceMode ('BYBIT_REAL') and no dataset MUST throw
+  assert.throws(
+    () =>
+      runIsolatedUtaPortfolioBacktest({
+        spec,
+        initialEquityUsdt: 2000,
+        days: 30,
+      }),
+    /BYBIT_REAL backtest requires/i
+  );
+
+  // Build deterministic Bybit V5 wire payloads for 3 symbols (BTCUSDT, ETHUSDT, SOLUSDT)
+  const synthetic = buildDeterministicUtaDataset(35, 77777, Date.UTC(2026, 5, 1, 0, 0, 0));
+  const servedSymbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
+  const requestedUrls: string[] = [];
+
+  const mockBybitFetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(urlStr);
+    const parsed = new URL(urlStr);
+    const path = parsed.pathname;
+    const sym = parsed.searchParams.get('symbol') ?? '';
+    const interval = parsed.searchParams.get('interval') ?? '';
+    const endParam = Number(parsed.searchParams.get('end') ?? parsed.searchParams.get('endTime') ?? Number.MAX_SAFE_INTEGER);
+    const limit = Number(parsed.searchParams.get('limit') ?? 200);
+
+    if (path.endsWith('/v5/market/tickers')) {
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: {
+            list: servedSymbols.map((s) => ({
+              symbol: s,
+              lastPrice: String(synthetic.bars1dBySymbol[s].at(-1)?.close ?? 100),
+              bid1Price: String((synthetic.bars1dBySymbol[s].at(-1)?.close ?? 100) * 0.9998),
+              ask1Price: String((synthetic.bars1dBySymbol[s].at(-1)?.close ?? 100) * 1.0002),
+              turnover24h: '500000000',
+              fundingRate: '0.0001',
+            })),
+          },
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (path.endsWith('/v5/market/kline')) {
+      const src =
+        interval === '240'
+          ? synthetic.bars4hBySymbol[sym] ?? []
+          : synthetic.bars1dBySymbol[sym] ?? [];
+      const filtered = src.filter((b) => b.openTime <= endParam).slice(-limit).reverse();
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: {
+            list: filtered.map((b) => [
+              String(b.openTime),
+              String(b.open),
+              String(b.high),
+              String(b.low),
+              String(b.close),
+              String(b.volume),
+              String(b.quoteVolume),
+            ]),
+          },
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (path.endsWith('/v5/market/premium-index-price-kline')) {
+      const src = synthetic.prem4hBySymbol[sym] ?? [];
+      const filtered = src.filter((b) => b.openTime <= endParam).slice(-limit).reverse();
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: {
+            symbol: sym,
+            category: 'linear',
+            list: filtered.map((b) => [
+              String(b.openTime),
+              String(b.open),
+              String(b.high),
+              String(b.low),
+              String(b.close),
+            ]),
+          },
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (path.endsWith('/v5/market/funding/history')) {
+      const src1d = synthetic.bars1dBySymbol[sym] ?? [];
+      const settlements: Array<{ fundingRate: string; fundingRateTimestamp: string }> = [];
+      for (const b of src1d) {
+        if (b.openTime <= endParam) {
+          // Emit 3x 8h settlements per UTC day summing to b.funding24h
+          const per8h = (b.funding24h ?? 0.0003) / 3;
+          settlements.push(
+            { fundingRate: String(per8h), fundingRateTimestamp: String(b.openTime) },
+            { fundingRate: String(per8h), fundingRateTimestamp: String(b.openTime + 8 * 3600_000) },
+            { fundingRate: String(per8h), fundingRateTimestamp: String(b.openTime + 16 * 3600_000) }
+          );
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: { list: settlements.slice(-limit).reverse() },
+        }),
+        { status: 200 }
+      );
+    }
+
+    return new Response(JSON.stringify({ retCode: 404, retMsg: 'Unknown endpoint' }), { status: 404 });
+  }) as typeof fetch;
+
+  const db = openDatabase(':memory:');
+  const service = new UtaPortfolioService(
+    db,
+    createTestAccountManager(false),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'test-key-32-bytes-real-lab-test',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    { fetchImpl: mockBybitFetch }
+  );
+
+  // 1. BYBIT_REAL run with useLiveBybitPremFetch: true fetches & injects real prem_4h into runner
+  const realRun = await service.runLabBacktest({
+    dataSourceMode: 'BYBIT_REAL',
+    initialEquityUsdt: 2000,
+    days: 35,
+    symbols: servedSymbols,
+    useLiveBybitPremFetch: true,
+    seed: 20261229,
+  });
+
+  assert.equal(realRun.status, 'COMPLETED');
+  assert.equal(realRun.dataSourceMode, 'BYBIT_REAL');
+  assert.ok(realRun.dataSourceNote.includes('Real Bybit V5 linear'));
+  assert.ok(realRun.dataSourceNote.includes('prem_4h bars'));
+  assert.ok(
+    requestedUrls.some((u) => u.includes('/v5/market/premium-index-price-kline')),
+    'Expected prem_4h endpoint to be fetched and wired into BYBIT_REAL dataset'
+  );
+  assert.ok(service.premData.getCacheStats().bars > 0);
+  // Persisted run summary keeps BYBIT_REAL tag
+  assert.equal(service.listLabRuns(5)[0].dataSourceMode, 'BYBIT_REAL');
+
+  // 2. Explicit SYNTHETIC_DEMO run succeeds and is labeled SYNTHETIC_DEMO (never BYBIT_REAL)
+  const demoRun = await service.runLabBacktest({
+    dataSourceMode: 'SYNTHETIC_DEMO',
+    initialEquityUsdt: 2000,
+    days: 35,
+    useLiveBybitPremFetch: false,
+    seed: 20261229,
+  });
+  assert.equal(demoRun.dataSourceMode, 'SYNTHETIC_DEMO');
+  assert.ok(demoRun.dataSourceNote.includes('NOT real Bybit history'));
+
+  // 3. Failing Bybit endpoint on BYBIT_REAL MUST fail closed (never silently fall back to synthetic)
+  const failingService = new UtaPortfolioService(
+    db,
+    createTestAccountManager(false),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'test-key-32-bytes-real-lab-test',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }), {
+          status: 200,
+        })) as typeof fetch,
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      failingService.runLabBacktest({
+        dataSourceMode: 'BYBIT_REAL',
+        initialEquityUsdt: 2000,
+        days: 35,
+        symbols: ['BTCUSDT', 'ETHUSDT'],
+        useLiveBybitPremFetch: false,
+        seed: 20261229,
+      }),
+    /BYBIT_REAL backtest aborted/i
+  );
+
+  service.shutdown();
+  failingService.shutdown();
+  db.close();
+});
+
+test('Audit Fix 2: runPaperEvaluationSnapshot wires ALL 7 sleeves, pyramid adds, XS_14D 3d cadence, stop-first SL/TP, funding exits, and daily costs', () => {
+  const db = openDatabase(':memory:');
+  const service = new UtaPortfolioService(
+    db,
+    createTestAccountManager(false),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'paper-eval-test-key-material',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    }
+  );
+
+  // Build 550 4H bars & 65 1D bars engineered so EVERY ONE of the 7 sleeves triggers cleanly
+  const start4h = Date.UTC(2025, 0, 1, 0, 0, 0);
+  const count4h = 550;
+  const start1d = Date.UTC(2025, 6, 1, 0, 0, 0);
+  const count1d = 65;
+
+  const makeSteady4h = (
+    symbol: string,
+    base: number,
+    qvPer4h: number,
+    overrides?: (i: number) => Partial<UtaBar>
+  ): UtaBar[] => {
+    const out: UtaBar[] = [];
+    for (let i = 0; i < count4h; i += 1) {
+      const p = base * (1 + i * 0.0005);
+      const openTime = start4h + i * FOUR_HOURS_MS;
+      const bar: UtaBar = {
+        symbol,
+        openTime,
+        closeTime: openTime + FOUR_HOURS_MS - 1,
+        open: p * 0.998,
+        high: p * 1.005,
+        low: p * 0.993,
+        close: p,
+        volume: qvPer4h / p,
+        quoteVolume: qvPer4h,
+        spreadBps: 3,
+      };
+      out.push({ ...bar, ...(overrides ? overrides(i) : {}) });
+    }
+    return out;
+  };
+
+  const makePremSeries = (
+    symbol: string,
+    fn: (i: number) => { c: number; l?: number }
+  ): Prem4hBar[] => {
+    const out: Prem4hBar[] = [];
+    for (let i = 0; i < count4h; i += 1) {
+      const t = start4h + i * FOUR_HOURS_MS;
+      const v = fn(i);
+      out.push({
+        symbol,
+        openTime: t,
+        closeTime: t + FOUR_HOURS_MS - 1,
+        open: v.c,
+        high: v.c + 0.0001,
+        low: v.l ?? v.c - 0.0001,
+        close: v.c,
+      });
+    }
+    return out;
+  };
+
+  // BTCUSDT: rising above EMA(100) & EMA(200) on 4H, positive 24h return on 1D
+  const btc4h = makeSteady4h('BTCUSDT', 60_000, 120_000_000);
+  // SOLUSDT: breaks above DH(34) & EMA(100) on final bar with prem_avg6 <= 0 -> triggers TREND_L
+  const sol4h = makeSteady4h('SOLUSDT', 100, 40_000_000, (i) =>
+    i === count4h - 1
+      ? { open: 127, high: 142, low: 126, close: 140 }
+      : {}
+  );
+  // ETHUSDT: bullish close >= 0.55 of bar range & cl > EMA(20) with prem_low <= -0.15% -> triggers FLSH_R2
+  const eth4h = makeSteady4h('ETHUSDT', 2500, 90_000_000, (i) =>
+    i === count4h - 1
+      ? { open: 3180, high: 3260, low: 3170, close: 3250 }
+      : {}
+  );
+  // XRPUSDT: bullish close >= 0.55 & cl > EMA(20) with prem_z540 <= -2.5 -> triggers FLSH_Z25
+  const xrp4h = makeSteady4h('XRPUSDT', 1.0, 50_000_000, (i) =>
+    i === count4h - 1
+      ? { open: 1.27, high: 1.32, low: 1.265, close: 1.315 }
+      : {}
+  );
+
+  const prem4hBySymbol: Record<string, Prem4hBar[]> = {
+    BTCUSDT: makePremSeries('BTCUSDT', () => ({ c: -0.0001 })),
+    SOLUSDT: makePremSeries('SOLUSDT', () => ({ c: -0.0002 })),
+    ETHUSDT: makePremSeries('ETHUSDT', (i) =>
+      i === count4h - 2 ? { c: -0.0004, l: -0.0025 } : { c: 0.0001 }
+    ),
+    XRPUSDT: makePremSeries('XRPUSDT', (i) =>
+      i === count4h - 2
+        ? { c: -0.0045, l: -0.005 }
+        : { c: ((i % 5) - 2) * 0.0001 }
+    ),
+  };
+
+  // 1D bars: BTCUSDT (+2%), IDLS loser (ARBUSDT), PFADE parabolic fade (WIFUSDT), plus XS_14D winners/losers
+  const make1dSeries = (
+    symbol: string,
+    fn: (d: number) => { o: number; h: number; l: number; c: number; qv?: number; fund?: number }
+  ): UtaBar[] => {
+    const out: UtaBar[] = [];
+    for (let d = 0; d < count1d; d += 1) {
+      const openTime = start1d + d * 86_400_000;
+      const v = fn(d);
+      const qv = v.qv ?? 30_000_000;
+      out.push({
+        symbol,
+        openTime,
+        closeTime: openTime + 86_400_000 - 1,
+        open: v.o,
+        high: v.h,
+        low: v.l,
+        close: v.c,
+        volume: qv / Math.max(1e-6, v.c),
+        quoteVolume: qv,
+        spreadBps: 4,
+        funding24h: v.fund ?? 0.0002,
+      });
+    }
+    return out;
+  };
+
+  const bars1dBySymbol: Record<string, UtaBar[]> = {
+    BTCUSDT: make1dSeries('BTCUSDT', (d) => {
+      const c = 80_000 + d * 250 + (d === count1d - 1 ? 1500 : 0);
+      return { o: c - 200, h: c + 300, l: c - 300, c, qv: 2_000_000_000 };
+    }),
+    // IDLS_V3 loser: steady downtrend so EMA20 < EMA50 and cl < EMA20, big negative 24h return
+    ARBUSDT: make1dSeries('ARBUSDT', (d) => {
+      const c = d === count1d - 1 ? 0.55 : Math.max(0.65, 2.0 - d * 0.02);
+      return { o: c * 1.05, h: c * 1.06, l: c * 0.99, c, qv: 40_000_000, fund: -0.001 };
+    }),
+    // PFADE pump-and-fade: prevLo7d (~1.0), hi7d (~2.4 => +140% >= +80%), final day drops -15% to 1.85 <= 0.85 * 2.4 (2.04)
+    WIFUSDT: make1dSeries('WIFUSDT', (d) => {
+      if (d >= count1d - 14 && d <= count1d - 8) {
+        return { o: 1.05, h: 1.1, l: 1.0, c: 1.05, qv: 25_000_000 };
+      }
+      if (d >= count1d - 7 && d <= count1d - 2) {
+        const c = 1.4 + (d - (count1d - 7)) * 0.16;
+        return { o: c - 0.05, h: d === count1d - 2 ? 2.4 : c + 0.05, l: c - 0.08, c: d === count1d - 2 ? 2.2 : c, qv: 25_000_000 };
+      }
+      if (d === count1d - 1) {
+        return { o: 2.2, h: 2.22, l: 1.82, c: 1.85, qv: 35_000_000, fund: -0.001 };
+      }
+      return { o: 1.1, h: 1.15, l: 1.05, c: 1.1, qv: 20_000_000 };
+    }),
+    // Extra XS_14D winners and losers (age >= 30d, med7dQv >= $10M)
+    ETHUSDT: make1dSeries('ETHUSDT', (d) => {
+      const c = 2500 + d * 15;
+      return { o: c - 10, h: c + 20, l: c - 20, c, qv: 800_000_000 };
+    }),
+    SOLUSDT: make1dSeries('SOLUSDT', (d) => {
+      const c = 110 + d * 1.2;
+      return { o: c - 1, h: c + 2, l: c - 2, c, qv: 500_000_000 };
+    }),
+    XRPUSDT: make1dSeries('XRPUSDT', (d) => {
+      const c = 0.8 + d * 0.01;
+      return { o: c - 0.01, h: c + 0.02, l: c - 0.02, c, qv: 300_000_000 };
+    }),
+    LINKUSDT: make1dSeries('LINKUSDT', (d) => {
+      const c = 20 - d * 0.12;
+      return { o: c + 0.1, h: c + 0.2, l: c - 0.1, c, qv: 150_000_000 };
+    }),
+    OPUSDT: make1dSeries('OPUSDT', (d) => {
+      const c = 3.0 - d * 0.025;
+      return { o: c + 0.02, h: c + 0.04, l: c - 0.02, c, qv: 120_000_000 };
+    }),
+  };
+
+  const snapshot = {
+    nowMs: Date.UTC(2026, 2, 1, 0, 5, 0),
+    bars4hBySymbol: { BTCUSDT: btc4h, SOLUSDT: sol4h, ETHUSDT: eth4h, XRPUSDT: xrp4h },
+    bars1dBySymbol,
+    prem4hBySymbol,
+  };
+
+  // Run snapshot 1 (4H + 1D UTC day counter 0 -> XS_14D rebalances!)
+  const state1 = service.runPaperEvaluationSnapshot({
+    snapshot,
+    force4h: true,
+    force1d: true,
+  });
+
+  const sleevesOpened = new Set(state1.positions.map((p) => p.sleeveId));
+  assert.ok(sleevesOpened.has('TREND_L'), 'Expected TREND_L paper position');
+  assert.ok(sleevesOpened.has('FLSH_R2'), 'Expected FLSH_R2 paper position');
+  assert.ok(sleevesOpened.has('FLSH_Z25'), 'Expected FLSH_Z25 paper position');
+  assert.ok(sleevesOpened.has('IDLS_V3'), 'Expected IDLS_V3 paper position');
+  assert.ok(sleevesOpened.has('PFADE'), 'Expected PFADE paper position');
+  assert.ok(sleevesOpened.has('XS_14D'), 'Expected XS_14D paper position');
+  assert.ok(sleevesOpened.has('SPOT_BTC'), 'Expected SPOT_BTC paper position');
+
+  // Verify TREND_L is ISOLATED with probe MMR buffer and persisted unit/lastAddPrice
+  const trendPos1 = state1.positions.find((p) => p.sleeveId === 'TREND_L');
+  assert.ok(trendPos1);
+  assert.equal(trendPos1.marginMode, 'ISOLATED');
+  assert.equal(trendPos1.units, 1);
+  assert.ok(trendPos1.isolatedLiqPrice != null && trendPos1.isolatedLiqPrice < trendPos1.entryPrice);
+
+  // Verify XS_14D has NO per-coin SL
+  for (const xsPos of state1.positions.filter((p) => p.sleeveId === 'XS_14D')) {
+    assert.equal(xsPos.stopLoss, null);
+  }
+
+  // Verify pyramid add (+0.50 ATR20) on next 4H bar advances TREND_L units 1 -> 2
+  const next4hTime = sol4h[sol4h.length - 1].openTime + FOUR_HOURS_MS;
+  const sol4hNext = [
+    ...sol4h,
+    {
+      symbol: 'SOLUSDT',
+      openTime: next4hTime,
+      closeTime: next4hTime + FOUR_HOURS_MS - 1,
+      open: 140,
+      high: 155,
+      low: 139,
+      close: 152, // well above +0.50 ATR20 from 140
+      volume: 300_000,
+      quoteVolume: 45_000_000,
+      spreadBps: 3,
+    },
+  ];
+  const btc4hNext = [
+    ...btc4h,
+    {
+      ...btc4h[btc4h.length - 1],
+      openTime: next4hTime,
+      closeTime: next4hTime + FOUR_HOURS_MS - 1,
+      open: btc4h[btc4h.length - 1].close,
+      close: btc4h[btc4h.length - 1].close * 1.005,
+      high: btc4h[btc4h.length - 1].close * 1.01,
+      low: btc4h[btc4h.length - 1].close * 0.999,
+    },
+  ];
+  const state2 = service.runPaperEvaluationSnapshot({
+    snapshot: {
+      ...snapshot,
+      nowMs: snapshot.nowMs + FOUR_HOURS_MS,
+      bars4hBySymbol: {
+        ...snapshot.bars4hBySymbol,
+        BTCUSDT: btc4hNext,
+        SOLUSDT: sol4hNext,
+      },
+      prem4hBySymbol: {
+        ...prem4hBySymbol,
+        SOLUSDT: [
+          ...prem4hBySymbol.SOLUSDT,
+          {
+            symbol: 'SOLUSDT',
+            openTime: next4hTime,
+            closeTime: next4hTime + FOUR_HOURS_MS - 1,
+            open: -0.0001,
+            high: 0,
+            low: -0.0002,
+            close: -0.0001,
+          },
+        ],
+      },
+    },
+    force4h: true,
+    force1d: false,
+  });
+
+  const trendPos2 = state2.positions.find((p) => p.sleeveId === 'TREND_L' && p.symbol === 'SOLUSDT');
+  assert.ok(trendPos2);
+  assert.equal(trendPos2.units, 2, 'Expected TREND_L pyramid add to advance units from 1 to 2');
+  assert.equal(trendPos2.lastAddPrice, 152);
+
+  // Verify live 1h funding bleed exit (<= -2.0%) closes IDLS_V3 short cleanly
+  const idlsPosBefore = state2.positions.find((p) => p.sleeveId === 'IDLS_V3');
+  assert.ok(idlsPosBefore);
+  const state3 = service.runPaperEvaluationSnapshot({
+    snapshot: {
+      ...snapshot,
+      nowMs: snapshot.nowMs + 86_400_000,
+      fundingBleedPctOverrideBySymbol: {
+        [idlsPosBefore.symbol]: -2.4,
+      },
+    },
+    force4h: false,
+    force1d: true,
+  });
+  assert.ok(
+    !state3.positions.some((p) => p.id === idlsPosBefore.id),
+    'Expected IDLS_V3 position to exit when 1h funding bleed <= -2.0%'
+  );
+
+  service.shutdown();
+  db.close();
+});
+
+test('Audit Fix 4: Fail-closed credential encryption blocks key binding when env keys are missing without blocking startup or BACKTEST_ONLY', async () => {
+  const db = openDatabase(':memory:');
+  const service = new UtaPortfolioService(
+    db,
+    createTestAccountManager(true),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: '',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    }
+  );
+
+  // Startup succeeds and reports encryptionKeyConfigured === false
+  const st = service.getState();
+  assert.equal(st.spec.mode, 'BACKTEST_ONLY');
+  assert.equal(st.runtime.encryptionKeyConfigured, false);
+
+  // BACKTEST_ONLY synthetic demo still works without env encryption keys
+  const demo = await service.runLabBacktest({
+    dataSourceMode: 'SYNTHETIC_DEMO',
+    initialEquityUsdt: 2000,
+    days: 30,
+    useLiveBybitPremFetch: false,
+    seed: 123,
+  });
+  assert.equal(demo.status, 'COMPLETED');
+
+  // Binding API credentials MUST fail closed (no hardcoded fallback key!)
+  assert.throws(
+    () =>
+      service.bindDedicatedSubaccount({
+        dedicatedSubaccountId: 'bybit-sub-uta-no-key',
+        subaccountLabel: 'Isolated Sub',
+        bybitUid: '55443322',
+        linkedApexAccountId: null,
+        apiKey: 'LIVEKEY123456',
+        apiSecret: 'LIVESECRET123456',
+        recvWindow: 5000,
+      }),
+    /ACCOUNT_ENCRYPTION_KEY|APP_AUTH_SECRET/i
+  );
+
+  service.shutdown();
+  db.close();
+});
+
+test('Audit Fix 3: LIVE scheduler lifecycle, ISOLATED/CROSS order execution with Mark SL & Limit TP, error alerting, and emergency flatten on dedicated subaccount', async () => {
+  const db = openDatabase(':memory:');
+
+  const marginCalls: Array<{ symbol: string; leverage: number; marginMode?: string }> = [];
+  const orderCalls: Array<Record<string, unknown>> = [];
+  let cancelAllCount = 0;
+  let disconnectCount = 0;
+  let failNextOrder = false;
+
+  const mockExchangePositions = [
+    {
+      symbol: 'ARBUSDT' as const,
+      side: 'Sell' as const,
+      size: 500,
+      avgPrice: 0.6,
+      markPrice: 0.58,
+      leverage: 5,
+      stopLoss: 0.72,
+      takeProfit: 0.39,
+      unrealisedPnl: 10,
+    },
+  ];
+
+  const service = new UtaPortfolioService(
+    db,
+    createTestAccountManager(true),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'live-test-encryption-secret-32bytes',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      schedulerIntervalMs: 60_000,
+      liveClientFactory: () => ({
+        ensureMarginModeAndLeverage: async (symbol, leverage, marginMode) => {
+          marginCalls.push({ symbol, leverage, marginMode });
+        },
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => {
+          orderCalls.push(params as unknown as Record<string, unknown>);
+          if (failNextOrder) {
+            failNextOrder = false;
+            throw new Error('Bybit simulated insufficient margin (110007)');
+          }
+          return { orderId: `ord-${orderCalls.length}`, orderLinkId: params.orderLinkId };
+        },
+        placeSpotMarketOrder: async (params) => {
+          orderCalls.push({ ...params, category: 'spot' });
+          return { orderId: `spot-${orderCalls.length}`, orderLinkId: params.orderLinkId };
+        },
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {
+          cancelAllCount += 1;
+        },
+        fetchOpenPositions: async () => [...mockExchangePositions],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 6_000_000, // above $5M short cap threshold to test cap enforcement
+          availableBalanceUsdt: 3_000_000,
+          totalMarginBalanceUsdt: 6_000_000,
+          btcSpotQty: 20,
+          btcSpotValueUsdt: 1_900_000,
+          timestamp: Date.now(),
+        }),
+        fetchFundingHistory: async () => [],
+        disconnect: () => {
+          disconnectCount += 1;
+        },
+      }),
+    }
+  );
+
+  // Scheduler MUST be idle in BACKTEST_ONLY
+  assert.equal(service.isSchedulerRunning(), false);
+
+  // Protected account refusal still holds
+  assert.throws(
+    () =>
+      service.bindDedicatedSubaccount({
+        dedicatedSubaccountId: 'default',
+        subaccountLabel: 'Protected Hijack',
+        bybitUid: '99887766',
+        linkedApexAccountId: 'default',
+        apiKey: 'KEY123456',
+        apiSecret: 'SECRET123456',
+        recvWindow: 5000,
+      }),
+    /20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED/
+  );
+
+  // Bind genuinely separate dedicated subaccount
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-live-01',
+    subaccountLabel: 'UTA Dedicated Sub',
+    bybitUid: '77665544',
+    linkedApexAccountId: null,
+    apiKey: 'DEDICATEDKEY123456',
+    apiSecret: 'DEDICATEDSECRET123456',
+    recvWindow: 5000,
+  });
+
+  // Enable LIVE mode -> scheduler starts & dedicated client connects
+  const liveState = service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+  });
+  assert.equal(liveState.runtime.schedulerRunning, true);
+  assert.equal(liveState.runtime.liveClientConnected, true);
+
+  // Build snapshot triggering TREND_L (ISOLATED) and IDLS_V3 (CROSS, Mark SL + Limit TP, altcoin short cap)
+  const start4h = Date.UTC(2025, 0, 1, 0, 0, 0);
+  const count4h = 160;
+  const btc4h = make4hBars('BTCUSDT', count4h, (i) => {
+    const p = 70_000 + i * 100;
+    return { o: p - 30, h: p + 60, l: p - 60, c: p, qv: 200_000_000 };
+  });
+  const sol4h = make4hBars('SOLUSDT', count4h, (i) => {
+    const p = 100 + i * 0.4;
+    return i === count4h - 1
+      ? { o: p, h: p * 1.05, l: p * 0.99, c: p * 1.04, qv: 80_000_000 }
+      : { o: p, h: p * 1.01, l: p * 0.99, c: p * 1.002, qv: 80_000_000 };
+  });
+  const premSol: Prem4hBar[] = sol4h.map((b) => ({
+    symbol: 'SOLUSDT',
+    openTime: b.openTime,
+    closeTime: b.closeTime,
+    open: -0.0002,
+    high: 0,
+    low: -0.0003,
+    close: -0.0002,
+  }));
+
+  const start1d = Date.UTC(2025, 8, 1, 0, 0, 0);
+  const make1d = (sym: string, fn: (d: number) => number): UtaBar[] =>
+    Array.from({ length: 60 }, (_, d) => {
+      const c = fn(d);
+      return {
+        symbol: sym,
+        openTime: start1d + d * 86_400_000,
+        closeTime: start1d + (d + 1) * 86_400_000 - 1,
+        open: c * 1.02,
+        high: c * 1.03,
+        low: c * 0.98,
+        close: c,
+        volume: 50_000_000 / c,
+        quoteVolume: 50_000_000,
+        spreadBps: 4,
+        funding24h: -0.0005,
+      };
+    });
+
+  const liveSnapshot = {
+    nowMs: Date.UTC(2026, 2, 10, 0, 1, 0),
+    bars4hBySymbol: { BTCUSDT: btc4h, SOLUSDT: sol4h },
+    bars1dBySymbol: {
+      BTCUSDT: make1d('BTCUSDT', (d) => 85_000 + d * 200),
+      OPUSDT: make1d('OPUSDT', (d) => (d === 59 ? 0.7 : 2.5 - d * 0.025)),
+    },
+    prem4hBySymbol: { SOLUSDT: premSol, BTCUSDT: premSol.map((p) => ({ ...p, symbol: 'BTCUSDT' })) },
+  };
+
+  const liveRes = await service.runLiveExecutionCycle({
+    snapshot: liveSnapshot,
+    force4h: true,
+    force1d: true,
+  });
+
+  assert.equal(liveRes.ran4h, true);
+  assert.equal(liveRes.ran1d, true);
+  assert.ok(liveRes.ordersPlaced >= 2);
+  assert.equal(liveRes.errors.length, 0);
+
+  // Confirm TREND_L enforced ISOLATED and IDLS_V3 enforced CROSS
+  assert.ok(
+    marginCalls.some((c) => c.symbol === 'SOLUSDT' && c.marginMode === 'ISOLATED'),
+    'Expected TREND_L to enforce ISOLATED margin mode'
+  );
+  assert.ok(
+    marginCalls.some((c) => c.symbol === 'OPUSDT' && c.marginMode === 'CROSS'),
+    'Expected IDLS_V3 to enforce CROSS margin mode'
+  );
+
+  // Confirm resting Mark SL on TREND_L and Mark SL + Limit TP + altcoin short cap ($350k at $6M equity) on IDLS_V3
+  const opOrder = orderCalls.find((o) => o.symbol === 'OPUSDT' && o.side === 'Sell');
+  assert.ok(opOrder, 'Expected IDLS_V3 Sell order for OPUSDT');
+  assert.equal(opOrder.slTriggerBy, 'MarkPrice');
+  assert.equal(opOrder.tpOrderType, 'Limit');
+  assert.ok(Number(opOrder.tpLimitPrice) > 0);
+  // 95% * 10% * $6M = $570k desired -> capped at $350k -> qty <= 500,000 at $0.70
+  assert.ok(Number(opOrder.qty) * 0.7 <= 350_005, 'Expected altcoin short capacity cap ($350k) to bind');
+
+  // Verify order error is logged & returned (never swallowed silently)
+  failNextOrder = true;
+  const errRes = await service.runLiveExecutionCycle({
+    snapshot: {
+      ...liveSnapshot,
+      bars1dBySymbol: {
+        ...liveSnapshot.bars1dBySymbol,
+        LINKUSDT: make1d('LINKUSDT', (d) => (d === 59 ? 5.0 : 18.0 - d * 0.2)),
+      },
+    },
+    force4h: false,
+    force1d: true,
+  });
+  assert.ok(errRes.errors.length >= 1, 'Expected exchange order error to surface in result.errors');
+  assert.ok(
+    service.repo.listLogs(20).some((l) => l.level === 'ERROR' && l.component === 'LiveExec'),
+    'Expected order error to be logged to uta_portfolio_logs'
+  );
+
+  // Emergency flatten strictly scoped to dedicated subaccount
+  const flattenRes = await service.flattenDedicatedSubaccount();
+  assert.equal(flattenRes.ok, true);
+  assert.equal(flattenRes.subaccountId, 'bybit-sub-uta-live-01');
+  assert.equal(flattenRes.mode, 'LIVE');
+  assert.equal(flattenRes.ordersCancelled, true);
+  assert.equal(flattenRes.closedPositions.length, 1);
+  assert.equal(flattenRes.closedPositions[0].symbol, 'ARBUSDT');
+  assert.equal(flattenRes.closedPositions[0].side, 'SHORT');
+  assert.equal(flattenRes.closedPositions[0].qty, 500);
+  assert.equal(cancelAllCount, 1);
+  assert.equal(service.isSchedulerRunning(), false, 'Expected flatten to pause scheduler');
+  assert.equal(service.getState().spec.enabled, false);
+
+  // Pausing / disabling disconnects live client
+  service.updateConfig({ mode: 'PAPER', enabled: false });
+  assert.ok(disconnectCount >= 1);
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 16. TREND_L positionLeverage, isolated liq price, and LIVE leverage pass-through
+// ---------------------------------------------------------------------------
+
+test('TREND_L uses positionLeverage (not tiny probe effectiveLeverage) for isolated liq price', () => {
+  const sizing = computePyramidUnitSize({
+    sleeveEquityUsdt: 100_000,
+    entryPrice: 100,
+    atr20: 2.0, // 3 * ATR20% = 6% stop distance
+    slAtrMult: 3.0,
+    slMinPct: 1.0,
+    slMaxPct: 25.0,
+    unitIndex: 1,
+    unitRiskPct: 0.2,
+    tierLeverage: 28,
+    marginMode: 'ISOLATED',
+    mmr: 0.005,
+    probeMmrBufferMult: 1.2,
+    isolatedMarginCapPct: 12,
+    instrument: {
+      qtyStep: 0.01,
+      minOrderQty: 0.01,
+      tickSize: 0.01,
+      maxLeverage: 50,
+    },
+  });
+
+  // Probe unit u1 uses 0.2% risk / 6% stop => 3.33% of equity, so effectiveLeverage << 1
+  assert.ok(sizing.effectiveLeverage < 0.2, `Expected small probe effectiveLeverage, got ${sizing.effectiveLeverage}`);
+  // Actual isolated position leverage is capped by probe MMR buffer: 1 / (1.2 * 0.06 + 0.005) ~= 12.987x
+  assert.ok(sizing.positionLeverage > 10 && sizing.positionLeverage < 14, `Unexpected positionLeverage=${sizing.positionLeverage}`);
+
+  const liqAtPositionLev = computeIsolatedLongLiqPrice(100, sizing.positionLeverage, 0.005);
+  const liqAt1x = computeIsolatedLongLiqPrice(100, 1, 0.005);
+  const stopPrice = 100 * (1 - 0.06);
+
+  assert.ok(liqAtPositionLev !== null && liqAt1x !== null);
+  assert.ok(liqAtPositionLev > liqAt1x + 50, 'Isolated liq price must reflect actual positionLeverage, not 1x');
+  assert.ok(liqAtPositionLev < stopPrice, '1.2x probe MMR buffer must keep liq strictly below stop-loss');
+});
+
+// ---------------------------------------------------------------------------
+// 17. LIVE One-Way mode safety: one-time init, multi-sleeve reconcile,
+//     symbol conflict guard, and SPOT_BTC unwind on disable
+// ---------------------------------------------------------------------------
+
+test('LIVE One-Way safety: multi-sleeve reconcile, opposite-side guard, one-time init, and SPOT_BTC unwind', async () => {
+  const db = openDatabase(':memory:');
+  let oneWayCalls = 0;
+  const orderCalls: Array<Record<string, unknown>> = [];
+  const marginCalls: Array<{ symbol: string; leverage: number; marginMode?: string }> = [];
+
+  const service = new UtaPortfolioService(
+    db,
+    createTestAccountManager(false),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'live-oneway-safety-secret-32bytes',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      schedulerIntervalMs: 60_000,
+      liveClientFactory: () => ({
+        ensureMarginModeAndLeverage: async (symbol, leverage, marginMode) => {
+          marginCalls.push({ symbol, leverage, marginMode });
+        },
+        setPositionModeOneWay: async () => {
+          oneWayCalls += 1;
+          return { ok: true, message: 'OK' };
+        },
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => {
+          orderCalls.push(params as unknown as Record<string, unknown>);
+          return { orderId: `ord-${orderCalls.length}`, orderLinkId: params.orderLinkId };
+        },
+        placeSpotMarketOrder: async (params) => {
+          orderCalls.push({ ...params, category: 'spot' });
+          return { orderId: `spot-${orderCalls.length}`, orderLinkId: params.orderLinkId };
+        },
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => [
+          {
+            symbol: 'ETHUSDT',
+            side: 'Buy',
+            size: 5, // Combined 2 (FLSH_R2) + 3 (FLSH_Z25)
+            avgPrice: 3000,
+            markPrice: 3100,
+            leverage: 10,
+            stopLoss: 2800,
+            takeProfit: 0,
+            unrealisedPnl: 500,
+          },
+        ],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 100_000,
+          availableBalanceUsdt: 60_000,
+          totalMarginBalanceUsdt: 100_000,
+          btcSpotQty: 0.5, // Existing spot BTC that should unwind when SPOT_BTC is disabled
+          btcSpotValueUsdt: 45_000,
+          timestamp: Date.now(),
+        }),
+        fetchFundingHistory: async () => [],
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-oneway-01',
+    subaccountLabel: 'UTA One-Way Safety Sub',
+    bybitUid: '55443322',
+    linkedApexAccountId: null,
+    apiKey: 'ONEWAYKEY123456',
+    apiSecret: 'ONEWAYSECRET123456',
+    recvWindow: 5000,
+  });
+
+  // Disable SPOT_BTC to verify automatic live spot unwind; keep other sleeves enabled
+  service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+    sleeveToggles: {
+      TREND_L: true,
+      FLSH_R2: true,
+      FLSH_Z25: true,
+      IDLS_V3: true,
+      PFADE: true,
+      XS_14D: false,
+      SPOT_BTC: false,
+    },
+  });
+
+  // Pre-seed two LONG sleeves sharing ETHUSDT (total qty = 5 matching exchange)
+  const nowMs = Date.UTC(2026, 2, 10, 0, 1, 0);
+  service.repo.replacePositions([
+    {
+      id: 'live-flsh_r2-ETHUSDT',
+      sleeveId: 'FLSH_R2',
+      symbol: 'ETHUSDT',
+      side: 'LONG',
+      marginMode: 'CROSS',
+      units: 1,
+      qty: 2,
+      entryPrice: 3000,
+      lastAddPrice: 3000,
+      markPrice: 3000,
+      stopLoss: 2800,
+      takeProfit: null,
+      isolatedLiqPrice: null,
+      notionalUsdt: 6000,
+      marginUsdt: 600,
+      effectiveLeverage: 10,
+      unrealizedPnlUsdt: 0,
+      cumulativeFundingUsdt: 0,
+      openedAt: nowMs - 86_400_000,
+      entryDayUtc: '2026-03-09',
+      holdDays: 1,
+      orderId: 'seed-r2',
+    },
+    {
+      id: 'live-flsh_z25-ETHUSDT',
+      sleeveId: 'FLSH_Z25',
+      symbol: 'ETHUSDT',
+      side: 'LONG',
+      marginMode: 'CROSS',
+      units: 1,
+      qty: 3,
+      entryPrice: 3000,
+      lastAddPrice: 3000,
+      markPrice: 3000,
+      stopLoss: 2800,
+      takeProfit: null,
+      isolatedLiqPrice: null,
+      notionalUsdt: 9000,
+      marginUsdt: 900,
+      effectiveLeverage: 10,
+      unrealizedPnlUsdt: 0,
+      cumulativeFundingUsdt: 0,
+      openedAt: nowMs - 86_400_000,
+      entryDayUtc: '2026-03-09',
+      holdDays: 1,
+      orderId: 'seed-z25',
+    },
+  ]);
+
+  const count4h = 160;
+  const btc4h = make4hBars('BTCUSDT', count4h, (i) => {
+    const p = 70_000 + i * 100;
+    return { o: p - 30, h: p + 60, l: p - 60, c: p, qv: 200_000_000 };
+  });
+  const sol4h = make4hBars('SOLUSDT', count4h, (i) => {
+    const p = 100 + i * 0.4;
+    return i === count4h - 1
+      ? { o: p, h: p * 1.05, l: p * 0.99, c: p * 1.04, qv: 80_000_000 }
+      : { o: p, h: p * 1.01, l: p * 0.99, c: p * 1.002, qv: 80_000_000 };
+  });
+  const premSol: Prem4hBar[] = sol4h.map((b) => ({
+    symbol: 'SOLUSDT',
+    openTime: b.openTime,
+    closeTime: b.closeTime,
+    open: -0.0002,
+    high: 0,
+    low: -0.0003,
+    close: -0.0002,
+  }));
+
+  const start1d = Date.UTC(2025, 8, 1, 0, 0, 0);
+  const make1d = (sym: string, fn: (d: number) => number): UtaBar[] =>
+    Array.from({ length: 60 }, (_, d) => {
+      const c = fn(d);
+      return {
+        symbol: sym,
+        openTime: start1d + d * 86_400_000,
+        closeTime: start1d + (d + 1) * 86_400_000 - 1,
+        open: c * 1.02,
+        high: c * 1.03,
+        low: c * 0.98,
+        close: c,
+        volume: 50_000_000 / c,
+        quoteVolume: 50_000_000,
+        spreadBps: 4,
+        funding24h: -0.0005,
+      };
+    });
+
+  // ETHUSDT qualifies for IDLS_V3 SHORT, which conflicts with the open LONG FLSH_R2/FLSH_Z25 positions
+  const snapshot = {
+    nowMs,
+    bars4hBySymbol: { BTCUSDT: btc4h, SOLUSDT: sol4h },
+    bars1dBySymbol: {
+      BTCUSDT: make1d('BTCUSDT', (d) => 85_000 + d * 200),
+      ETHUSDT: make1d('ETHUSDT', (d) => (d === 59 ? 2000 : 4000 - d * 20)),
+    },
+    prem4hBySymbol: { SOLUSDT: premSol, BTCUSDT: premSol.map((p) => ({ ...p, symbol: 'BTCUSDT' })) },
+  };
+
+  await service.runLiveExecutionCycle({ snapshot, force4h: true, force1d: true });
+  // Second cycle should NOT call setPositionModeOneWay again
+  await service.runLiveExecutionCycle({ snapshot, force4h: false, force1d: false });
+
+  assert.equal(oneWayCalls, 1, 'Expected setPositionModeOneWay() to be called once per live connection');
+
+  // Verify TREND_L ISOLATED margin used actual positionLeverage (> 1), not 1x
+  const solMargin = marginCalls.find((c) => c.symbol === 'SOLUSDT' && c.marginMode === 'ISOLATED');
+  assert.ok(solMargin, 'Expected ISOLATED margin call for TREND_L SOLUSDT');
+  assert.ok(solMargin.leverage >= 2, `Expected TREND_L positionLeverage >= 2, got ${solMargin.leverage}`);
+
+  // Verify multi-sleeve reconcile preserved per-sleeve qtys (2 and 3) & proportional PnL (200 and 300)
+  const positions = service.repo.listPositions();
+  const r2 = positions.find((p) => p.sleeveId === 'FLSH_R2' && p.symbol === 'ETHUSDT');
+  const z25 = positions.find((p) => p.sleeveId === 'FLSH_Z25' && p.symbol === 'ETHUSDT');
+  assert.ok(r2 && z25, 'Expected both FLSH_R2 and FLSH_Z25 ETHUSDT positions to remain intact');
+  assert.equal(r2.qty, 2);
+  assert.equal(z25.qty, 3);
+  assert.ok(Math.abs(r2.unrealizedPnlUsdt - 200) < 1e-6);
+  assert.ok(Math.abs(z25.unrealizedPnlUsdt - 300) < 1e-6);
+
+  // Verify opposite-side IDLS_V3 SHORT on ETHUSDT was blocked & logged as WARN
+  assert.equal(
+    orderCalls.some((o) => o.symbol === 'ETHUSDT' && o.side === 'Sell' && o.category !== 'spot'),
+    false,
+    'Opposite-side SHORT on ETHUSDT must be blocked while LONG FLSH positions are open'
+  );
+  assert.ok(
+    service.repo.listLogs(30).some((l) => l.level === 'WARN' && l.message.includes('Skipped IDLS_V3 SHORT ETHUSDT')),
+    'Expected WARN log explaining One-Way symbol conflict'
+  );
+
+  // Verify disabled SPOT_BTC submitted a Spot Sell unwind order for 0.5 BTC
+  const spotSell = orderCalls.find((o) => o.category === 'spot' && o.symbol === 'BTCUSDT' && o.side === 'Sell');
+  assert.ok(spotSell, 'Expected Spot Sell order to unwind btcSpotQty when SPOT_BTC is disabled');
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 18. PremDataService backward pagination (>1000 bars) & repository log pruning
+// ---------------------------------------------------------------------------
+
+test('PremDataService paginates >1000 4H bars and repo prunes uta_portfolio_logs past 1000 rows', async () => {
+  const db = openDatabase(':memory:');
+  const repo = new UtaPortfolioRepository(db);
+
+  const totalBars = 1400;
+  const newestOpen = Date.UTC(2026, 2, 10, 0, 0, 0);
+  // Build descending raw rows matching Bybit V5 format: [openTime, open, high, low, close]
+  const allDesc: string[][] = Array.from({ length: totalBars }, (_, idx) => {
+    const t = newestOpen - idx * FOUR_HOURS_MS;
+    return [String(t), '-0.0002', '0.0001', '-0.0004', '-0.0001'];
+  });
+
+  let fetchCalls = 0;
+  const mockFetch = (async (input: string | URL | Request) => {
+    fetchCalls += 1;
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    const endParam = url.searchParams.get('end');
+    const limit = Number(url.searchParams.get('limit') || '1000');
+    const filtered = endParam
+      ? allDesc.filter((r) => Number(r[0]) <= Number(endParam))
+      : allDesc;
+    const page = filtered.slice(0, limit);
+    return new Response(
+      JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: page } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const premService = new PremDataService(
+    repo,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    mockFetch
+  );
+
+  const bars = await premService.fetchPrem4hForSymbol('SOLUSDT', { limit: 1400 });
+  assert.equal(fetchCalls, 2, 'Expected 2 paginated Bybit requests for 1400 prem_4h bars');
+  assert.equal(bars.length, 1400);
+  const stored = repo.getPrem4hBars('SOLUSDT', 2000);
+  assert.equal(stored.length, 1400);
+  assert.ok(stored[0].openTime < stored[stored.length - 1].openTime, 'Stored bars must be strictly ascending');
+
+  // Insert 1,100 log rows and confirm automatic pruning caps table around <= 1,000 rows
+  for (let i = 0; i < 1100; i += 1) {
+    repo.appendLog('INFO', 'PruneTest', `Log entry ${i}`);
+  }
+  const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM uta_portfolio_logs`).get() as { cnt: number };
+  assert.ok(countRow.cnt <= 1000, `Expected uta_portfolio_logs to be pruned to <= 1000 rows, got ${countRow.cnt}`);
+  assert.ok(countRow.cnt >= 950, `Expected latest ~1000 rows retained, got ${countRow.cnt}`);
+
+  db.close();
+});
+
+
 

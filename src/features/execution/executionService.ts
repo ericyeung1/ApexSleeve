@@ -12,6 +12,8 @@ import type {
   Position,
   PositionSide,
   SleeveState,
+  StrategyActionCategory,
+  StrategyActionOutcome,
   TradeRecord,
   TradingSymbol,
   WalletSnapshot,
@@ -157,6 +159,15 @@ export class ExecutionService {
   private reentryLockoutResolver: () => boolean = () => true;
   private defaultTpOrderTypeResolver: () => 'Market' | 'Limit' = () => 'Limit';
   private onStateChanged?: () => void;
+  private onActionRecorded?: (event: {
+    category: StrategyActionCategory;
+    actionType: string;
+    outcome: StrategyActionOutcome;
+    symbol?: string | null;
+    side?: PositionSide | null;
+    summary: string;
+    details?: Record<string, unknown> | null;
+  }) => void;
 
   constructor(
     private readonly execRepo: ExecutionRepository,
@@ -288,6 +299,20 @@ export class ExecutionService {
 
   public setStateChangeListener(listener: () => void): void {
     this.onStateChanged = listener;
+  }
+
+  public setActionRecorder(
+    recorder: (event: {
+      category: StrategyActionCategory;
+      actionType: string;
+      outcome: StrategyActionOutcome;
+      symbol?: string | null;
+      side?: PositionSide | null;
+      summary: string;
+      details?: Record<string, unknown> | null;
+    }) => void
+  ): void {
+    this.onActionRecorded = recorder;
   }
 
   public getBybitClient(): BybitV5Client {
@@ -609,6 +634,21 @@ export class ExecutionService {
         const refreshed = await this.bybit.fetchWalletBalance(btcCollateralRatio);
         this.handlePrivateWallet(refreshed);
         this.log('TRADE', 'SpotCollateral', `${overlay.symbol} rebalance (${executedAction}): ${summary}`);
+        this.onActionRecorded?.({
+          category: 'REBALANCE',
+          actionType: 'SPOT_COLLATERAL_REBALANCE',
+          outcome: 'EXECUTED',
+          symbol: overlay.symbol,
+          side: executedAction === 'BUY_BTC' ? 'LONG' : 'SHORT',
+          summary: `Spot collateral ${summary}`,
+          details: {
+            action: executedAction,
+            tradeUsdt: executedUsdt,
+            tradeBtcQty: executedBtc,
+            targetWeight: overlay.targetWeight,
+            totalEquityUsdt: plan.totalEquityUsdt,
+          },
+        });
       }
       return {
         action: executedAction,
@@ -645,6 +685,21 @@ export class ExecutionService {
       this.persistSpotOverlayState();
       this.execRepo.saveWalletSnapshot(this.getWalletSnapshot());
       this.log('TRADE', 'SpotCollateral', `[PAPER] ${overlay.symbol} rebalance (${plan.action}): ${summary}`);
+      this.onActionRecorded?.({
+        category: 'REBALANCE',
+        actionType: 'SPOT_COLLATERAL_REBALANCE',
+        outcome: 'EXECUTED',
+        symbol: overlay.symbol,
+        side: plan.action === 'BUY_BTC' ? 'LONG' : 'SHORT',
+        summary: `[PAPER] Spot collateral ${summary}`,
+        details: {
+          action: plan.action,
+          tradeUsdt: plan.tradeNotionalUsdt,
+          tradeBtcQty: plan.tradeBtcQty,
+          targetWeight: overlay.targetWeight,
+          totalEquityUsdt: plan.totalEquityUsdt,
+        },
+      });
       this.onStateChanged?.();
     } else {
       ledger.lastRebalanceAt = now;
@@ -780,6 +835,15 @@ export class ExecutionService {
             timestamp: now,
           });
           delistingClosed.push(pos.symbol);
+          this.onActionRecorded?.({
+            category: 'RISK',
+            actionType: 'DELISTING_GUARD_CLOSE',
+            outcome: 'EXECUTED',
+            symbol: pos.symbol,
+            side: pos.side,
+            summary: `Delisting guard closed ${pos.side} ${pos.symbol} (${Math.max(0, hoursLeft).toFixed(1)}h to settlement)`,
+            details: { sleeveId: pos.sleeveId, exitPrice, hoursLeft: Number(hoursLeft.toFixed(1)), guardHours },
+          });
           void this.alerts.sendAlert(
             'RISK',
             `Delisting Guard Closed ${pos.symbol}`,
@@ -819,6 +883,15 @@ export class ExecutionService {
           timestamp: now,
         });
         autoDeleveraged.push(worst.symbol);
+        this.onActionRecorded?.({
+          category: 'RISK',
+          actionType: 'UTA_AUTO_DELEVERAGE',
+          outcome: 'EXECUTED',
+          symbol: worst.symbol,
+          side: worst.side,
+          summary: `UTA MMR ${wallet.accountMmRatePct.toFixed(1)}% >= ${maxMmRatePct}% — auto-deleveraged ${worst.symbol} (${worst.side})`,
+          details: { sleeveId: worst.sleeveId, exitPrice, mmRatePct: wallet.accountMmRatePct, maxMmRatePct, uPnl: worst.unrealizedPnl },
+        });
         void this.alerts.sendAlert(
           'RISK',
           `UTA Auto-Deleverage Triggered (${wallet.accountMmRatePct.toFixed(1)}% MMR)`,
@@ -2577,6 +2650,15 @@ export class ExecutionService {
           reason: 'STOP_LOSS',
           timestamp: Date.now(),
         });
+        this.onActionRecorded?.({
+          category: 'EXIT',
+          actionType: 'STOP_LOSS_HIT',
+          outcome: 'EXECUTED',
+          symbol: pos.symbol,
+          side: pos.side,
+          summary: `Stop-loss triggered on ${pos.side} ${pos.symbol} @ ${pos.stopLoss} (entry ${pos.entryPrice})`,
+          details: { sleeveId: pos.sleeveId, entryPrice: pos.entryPrice, exitPrice: pos.stopLoss, qty: pos.qty },
+        });
         changed = true;
       } else if (trailHit && pos.trailingStopPrice !== null) {
         await this.closeSleevePosition({
@@ -2585,6 +2667,15 @@ export class ExecutionService {
           reason: 'TRAILING_STOP',
           timestamp: Date.now(),
         });
+        this.onActionRecorded?.({
+          category: 'EXIT',
+          actionType: 'TRAILING_STOP_HIT',
+          outcome: 'EXECUTED',
+          symbol: pos.symbol,
+          side: pos.side,
+          summary: `Trailing stop triggered on ${pos.side} ${pos.symbol} @ ${pos.trailingStopPrice} (entry ${pos.entryPrice})`,
+          details: { sleeveId: pos.sleeveId, entryPrice: pos.entryPrice, exitPrice: pos.trailingStopPrice, qty: pos.qty },
+        });
         changed = true;
       } else if (tpHit && pos.takeProfit !== null) {
         await this.closeSleevePosition({
@@ -2592,6 +2683,15 @@ export class ExecutionService {
           exitPrice: pos.takeProfit,
           reason: 'TAKE_PROFIT',
           timestamp: Date.now(),
+        });
+        this.onActionRecorded?.({
+          category: 'EXIT',
+          actionType: 'TAKE_PROFIT_HIT',
+          outcome: 'EXECUTED',
+          symbol: pos.symbol,
+          side: pos.side,
+          summary: `Take-profit triggered on ${pos.side} ${pos.symbol} @ ${pos.takeProfit} (entry ${pos.entryPrice})`,
+          details: { sleeveId: pos.sleeveId, entryPrice: pos.entryPrice, exitPrice: pos.takeProfit, qty: pos.qty },
         });
         changed = true;
       }
@@ -3101,6 +3201,19 @@ export class ExecutionService {
       orphanPositionsSwept,
     };
 
+    this.onActionRecorded?.({
+      category: 'RISK',
+      actionType: 'KILL_SWITCH',
+      outcome: 'EXECUTED',
+      summary: `Kill switch executed: cancelled ${report.cancelledOrders} order(s), closed ${report.closedPositions} position(s), paused ${report.pausedSleeves} sleeve(s)`,
+      details: {
+        cancelledOrders: report.cancelledOrders,
+        closedPositions: report.closedPositions,
+        pausedSleeves: report.pausedSleeves,
+        orphanPositionsSwept: report.orphanPositionsSwept,
+      },
+    });
+
     this.log(
       'RISK',
       'KillSwitch',
@@ -3369,6 +3482,15 @@ export class ExecutionService {
       `Trimmed ${Math.round(params.closePct)}% of ${pos.symbol} (${pos.sleeveId}): closed ${closeQty} @ ${roundedExit} (${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)}), ${remainingQty} remaining`,
       { sleeveId: pos.sleeveId, closeQty, remainingQty, netPnl }
     );
+    this.onActionRecorded?.({
+      category: 'EXIT',
+      actionType: 'PARTIAL_CLOSE',
+      outcome: 'EXECUTED',
+      symbol: pos.symbol,
+      side: pos.side,
+      summary: `Partial close ${Math.round(params.closePct)}% of ${pos.side} ${pos.symbol} @ ${roundedExit} (net ${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)})`,
+      details: { sleeveId: pos.sleeveId, closePct: params.closePct, closeQty, remainingQty, exitPrice: roundedExit, netPnl },
+    });
     this.onStateChanged?.();
     return { trade, remainingPosition };
   }
@@ -3528,6 +3650,15 @@ export class ExecutionService {
       `Manual ${params.side} opened on ${sleeve.id}: ${sizing.qty} ${sleeve.symbol} @ ${entryPrice} (SL ${finalSl}${finalTp !== null ? ` / TP ${finalTp}` : ''})`,
       { sleeveId: sleeve.id, side: params.side, qty: sizing.qty, entryPrice, stopLoss: finalSl, takeProfit: finalTp }
     );
+    this.onActionRecorded?.({
+      category: 'ENTRY',
+      actionType: 'MANUAL_ORDER',
+      outcome: 'EXECUTED',
+      symbol: sleeve.symbol,
+      side: params.side,
+      summary: `Manual ${params.side} opened on ${sleeve.symbol} (${sizing.qty} @ ${entryPrice}, SL ${finalSl})`,
+      details: { sleeveId: sleeve.id, qty: sizing.qty, entryPrice, stopLoss: finalSl, takeProfit: finalTp, leverage: sizing.effectiveLeverage },
+    });
     this.onStateChanged?.();
     return position;
   }

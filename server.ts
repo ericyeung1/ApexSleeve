@@ -3,7 +3,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { SystemLog, WsBroadcastMessage } from './shared/schemas/trading';
+import type { StrategyActionRecord, SystemLog, WsBroadcastMessage } from './shared/schemas/trading';
 import { env } from './src/config/env';
 import { openDatabase } from './src/db/database';
 import { AccountManager, CONSOLIDATED_ACCOUNT_ID } from './src/features/accounts/accountManager';
@@ -93,6 +93,18 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const broadcastAction = (action: StrategyActionRecord): void => {
+    if (!wsServer) return;
+    const serialized = JSON.stringify({ type: 'action:append', payload: action } satisfies WsBroadcastMessage);
+    for (const client of wsServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const scope = getEffectiveScope(client);
+      if (scope === CONSOLIDATED_ACCOUNT_ID || !action.accountId || action.accountId === scope) {
+        client.send(serialized);
+      }
+    }
+  };
+
   // Shared public market-data Bybit client (private feeds are managed per account inside AccountManager)
   const publicBybitClient = new BybitV5Client(
     env.TRADING_MODE,
@@ -156,6 +168,7 @@ async function startServer(): Promise<void> {
   accountManager.setHooks({
     onStateChanged: () => broadcastFullState(),
     onLogAppended: (log) => broadcastLog(log),
+    onActionAppended: (action) => broadcastAction(action),
   });
 
   // Bootstrap shared public market data first, then initialize all configured Bybit accounts

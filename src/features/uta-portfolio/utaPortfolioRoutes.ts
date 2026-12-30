@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import {
   BindUtaSubaccountInputSchema,
@@ -6,24 +6,50 @@ import {
   formatUtaExportFilename,
   UpdateUtaConfigPatchSchema,
   UtaLabRunRequestSchema,
+  type UtaLabRunDetail,
 } from '../../../shared/schemas/utaPortfolioSpec';
 import type { AuthService } from '../../middleware/auth';
 import type { UtaPortfolioService } from './utaPortfolioService';
 
-function escapeCsvCell(value: unknown): string {
-  const raw = value === null || value === undefined ? '' : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  if (/[",\r\n]/.test(safe)) {
-    return `"${safe.replace(/"/g, '""')}"`;
-  }
-  return safe;
-}
+const RUN_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 
 const PremFetchRequestSchema = z
   .object({
     symbols: z.array(z.string().trim().min(4).max(24)).max(25).optional(),
   })
   .strict();
+
+function escapeCsvCell(value: unknown): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+function sendError(res: Response, status: number, err: unknown, fallback: string): void {
+  res.status(status).json({ error: err instanceof Error ? err.message : fallback });
+}
+
+function sanitizeFilename(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+function resolveLabRunParam(
+  req: Request,
+  res: Response,
+  utaService: UtaPortfolioService
+): { id: string; run: UtaLabRunDetail } | null {
+  const id = String(req.params.id ?? '').trim();
+  if (!RUN_ID_RE.test(id)) {
+    res.status(400).json({ error: 'Invalid run ID format' });
+    return null;
+  }
+  const run = utaService.getLabRun(id);
+  if (!run) {
+    res.status(404).json({ error: `UTA Lab run "${id}" not found` });
+    return null;
+  }
+  return { id, run };
+}
 
 export interface UtaPortfolioRoutesDeps {
   utaService: UtaPortfolioService;
@@ -44,24 +70,87 @@ export function createUtaPortfolioRoutes({
     try {
       res.status(200).json(utaService.getState());
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load UTA portfolio state',
+      sendError(res, 500, err, 'Failed to load UTA portfolio state');
+    }
+  });
+
+  router.get('/actions', (req, res) => {
+    try {
+      const allowedCategories = new Set([
+        'SCAN',
+        'ENTRY',
+        'PYRAMID_ADD',
+        'EXIT',
+        'SKIPPED',
+        'REBALANCE',
+        'RISK',
+        'CONFIG',
+      ]);
+      const allowedOutcomes = new Set([
+        'EXECUTED',
+        'SCANNED',
+        'SKIPPED',
+        'HOLD',
+        'BLOCKED',
+        'FAILED',
+      ]);
+      const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : '';
+      const rawOutcome = typeof req.query.outcome === 'string' ? req.query.outcome.trim().toUpperCase() : '';
+      const sleeveId = typeof req.query.sleeveId === 'string' ? req.query.sleeveId.trim().toUpperCase() : undefined;
+      const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : undefined;
+      const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 150));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+
+      if (rawCat && !allowedCategories.has(rawCat)) {
+        res.status(400).json({ error: 'Invalid category filter' });
+        return;
+      }
+      if (rawOutcome && !allowedOutcomes.has(rawOutcome)) {
+        res.status(400).json({ error: 'Invalid outcome filter' });
+        return;
+      }
+
+      const data = utaService.getActionHistory({
+        sleeveId: sleeveId && sleeveId !== 'ALL' ? sleeveId : undefined,
+        category: (rawCat || undefined) as
+          | 'SCAN'
+          | 'ENTRY'
+          | 'PYRAMID_ADD'
+          | 'EXIT'
+          | 'SKIPPED'
+          | 'REBALANCE'
+          | 'RISK'
+          | 'CONFIG'
+          | undefined,
+        outcome: (rawOutcome || undefined) as
+          | 'EXECUTED'
+          | 'SCANNED'
+          | 'SKIPPED'
+          | 'HOLD'
+          | 'BLOCKED'
+          | 'FAILED'
+          | undefined,
+        symbol,
+        search,
+        limit,
+        offset,
       });
+      res.status(200).json(data);
+    } catch (err) {
+      sendError(res, 500, err, 'Failed to load UTA portfolio action history');
     }
   });
 
   router.get('/export', (_req, res) => {
     try {
-      const state = utaService.getState();
-      const portable = buildPortableUtaPortfolioExport(state.spec);
-      const filename = formatUtaExportFilename(portable);
+      const portable = buildPortableUtaPortfolioExport(utaService.getState().spec);
+      const filename = sanitizeFilename(formatUtaExportFilename(portable));
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.status(200).send(`${JSON.stringify(portable, null, 2)}\n`);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to export UTA portfolio spec',
-      });
+      sendError(res, 500, err, 'Failed to export UTA portfolio spec');
     }
   });
 
@@ -75,12 +164,9 @@ export function createUtaPortfolioRoutes({
       return;
     }
     try {
-      const state = utaService.updateConfig(parsed.data);
-      res.status(200).json(state);
+      res.status(200).json(utaService.updateConfig(parsed.data));
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to update UTA portfolio config',
-      });
+      sendError(res, 400, err, 'Failed to update UTA portfolio config');
     }
   });
 
@@ -94,34 +180,34 @@ export function createUtaPortfolioRoutes({
       return;
     }
     try {
-      const state = utaService.bindDedicatedSubaccount(parsed.data);
-      res.status(200).json(state);
+      res.status(200).json(utaService.bindDedicatedSubaccount(parsed.data));
     } catch (err) {
-      res.status(403).json({
-        error: err instanceof Error ? err.message : 'Dedicated subaccount binding refused',
-      });
+      sendError(res, 403, err, 'Dedicated subaccount binding refused');
     }
   });
 
   router.delete('/subaccount', auth.requireAuth, (_req, res) => {
     try {
-      const state = utaService.unbindDedicatedSubaccount();
-      res.status(200).json(state);
+      res.status(200).json(utaService.unbindDedicatedSubaccount());
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to unbind subaccount',
-      });
+      sendError(res, 400, err, 'Failed to unbind subaccount');
     }
   });
 
   router.post('/evaluate', auth.requireAuth, (_req, res) => {
     try {
-      const state = utaService.runPaperEvaluationSnapshot();
-      res.status(200).json(state);
+      res.status(200).json(utaService.runPaperEvaluationSnapshot());
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to evaluate UTA paper snapshot',
-      });
+      sendError(res, 400, err, 'Failed to evaluate UTA paper snapshot');
+    }
+  });
+
+  router.post('/flatten', auth.requireAuth, async (_req, res) => {
+    try {
+      const result = await utaService.flattenDedicatedSubaccount();
+      res.status(result.ok ? 200 : 207).json(result);
+    } catch (err) {
+      sendError(res, 400, err, 'Failed to flatten dedicated UTA subaccount');
     }
   });
 
@@ -135,9 +221,7 @@ export function createUtaPortfolioRoutes({
       const result = await utaService.refreshPrem4hData(parsed.data.symbols);
       res.status(200).json({ ok: true, ...result });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to fetch Bybit V5 prem_4h data',
-      });
+      sendError(res, 502, err, 'Failed to fetch Bybit V5 prem_4h data');
     }
   });
 
@@ -145,77 +229,48 @@ export function createUtaPortfolioRoutes({
     try {
       res.status(200).json({ runs: utaService.listLabRuns(20) });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to list UTA lab runs',
-      });
+      sendError(res, 500, err, 'Failed to list UTA lab runs');
     }
   });
 
   router.get('/runs/:id', (req, res) => {
-    const id = String(req.params.id ?? '').trim();
-    if (!id || !/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
-      res.status(400).json({ error: 'Invalid run ID format' });
-      return;
-    }
     try {
-      const run = utaService.getLabRun(id);
-      if (!run) {
-        res.status(404).json({ error: `UTA Lab run "${id}" not found` });
-        return;
-      }
-      res.status(200).json(run);
+      const resolved = resolveLabRunParam(req, res, utaService);
+      if (resolved) res.status(200).json(resolved.run);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load UTA lab run',
-      });
+      sendError(res, 500, err, 'Failed to load UTA lab run');
     }
   });
 
   router.get('/runs/:id/export-spec', (req, res) => {
-    const id = String(req.params.id ?? '').trim();
-    if (!id || !/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
-      res.status(400).json({ error: 'Invalid run ID format' });
-      return;
-    }
     try {
-      const run = utaService.getLabRun(id);
-      if (!run) {
-        res.status(404).json({ error: `UTA Lab run "${id}" not found` });
-        return;
-      }
-      const state = utaService.getState();
+      const resolved = resolveLabRunParam(req, res, utaService);
+      if (!resolved) return;
       const toggles: Record<string, boolean> = {};
       const weights: Record<string, number> = {};
-      for (const attr of run.sleeveAttribution) {
+      for (const attr of resolved.run.sleeveAttribution) {
         toggles[attr.sleeveId] = attr.enabled;
         weights[attr.sleeveId] = attr.weight;
       }
-      const portable = buildPortableUtaPortfolioExport(state.spec, {
+      const portable = buildPortableUtaPortfolioExport(utaService.getState().spec, {
         sleeveToggles: toggles,
         sleeveWeights: weights,
       });
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${id}.portfolio.json"`);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${sanitizeFilename(resolved.id)}.portfolio.json"`
+      );
       res.status(200).send(`${JSON.stringify(portable, null, 2)}\n`);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to export UTA Lab run spec',
-      });
+      sendError(res, 500, err, 'Failed to export UTA Lab run spec');
     }
   });
 
   router.get('/runs/:id/export-trades.csv', (req, res) => {
-    const id = String(req.params.id ?? '').trim();
-    if (!id || !/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
-      res.status(400).json({ error: 'Invalid run ID format' });
-      return;
-    }
     try {
-      const run = utaService.getLabRun(id);
-      if (!run) {
-        res.status(404).json({ error: `UTA Lab run "${id}" not found` });
-        return;
-      }
+      const resolved = resolveLabRunParam(req, res, utaService);
+      if (!resolved) return;
       const headers = [
         'id',
         'sleeveId',
@@ -235,7 +290,7 @@ export function createUtaPortfolioRoutes({
         'netPnlUsdt',
         'exitReason',
       ];
-      const rows = run.trades.map((t) =>
+      const rows = resolved.run.trades.map((t) =>
         [
           t.id,
           t.sleeveId,
@@ -258,14 +313,14 @@ export function createUtaPortfolioRoutes({
           .map(escapeCsvCell)
           .join(',')
       );
-      const csv = [headers.join(','), ...rows].join('\n') + '\n';
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${id}.trades.csv"`);
-      res.status(200).send(csv);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${sanitizeFilename(resolved.id)}.trades.csv"`
+      );
+      res.status(200).send(`${[headers.join(','), ...rows].join('\n')}\n`);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to export UTA Lab trades CSV',
-      });
+      sendError(res, 500, err, 'Failed to export UTA Lab trades CSV');
     }
   });
 
@@ -279,12 +334,9 @@ export function createUtaPortfolioRoutes({
       return;
     }
     try {
-      const detail = await utaService.runLabBacktest(parsed.data);
-      res.status(201).json(detail);
+      res.status(201).json(await utaService.runLabBacktest(parsed.data));
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'UTA Lab backtest failed',
-      });
+      sendError(res, 400, err, 'UTA Lab backtest failed');
     }
   });
 
