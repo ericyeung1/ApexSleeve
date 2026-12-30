@@ -5,18 +5,24 @@ import {
   buildPortableUtaPortfolioExport,
   formatUtaExportFilename,
   UpdateUtaConfigPatchSchema,
+  UtaSleeveIdSchema,
   UtaFlattenRequestSchema,
   UtaLabRunRequestSchema,
   type UtaLabRunDetail,
 } from '../../../shared/schemas/utaPortfolioSpec';
 import type { AuthService } from '../../middleware/auth';
-import type { UtaPortfolioService } from './utaPortfolioService';
+import { UtaProtectedAccountError, type UtaPortfolioService } from './utaPortfolioService';
 
 const RUN_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+const SYMBOL_FILTER_RE = /^[A-Z0-9]{1,24}$/;
+const USDT_SYMBOL_RE = /^[A-Z0-9]{2,20}USDT$/i;
 
 const PremFetchRequestSchema = z
   .object({
-    symbols: z.array(z.string().trim().min(4).max(24)).max(25).optional(),
+    symbols: z
+      .array(z.string().trim().regex(USDT_SYMBOL_RE, 'Symbol must be a valid USDT perpetual symbol'))
+      .max(25)
+      .optional(),
   })
   .strict();
 
@@ -26,7 +32,16 @@ function escapeCsvCell(value: unknown): string {
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
+function safeIsoTimestamp(ts: number): string {
+  return Number.isFinite(ts) ? new Date(ts).toISOString() : '';
+}
+
 function sendError(res: Response, status: number, err: unknown, fallback: string): void {
+  if (status >= 500) {
+    console.error('[UtaPortfolioRoutes]', fallback, err);
+    res.status(status).json({ error: fallback });
+    return;
+  }
   res.status(status).json({ error: err instanceof Error ? err.message : fallback });
 }
 
@@ -67,7 +82,7 @@ export function createUtaPortfolioRoutes({
 }: UtaPortfolioRoutesDeps): Router {
   const router = Router();
 
-  router.get('/state', (_req, res) => {
+  router.get('/state', auth.requireAuth, (_req, res) => {
     try {
       res.status(200).json(utaService.getState());
     } catch (err) {
@@ -75,7 +90,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/actions', (req, res) => {
+  router.get('/actions', auth.requireAuth, (req, res) => {
     try {
       const allowedCategories = new Set([
         'SCAN',
@@ -95,13 +110,27 @@ export function createUtaPortfolioRoutes({
         'BLOCKED',
         'FAILED',
       ]);
+      const allowedSleeveIds = new Set<string>(['ALL', 'PORTFOLIO', ...UtaSleeveIdSchema.options]);
+
       const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : '';
       const rawOutcome = typeof req.query.outcome === 'string' ? req.query.outcome.trim().toUpperCase() : '';
       const sleeveId = typeof req.query.sleeveId === 'string' ? req.query.sleeveId.trim().toUpperCase() : undefined;
       const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : undefined;
       const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : undefined;
-      const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 150));
-      const offset = Math.max(0, Number(req.query.offset) || 0);
+
+      const rawLimitStr = typeof req.query.limit === 'string' ? req.query.limit.trim() : '';
+      const parsedLimit = rawLimitStr !== '' ? Number(rawLimitStr) : undefined;
+      const limit =
+        parsedLimit !== undefined && Number.isFinite(parsedLimit)
+          ? Math.max(0, Math.min(500, Math.floor(parsedLimit)))
+          : 150;
+
+      const rawOffsetStr = typeof req.query.offset === 'string' ? req.query.offset.trim() : '';
+      const parsedOffset = rawOffsetStr !== '' ? Number(rawOffsetStr) : undefined;
+      const offset =
+        parsedOffset !== undefined && Number.isFinite(parsedOffset)
+          ? Math.max(0, Math.min(100_000, Math.floor(parsedOffset)))
+          : 0;
 
       if (rawCat && !allowedCategories.has(rawCat)) {
         res.status(400).json({ error: 'Invalid category filter' });
@@ -109,6 +138,14 @@ export function createUtaPortfolioRoutes({
       }
       if (rawOutcome && !allowedOutcomes.has(rawOutcome)) {
         res.status(400).json({ error: 'Invalid outcome filter' });
+        return;
+      }
+      if (sleeveId && !allowedSleeveIds.has(sleeveId)) {
+        res.status(400).json({ error: 'Invalid sleeveId filter' });
+        return;
+      }
+      if (symbol && !SYMBOL_FILTER_RE.test(symbol)) {
+        res.status(400).json({ error: 'Invalid symbol filter' });
         return;
       }
 
@@ -143,7 +180,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/export', (_req, res) => {
+  router.get('/export', auth.requireAuth, (_req, res) => {
     try {
       const portable = buildPortableUtaPortfolioExport(utaService.getState().spec);
       const filename = sanitizeFilename(formatUtaExportFilename(portable));
@@ -183,7 +220,25 @@ export function createUtaPortfolioRoutes({
     try {
       res.status(200).json(utaService.bindDedicatedSubaccount(parsed.data));
     } catch (err) {
-      sendError(res, 403, err, 'Dedicated subaccount binding refused');
+      if (err instanceof UtaProtectedAccountError) {
+        sendError(res, 403, err, 'Dedicated subaccount binding refused');
+        return;
+      }
+      if (err instanceof z.ZodError) {
+        res.status(400).json({
+          error: 'Invalid dedicated subaccount payload',
+          details: err.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`),
+        });
+        return;
+      }
+      if (
+        err instanceof Error &&
+        /required|invalid|must|missing|config|encryption/i.test(err.message)
+      ) {
+        sendError(res, 400, err, 'Dedicated subaccount configuration error');
+        return;
+      }
+      sendError(res, 500, err, 'Failed to bind dedicated subaccount');
     }
   });
 
@@ -233,7 +288,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs', (_req, res) => {
+  router.get('/runs', auth.requireAuth, (_req, res) => {
     try {
       res.status(200).json({ runs: utaService.listLabRuns(20) });
     } catch (err) {
@@ -241,7 +296,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs/:id', (req, res) => {
+  router.get('/runs/:id', auth.requireAuth, (req, res) => {
     try {
       const resolved = resolveLabRunParam(req, res, utaService);
       if (resolved) res.status(200).json(resolved.run);
@@ -250,20 +305,31 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs/:id/export-spec', (req, res) => {
+  router.get('/runs/:id/export-spec', auth.requireAuth, (req, res) => {
     try {
       const resolved = resolveLabRunParam(req, res, utaService);
       if (!resolved) return;
-      const toggles: Record<string, boolean> = {};
-      const weights: Record<string, number> = {};
-      for (const attr of resolved.run.sleeveAttribution) {
-        toggles[attr.sleeveId] = attr.enabled;
-        weights[attr.sleeveId] = attr.weight;
+
+      let portable;
+      if (resolved.run.specSnapshot) {
+        portable = buildPortableUtaPortfolioExport(resolved.run.specSnapshot);
+      } else {
+        const toggles: Record<string, boolean> = {};
+        const weights: Record<string, number> = {};
+        for (const attr of resolved.run.sleeveAttribution) {
+          toggles[attr.sleeveId] = attr.enabled;
+          weights[attr.sleeveId] = attr.weight;
+        }
+        portable = buildPortableUtaPortfolioExport(utaService.getState().spec, {
+          sleeveToggles: toggles,
+          sleeveWeights: weights,
+        });
+        const warning =
+          'Legacy run lacks stored specSnapshot; non-weight parameters reflect current portfolio spec.';
+        console.warn(`[UtaPortfolioRoutes] Export spec warning for run ${resolved.id}: ${warning}`);
+        res.setHeader('X-UTA-Export-Warning', warning);
       }
-      const portable = buildPortableUtaPortfolioExport(utaService.getState().spec, {
-        sleeveToggles: toggles,
-        sleeveWeights: weights,
-      });
+
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
@@ -275,7 +341,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs/:id/export-trades.csv', (req, res) => {
+  const handleExportTradesCsv = (req: Request, res: Response): void => {
     try {
       const resolved = resolveLabRunParam(req, res, utaService);
       if (!resolved) return;
@@ -306,8 +372,8 @@ export function createUtaPortfolioRoutes({
           t.side,
           t.marginMode,
           t.units,
-          new Date(t.entryTime).toISOString(),
-          new Date(t.exitTime).toISOString(),
+          safeIsoTimestamp(t.entryTime),
+          safeIsoTimestamp(t.exitTime),
           t.entryPrice,
           t.exitPrice,
           t.notionalUsdt,
@@ -330,7 +396,10 @@ export function createUtaPortfolioRoutes({
     } catch (err) {
       sendError(res, 500, err, 'Failed to export UTA Lab trades CSV');
     }
-  });
+  };
+
+  router.get('/runs/:id/export-trades.csv', auth.requireAuth, handleExportTradesCsv);
+  router.get('/runs/:id/trades.csv', auth.requireAuth, handleExportTradesCsv);
 
   router.post('/lab/run', auth.requireAuth, async (req, res) => {
     const parsed = UtaLabRunRequestSchema.safeParse(req.body ?? {});

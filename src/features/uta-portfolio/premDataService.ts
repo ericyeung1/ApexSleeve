@@ -82,8 +82,8 @@ export function computeCausalPremStats(
           valid += 1;
         }
       }
-      if (valid === 6) {
-        premAvg6 = sum / 6;
+      if (valid >= 5) {
+        premAvg6 = sum / valid;
       }
     }
 
@@ -103,7 +103,7 @@ export function computeCausalPremStats(
       }
     }
 
-    // Causal rolling z-score over `zLookback` bars
+    // Causal rolling z-score over `zLookback` bars (allows >= 95% gap tolerance, ddof=1)
     let premZ540: number | null = null;
     if (close !== null && i + 1 >= zLookback) {
       let sum = 0;
@@ -116,14 +116,18 @@ export function computeCausalPremStats(
           valid += 1;
         }
       }
-      if (valid === zLookback) {
+      const minRequired = Math.max(2, Math.floor(zLookback * 0.95));
+      if (valid >= minRequired) {
         const mean = sum / valid;
         let sqDiff = 0;
         for (let j = start; j <= i; j += 1) {
-          const d = (alignedBars[j] as Prem4hBar).close - mean;
-          sqDiff += d * d;
+          const b = alignedBars[j];
+          if (b && Number.isFinite(b.close)) {
+            const d = b.close - mean;
+            sqDiff += d * d;
+          }
         }
-        const std = Math.sqrt(sqDiff / valid);
+        const std = Math.sqrt(sqDiff / (valid - 1));
         premZ540 = std > 1e-9 ? (close - mean) / std : 0;
       }
     }
@@ -166,7 +170,7 @@ export function computeCausalPremStats(
  */
 export class PremDataService {
   private lastFetchAt = 0;
-  private isIdle = true;
+  private inFlightCount = 0;
   private readonly minRequestIntervalMs = 120;
 
   constructor(
@@ -176,7 +180,7 @@ export class PremDataService {
   ) {}
 
   public getIsIdle(): boolean {
-    return this.isIdle;
+    return this.inFlightCount === 0;
   }
 
   public getCacheStats(): { symbols: number; bars: number } {
@@ -189,11 +193,13 @@ export class PremDataService {
 
   private async paceRateLimit(): Promise<void> {
     const now = Date.now();
-    const waitMs = this.minRequestIntervalMs - (now - this.lastFetchAt);
+    const scheduledAt = Math.max(now, this.lastFetchAt + this.minRequestIntervalMs);
+    const waitMs = scheduledAt - now;
+    // Advance lastFetchAt BEFORE awaiting so concurrent callers reserve distinct slots
+    this.lastFetchAt = scheduledAt;
     if (waitMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
-    this.lastFetchAt = Date.now();
   }
 
   /**
@@ -212,11 +218,13 @@ export class PremDataService {
     const currentOpen = alignTo4hUtcOpen(Date.now());
     const maxPages = Math.min(6, Math.ceil(targetBars / 950) + (targetBars > 1000 ? 1 : 0));
 
-    this.isIdle = false;
+    this.inFlightCount += 1;
     try {
       const byOpen = new Map<number, Prem4hBar>();
       let endCursorMs: number | undefined =
-        opts?.endTimeMs && Number.isFinite(opts.endTimeMs) ? Math.floor(opts.endTimeMs) : undefined;
+        opts?.endTimeMs && Number.isFinite(opts.endTimeMs)
+          ? Math.floor(opts.endTimeMs)
+          : currentOpen - 1;
 
       for (let page = 0; page < maxPages && byOpen.size < targetBars; page += 1) {
         const pageLimit = Math.min(1000, Math.max(1, targetBars - byOpen.size + (page > 0 ? 5 : 0)));
@@ -245,20 +253,33 @@ export class PremDataService {
             });
 
             if (!res.ok) {
-              throw new Error(`Bybit premium kline HTTP ${res.status}`);
+              const err = new Error(`Bybit premium kline HTTP ${res.status}`);
+              if (res.status === 400 || res.status === 404) {
+                throw Object.assign(err, { nonRetryable: true });
+              }
+              throw err;
             }
             const body = (await res.json()) as BybitPremiumKlineResponse;
             if (body.retCode !== 0) {
-              throw new Error(`Bybit premium kline error ${body.retCode}: ${body.retMsg}`);
+              const err = new Error(`Bybit premium kline error ${body.retCode}: ${body.retMsg}`);
+              if (body.retCode === 10001) {
+                throw Object.assign(err, { nonRetryable: true });
+              }
+              throw err;
             }
             rawList = body.result?.list ?? [];
             break;
           } catch (err) {
+            const nonRetryable =
+              err instanceof Error && (err as { nonRetryable?: boolean }).nonRetryable === true;
             attempt += 1;
-            if (attempt >= maxRetries) {
-              if (byOpen.size > 0) {
-                rawList = [];
-                break;
+            if (nonRetryable || attempt >= maxRetries) {
+              if (page >= 1) {
+                this.repo.appendLog(
+                  'ERROR',
+                  'PremData',
+                  `Prem4h pagination failed on page ${page + 1} for ${cleanSymbol} (${byOpen.size} partial bars discarded): ${err instanceof Error ? err.message : String(err)}`
+                );
               }
               throw err;
             }
@@ -316,7 +337,7 @@ export class PremDataService {
       }
       return parsed;
     } finally {
-      this.isIdle = true;
+      this.inFlightCount = Math.max(0, this.inFlightCount - 1);
     }
   }
 

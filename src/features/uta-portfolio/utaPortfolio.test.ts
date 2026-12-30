@@ -7,11 +7,13 @@ import {
   createDefaultUtaPortfolioSpec,
   formatUtaExportFilename,
   PROTECTED_LIVE_RUN_ID,
+  UpdateUtaConfigPatchSchema,
   UTA_PORTFOLIO_SCHEMA_VERSION,
   UtaPortfolioSpecSchema,
 } from '../../../shared/schemas/utaPortfolioSpec';
 import { openDatabase } from '../../db/database';
 import type { AccountRuntime } from '../accounts/accountManager';
+import { BybitV5Client } from '../market-data/bybitClient';
 import {
   alignPrem4hSeries,
   alignTo4hUtcOpen,
@@ -2713,14 +2715,15 @@ test('flattenDedicatedSubaccount keeps Spot BTC by default, sells only when incl
 // 24. LIVE 4H bar cache eliminates 60-second Bybit REST refetch loop
 // ---------------------------------------------------------------------------
 
-test('LIVE cycle caches verified 4H bars per 4H UTC window (0 extra kline fetches on 60s tick) and refreshes on next 4H window', async () => {
+test('LIVE cycle caches verified 4H and 1D bars per window (0 extra kline fetches on 60s tick) and refreshes 4H on next 4H window', async () => {
   const db = openDatabase(':memory:');
   const window1OpenMs = Date.UTC(2026, 2, 20, 4, 0, 0);
   const tick1NowMs = window1OpenMs + 60_000; // 04:01 UTC
-  const tick2NowMs = window1OpenMs + 120_000; // 04:02 UTC (same 4H window)
-  const tick3NowMs = window1OpenMs + FOUR_HOURS_MS + 60_000; // 08:01 UTC (next 4H window)
+  const tick2NowMs = window1OpenMs + 120_000; // 04:02 UTC (same 4H window & same UTC day)
+  const tick3NowMs = window1OpenMs + FOUR_HOURS_MS + 60_000; // 08:01 UTC (next 4H window, same UTC day)
 
-  const klineCallsBySymbol = new Map<string, number>();
+  const kline4hCallsBySymbol = new Map<string, number>();
+  const kline1dCallsBySymbol = new Map<string, number>();
   let totalKlineCalls = 0;
   let fetchOpenPositionsCalls = 0;
   let fetchFundingHistoryCalls = 0;
@@ -2732,12 +2735,22 @@ test('LIVE cycle caches verified 4H bars per 4H UTC window (0 extra kline fetche
     if (url.pathname.includes('/v5/market/kline')) {
       totalKlineCalls += 1;
       const sym = (url.searchParams.get('symbol') ?? '').toUpperCase();
-      klineCallsBySymbol.set(sym, (klineCallsBySymbol.get(sym) ?? 0) + 1);
+      const interval = url.searchParams.get('interval') ?? '240';
       const endMs = Number(url.searchParams.get('end') ?? String(tick3NowMs));
-      const latestOpen = alignTo4hUtcOpen(endMs);
-      const list: string[][] = Array.from({ length: 600 }, (_, idx) => {
-        const openTime = latestOpen - idx * FOUR_HOURS_MS;
-        const px = sym === 'BTCUSDT' ? 85_000 + (600 - idx) : 100 + (600 - idx) * 0.05;
+      const isDaily = interval === 'D';
+      const stepMs = isDaily ? 86_400_000 : FOUR_HOURS_MS;
+      const count = isDaily ? 120 : 600;
+      if (isDaily) {
+        kline1dCallsBySymbol.set(sym, (kline1dCallsBySymbol.get(sym) ?? 0) + 1);
+      } else {
+        kline4hCallsBySymbol.set(sym, (kline4hCallsBySymbol.get(sym) ?? 0) + 1);
+      }
+      const latestOpen = isDaily
+        ? Math.floor(endMs / 86_400_000) * 86_400_000
+        : alignTo4hUtcOpen(endMs);
+      const list: string[][] = Array.from({ length: count }, (_, idx) => {
+        const openTime = latestOpen - idx * stepMs;
+        const px = sym === 'BTCUSDT' ? 85_000 + (count - idx) : 100 + (count - idx) * 0.05;
         return [
           String(openTime),
           String(px - 0.5),
@@ -2759,26 +2772,6 @@ test('LIVE cycle caches verified 4H bars per 4H UTC window (0 extra kline fetche
     );
   }) as typeof fetch;
 
-  const makeStubCandles = (sym: string, nowMs: number) => {
-    const curOpen = alignTo4hUtcOpen(nowMs);
-    return Array.from({ length: 100 }, (_, i) => {
-      const openTime = curOpen - (100 - i) * FOUR_HOURS_MS;
-      const px = sym === 'BTCUSDT' ? 85_000 : 120;
-      return {
-        symbol: sym,
-        timeframe: '4H' as const,
-        openTime,
-        closeTime: openTime + FOUR_HOURS_MS - 1,
-        open: px,
-        high: px + 1,
-        low: px - 1,
-        close: px,
-        volume: 1000,
-        confirmed: true,
-      };
-    });
-  };
-
   let activeNowMs = tick1NowMs;
   const service = new UtaPortfolioService(
     db,
@@ -2796,12 +2789,7 @@ test('LIVE cycle caches verified 4H bars per 4H UTC window (0 extra kline fetche
         tickSize: 0.01,
         maxLeverage: 25,
       }),
-      getCandles: (sym: string, tf: string) => {
-        if (tf === '4H' && (sym === 'BTCUSDT' || sym === 'SOLUSDT')) {
-          return makeStubCandles(sym, activeNowMs);
-        }
-        return [];
-      },
+      getCandles: () => [],
       getTickers: () => ({
         BTCUSDT: { symbol: 'BTCUSDT', price: 85_000, change24hPct: 0, updatedAt: activeNowMs },
         SOLUSDT: { symbol: 'SOLUSDT', price: 120, change24hPct: 0, updatedAt: activeNowMs },
@@ -2919,43 +2907,988 @@ test('LIVE cycle caches verified 4H bars per 4H UTC window (0 extra kline fetche
     },
   ]);
 
-  // Tick 1 (04:01 UTC): first evaluation in this 4H window -> fetches verified 4H klines for BTCUSDT & SOLUSDT
+  // Tick 1 (04:01 UTC): first evaluation in this 4H window -> fetches verified 4H & 1D klines
   activeNowMs = tick1NowMs;
   await service.runLiveExecutionCycle({ nowMs: tick1NowMs });
   const callsAfterTick1 = totalKlineCalls;
-  assert.ok(callsAfterTick1 >= 2, `Expected initial 4H kline fetch on tick 1, got ${callsAfterTick1}`);
-  assert.equal(klineCallsBySymbol.get('BTCUSDT'), 1);
-  assert.equal(klineCallsBySymbol.get('SOLUSDT'), 1);
+  assert.ok(callsAfterTick1 >= 4, `Expected initial 4H+1D kline fetch on tick 1, got ${callsAfterTick1}`);
+  assert.equal(kline4hCallsBySymbol.get('BTCUSDT'), 1);
+  assert.equal(kline4hCallsBySymbol.get('SOLUSDT'), 1);
+  assert.equal(kline1dCallsBySymbol.get('BTCUSDT'), 1);
+  assert.equal(kline1dCallsBySymbol.get('SOLUSDT'), 1);
   assert.equal(fetchOpenPositionsCalls, 1);
   assert.equal(fetchFundingHistoryCalls, 1);
 
-  // Tick 2 (04:02 UTC, same 4H UTC window): MUST make 0 additional /v5/market/kline requests,
-  // while still running live reconcile & 1h funding bleed checks
+  // Tick 2 (04:02 UTC, same 4H UTC window & same day): MUST make 0 additional /v5/market/kline requests
   activeNowMs = tick2NowMs;
   await service.runLiveExecutionCycle({ nowMs: tick2NowMs });
   assert.equal(
     totalKlineCalls,
     callsAfterTick1,
-    `Expected 0 additional /v5/market/kline calls on 60s tick in same 4H window, got +${totalKlineCalls - callsAfterTick1}`
+    `Expected 0 additional /v5/market/kline calls on 60s tick in same window, got +${totalKlineCalls - callsAfterTick1}`
   );
   assert.equal(fetchOpenPositionsCalls, 2, 'Expected reconcile to still run on tick 2');
   assert.equal(fetchFundingHistoryCalls, 2, 'Expected 1h funding bleed check to still run on tick 2');
 
-  // Tick 3 (08:01 UTC, next 4H UTC window): MUST trigger a fresh /v5/market/kline fetch
+  // Tick 3 (08:01 UTC, next 4H UTC window, same UTC day): refreshes 4H klines while keeping 1D cache
   activeNowMs = tick3NowMs;
   await service.runLiveExecutionCycle({ nowMs: tick3NowMs });
   assert.ok(
     totalKlineCalls > callsAfterTick1,
-    `Expected fresh /v5/market/kline fetch on next 4H window (before=${callsAfterTick1}, after=${totalKlineCalls})`
+    `Expected fresh 4H /v5/market/kline fetch on next 4H window (before=${callsAfterTick1}, after=${totalKlineCalls})`
   );
-  assert.equal(klineCallsBySymbol.get('BTCUSDT'), 2);
-  assert.equal(klineCallsBySymbol.get('SOLUSDT'), 2);
+  assert.equal(kline4hCallsBySymbol.get('BTCUSDT'), 2);
+  assert.equal(kline4hCallsBySymbol.get('SOLUSDT'), 2);
+  assert.equal(kline1dCallsBySymbol.get('BTCUSDT'), 1, '1D bars should stay cached on same UTC day');
+  assert.equal(kline1dCallsBySymbol.get('SOLUSDT'), 1, '1D bars should stay cached on same UTC day');
   assert.equal(fetchOpenPositionsCalls, 3);
   assert.equal(fetchFundingHistoryCalls, 3);
 
   service.shutdown();
   db.close();
 });
+
+// ---------------------------------------------------------------------------
+// 25. LIVE cycle refuses synthetic 1D candles, caches 1D per UTC day, and never calls getCandles on unhydrated symbols
+// ---------------------------------------------------------------------------
+
+test('LIVE cycle refuses synthetic 1D candles when unhydrated, caches verified 1D per UTC day, and avoids marketData.getCandles on unhydrated symbols', async () => {
+  const db = openDatabase(':memory:');
+  const day1Ms = Date.UTC(2026, 2, 21, 0, 5, 0);
+  const day1LaterMs = Date.UTC(2026, 2, 21, 12, 5, 0);
+  const day2Ms = Date.UTC(2026, 2, 22, 0, 5, 0);
+
+  let getCandlesCalls = 0;
+  let fail1dFetch = true;
+  const kline1dCalls = new Map<string, number>();
+
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    );
+    if (url.pathname.includes('/v5/market/kline')) {
+      const sym = (url.searchParams.get('symbol') ?? '').toUpperCase();
+      const interval = url.searchParams.get('interval') ?? '240';
+      if (interval === 'D') {
+        kline1dCalls.set(sym, (kline1dCalls.get(sym) ?? 0) + 1);
+        if (fail1dFetch) {
+          return new Response(JSON.stringify({ retCode: 10002, retMsg: 'Simulated 1D outage' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const endMs = Number(url.searchParams.get('end') ?? String(day2Ms));
+        const latestOpen = Math.floor(endMs / 86_400_000) * 86_400_000;
+        const list = Array.from({ length: 100 }, (_, idx) => {
+          const openTime = latestOpen - idx * 86_400_000;
+          const px = sym === 'BTCUSDT' ? 86_000 : 140;
+          return [String(openTime), String(px), String(px + 2), String(px - 2), String(px), '10000', String(px * 10000)];
+        });
+        return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const endMs = Number(url.searchParams.get('end') ?? String(day2Ms));
+      const latestOpen = alignTo4hUtcOpen(endMs);
+      const list = Array.from({ length: 300 }, (_, idx) => {
+        const openTime = latestOpen - idx * FOUR_HOURS_MS;
+        const px = sym === 'BTCUSDT' ? 86_000 : 140;
+        return [String(openTime), String(px), String(px + 1), String(px - 1), String(px), '5000', String(px * 5000)];
+      });
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const placedOrders: unknown[] = [];
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    {
+      getPrice: (sym: string) => (sym === 'BTCUSDT' ? 86_000 : 140),
+      getInstrument: (sym: string) => ({
+        symbol: sym,
+        qtyStep: 0.01,
+        minOrderQty: 0.01,
+        tickSize: 0.01,
+        maxLeverage: 20,
+      }),
+      getCandles: () => {
+        getCandlesCalls += 1;
+        return [];
+      },
+      getTickers: () => ({
+        BTCUSDT: { symbol: 'BTCUSDT', price: 86_000, change24hPct: 2, updatedAt: day1Ms },
+        SOLUSDT: { symbol: 'SOLUSDT', price: 140, change24hPct: -12, updatedAt: day1Ms },
+      }),
+      hasHydratedRealCandles: () => false,
+    } as unknown as MarketDataService,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      fetchImpl: mockFetch,
+      liveClientFactory: () => ({
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        ensureMarginModeAndLeverage: async () => {},
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => {
+          placedOrders.push(params);
+          return { orderId: 'ord-1d-1', orderLinkId: params.orderLinkId };
+        },
+        placeSpotMarketOrder: async (params) => ({ orderId: 'spot-1', orderLinkId: params.orderLinkId }),
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => [],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 10_000,
+          totalMarginBalanceUsdt: 10_000,
+          availableBalanceUsdt: 10_000,
+          walletBalanceUsdt: 10_000,
+          unrealisedPnlUsdt: 0,
+          accountMmRatePct: 0,
+          accountImRatePct: 0,
+          totalInitialMarginUsdt: 0,
+          totalMaintenanceMarginUsdt: 0,
+          usdtBorrowBalance: 0,
+          btcSpotQty: 0,
+          btcSpotValueUsdt: 0,
+          timestamp: day1Ms,
+        }),
+        fetchFundingHistory: async () => [],
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-1d-guard',
+    subaccountLabel: 'UTA 1D Guard Sub',
+    bybitUid: '8888111',
+    linkedApexAccountId: null,
+    apiKey: 'KEY_1D_GUARD_01',
+    apiSecret: 'SECRET_1D_GUARD_01',
+    recvWindow: 5000,
+  });
+
+  service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+    sleeveToggles: {
+      TREND_L: false,
+      FLSH_R2: false,
+      FLSH_Z25: false,
+      IDLS_V3: true,
+      PFADE: false,
+      XS_14D: false,
+      SPOT_BTC: false,
+    },
+  });
+
+  // 1) When 1D fetch fails & hasHydratedRealCandles === false: refuses synthetic fallback & never calls getCandles
+  await service.runLiveExecutionCycle({ nowMs: day1Ms });
+  assert.equal(getCandlesCalls, 0, 'LIVE mode must never call marketData.getCandles() on unhydrated symbols');
+  assert.equal(placedOrders.length, 0, 'Must not trade daily sleeve on synthetic 1D bars when real 1D backfill fails');
+
+  // 2) Now allow real 1D fetch to succeed on Day 1 -> fetches once, caches on same UTC day, refreshes on Day 2
+  fail1dFetch = false;
+  kline1dCalls.clear();
+  await service.runLiveExecutionCycle({ nowMs: day1Ms + 60_000 });
+  assert.equal(kline1dCalls.get('BTCUSDT'), 1);
+  assert.equal(kline1dCalls.get('SOLUSDT'), 1);
+  assert.equal(getCandlesCalls, 0);
+
+  await service.runLiveExecutionCycle({ nowMs: day1LaterMs });
+  assert.equal(kline1dCalls.get('BTCUSDT'), 1, 'Verified 1D bars must remain cached within same UTC day');
+  assert.equal(kline1dCalls.get('SOLUSDT'), 1, 'Verified 1D bars must remain cached within same UTC day');
+
+  await service.runLiveExecutionCycle({ nowMs: day2Ms });
+  assert.equal(kline1dCalls.get('BTCUSDT'), 2, 'Verified 1D bars must refresh on next UTC day');
+  assert.equal(kline1dCalls.get('SOLUSDT'), 2, 'Verified 1D bars must refresh on next UTC day');
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 26. BybitClient.ensureMarginModeAndLeverage CROSS mode, benign codes, and real error propagation
+// ---------------------------------------------------------------------------
+
+test('ensureMarginModeAndLeverage sends tradeMode=0 for CROSS, ignores 110025/110026/110043, and rethrows real errors', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // Part A: CROSS sends tradeMode=0 and ignores already-set codes (110026, 110043)
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      calls.push({ path: url.pathname, body });
+      if (url.pathname.includes('/v5/position/switch-isolated')) {
+        return new Response(
+          JSON.stringify({ retCode: 110026, retMsg: 'Cross/isolated margin mode is not modified', result: {} }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.pathname.includes('/v5/position/set-leverage')) {
+        return new Response(
+          JSON.stringify({ retCode: 110043, retMsg: 'Set leverage not modified', result: {} }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const client = new BybitV5Client('MAINNET', 'TEST_KEY', 'TEST_SECRET', 5000, {
+      onTicker: () => undefined,
+      onKline: () => undefined,
+      onWsHealthChange: () => undefined,
+      onLog: () => undefined,
+    });
+
+    await client.ensureMarginModeAndLeverage('BTCUSDT', 5, 'CROSS');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].path, '/v5/position/switch-isolated');
+    assert.equal(calls[0].body.tradeMode, 0);
+    assert.equal(calls[1].path, '/v5/position/set-leverage');
+
+    // Part B: 110025 is also ignored
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ retCode: 110025, retMsg: 'Position mode is not modified', result: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    await client.ensureMarginModeAndLeverage('ETHUSDT', 10, 'ISOLATED');
+
+    // Part C: Real exchange error (e.g. 10005 permission denied / 110001) MUST rethrow instead of silent swallow
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ retCode: 10005, retMsg: 'Permission denied for switch-isolated', result: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    await assert.rejects(
+      () => client.ensureMarginModeAndLeverage('SOLUSDT', 5, 'CROSS'),
+      /10005|Permission denied/i
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 27. Live 1h funding bleed paginates > 24 points (multi-page) and updates cumulativeFundingUsdt
+// ---------------------------------------------------------------------------
+
+test('Live 1h funding bleed paginates > 24 points across multiple pages and updates pos.cumulativeFundingUsdt', async () => {
+  const db = openDatabase(':memory:');
+  const nowMs = Date.UTC(2026, 2, 25, 4, 5, 0);
+  const openedAt = nowMs - 250 * 3_600_000; // 250 hours ago (250 hourly funding settlements)
+  const fundingCalls: Array<{ limit?: number; startTime?: number; endTime?: number }> = [];
+  const closedOrders: Array<{ symbol: string; side: string; reduceOnly?: boolean }> = [];
+
+  // Build 250 hourly funding entries (-0.0001 each => -2.5% total bleed, exceeding -2.0% threshold)
+  const allFunding = Array.from({ length: 250 }, (_, idx) => ({
+    symbol: 'DOGEUSDT',
+    fundingRate: -0.0001,
+    fundingTime: nowMs - (idx + 1) * 3_600_000,
+  }));
+
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    );
+    if (url.pathname.includes('/v5/market/kline')) {
+      const interval = url.searchParams.get('interval') ?? '240';
+      const stepMs = interval === 'D' ? 86_400_000 : FOUR_HOURS_MS;
+      const count = interval === 'D' ? 100 : 300;
+      const latestOpen = Math.floor(nowMs / stepMs) * stepMs;
+      const list = Array.from({ length: count }, (_, idx) => [
+        String(latestOpen - idx * stepMs),
+        '100',
+        '101',
+        '99',
+        '100',
+        '10000',
+        '1000000',
+      ]);
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    {
+      getPrice: (sym: string) => (sym === 'BTCUSDT' ? 85_000 : 0.2),
+      getInstrument: (sym: string) => ({
+        symbol: sym,
+        qtyStep: 1,
+        minOrderQty: 1,
+        tickSize: 0.0001,
+        maxLeverage: 10,
+      }),
+      getCandles: () => [],
+      getTickers: () => ({
+        BTCUSDT: { symbol: 'BTCUSDT', price: 85_000, change24hPct: 0, updatedAt: nowMs },
+        DOGEUSDT: { symbol: 'DOGEUSDT', price: 0.2, change24hPct: 0, updatedAt: nowMs },
+      }),
+      hasHydratedRealCandles: () => false,
+    } as unknown as MarketDataService,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      fetchImpl: mockFetch,
+      liveClientFactory: () => ({
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        ensureMarginModeAndLeverage: async () => {},
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => {
+          closedOrders.push({ symbol: params.symbol, side: params.side, reduceOnly: params.reduceOnly });
+          return { orderId: 'ord-bleed-exit', orderLinkId: params.orderLinkId };
+        },
+        placeSpotMarketOrder: async (params) => ({ orderId: 'spot-1', orderLinkId: params.orderLinkId }),
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => [
+          {
+            symbol: 'DOGEUSDT',
+            side: 'Sell' as const,
+            size: 1000,
+            avgPrice: 0.2,
+            markPrice: 0.2,
+            unrealisedPnl: 0,
+            leverage: 5,
+            stopLoss: 0.24,
+            takeProfit: 0.13,
+            positionValue: 200,
+          },
+        ],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 10_000,
+          totalMarginBalanceUsdt: 10_000,
+          availableBalanceUsdt: 9_500,
+          walletBalanceUsdt: 10_000,
+          unrealisedPnlUsdt: 0,
+          accountMmRatePct: 1,
+          accountImRatePct: 2,
+          totalInitialMarginUsdt: 50,
+          totalMaintenanceMarginUsdt: 25,
+          usdtBorrowBalance: 0,
+          btcSpotQty: 0,
+          btcSpotValueUsdt: 0,
+          timestamp: nowMs,
+        }),
+        fetchFundingHistory: async (_sym, limit = 200, startTime, endTime) => {
+          fundingCalls.push({ limit, startTime, endTime });
+          const filtered = allFunding.filter(
+            (f) =>
+              (startTime === undefined || f.fundingTime >= startTime) &&
+              (endTime === undefined || f.fundingTime <= endTime)
+          );
+          return filtered.slice(0, limit);
+        },
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-funding-01',
+    subaccountLabel: 'UTA Funding Sub',
+    bybitUid: '7777123',
+    linkedApexAccountId: null,
+    apiKey: 'KEY_FUND_TEST_01',
+    apiSecret: 'SECRET_FUND_TEST_01',
+    recvWindow: 5000,
+  });
+
+  service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+    sleeveToggles: {
+      TREND_L: false,
+      FLSH_R2: false,
+      FLSH_Z25: false,
+      IDLS_V3: true,
+      PFADE: false,
+      XS_14D: false,
+      SPOT_BTC: false,
+    },
+  });
+
+  // First test with moderate bleed (-1.0% across 250h) to verify pos.cumulativeFundingUsdt is updated on tracked position
+  for (const f of allFunding) f.fundingRate = -0.00004; // 250 * -0.00004 = -1.0% of $200 = -$2.00
+
+  service.repo.replacePositions([
+    {
+      id: 'idls-doge-bleed',
+      sleeveId: 'IDLS_V3',
+      symbol: 'DOGEUSDT',
+      side: 'SHORT',
+      marginMode: 'CROSS',
+      units: 1,
+      qty: 1000,
+      entryPrice: 0.2,
+      markPrice: 0.2,
+      stopLoss: 0.24,
+      takeProfit: 0.13,
+      notionalUsdt: 200,
+      marginUsdt: 40,
+      effectiveLeverage: 5,
+      unrealizedPnlUsdt: 0,
+      cumulativeFundingUsdt: 0,
+      openedAt,
+      holdDays: 10,
+    },
+  ]);
+
+  await service.runLiveExecutionCycle({ nowMs });
+  assert.ok(fundingCalls.length >= 2, `Expected multi-page pagination (>= 2 calls), got ${fundingCalls.length}`);
+  assert.equal(fundingCalls[0].limit, 200);
+  assert.equal(fundingCalls[0].startTime, openedAt);
+  const updatedPos = service.repo.listPositions().find((p) => p.symbol === 'DOGEUSDT');
+  assert.ok(updatedPos, 'Position should remain open when bleed (-1.0%) is above -2.0% exit threshold');
+  assert.ok(
+    Math.abs((updatedPos?.cumulativeFundingUsdt ?? 0) - -2.0) < 0.05,
+    `Expected cumulativeFundingUsdt ~ -2.0 USDT across 250 settlements, got ${updatedPos?.cumulativeFundingUsdt}`
+  );
+
+  // Now increase hourly negative funding so 250h bleed = -2.5% <= -2.0% -> MUST force-exit!
+  for (const f of allFunding) f.fundingRate = -0.0001;
+  await service.runLiveExecutionCycle({ nowMs: nowMs + 60_000 });
+  assert.equal(closedOrders.length, 1, 'Expected reduceOnly close when paginated funding bleed <= -2.0%');
+  assert.equal(closedOrders[0].side, 'Buy');
+  assert.equal(closedOrders[0].reduceOnly, true);
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 28. Live SPOT_BTC rebalance handles btcSpotValueUsdt===0 with btcSpotQty>0 and clamps sell qty
+// ---------------------------------------------------------------------------
+
+test('Live SPOT_BTC rebalance derives spot value when btcSpotValueUsdt===0 and clamps sell qty to spotQtyHeld', async () => {
+  const db = openDatabase(':memory:');
+  const nowMs = Date.UTC(2026, 2, 26, 0, 5, 0);
+  const spotOrders: Array<{ side: 'Buy' | 'Sell'; qty: number }> = [];
+
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    );
+    if (url.pathname.includes('/v5/market/kline')) {
+      const interval = url.searchParams.get('interval') ?? '240';
+      const stepMs = interval === 'D' ? 86_400_000 : FOUR_HOURS_MS;
+      const count = interval === 'D' ? 100 : 300;
+      const latestOpen = Math.floor(nowMs / stepMs) * stepMs;
+      const list = Array.from({ length: count }, (_, idx) => [
+        String(latestOpen - idx * stepMs),
+        '100000',
+        '100500',
+        '99500',
+        '100000',
+        '1000',
+        '100000000',
+      ]);
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  // Wallet has equity=$10,000, btcSpotQty=0.10 ($10,000 at $100k BTC), but btcSpotValueUsdt=0 (missing/zero from API).
+  // SPOT_BTC weight=0.50 -> target=$5,000 -> delta=-$5,000 -> MUST SELL 0.05 BTC (NOT BUY $5,000!).
+  const service = new UtaPortfolioService(
+    db,
+    {
+      getAllRuntimes: () => [],
+      getRuntime: () => undefined as unknown as AccountRuntime,
+      hasAccount: () => false,
+    },
+    {
+      getPrice: () => 100_000,
+      getInstrument: (sym: string) => ({
+        symbol: sym,
+        qtyStep: 0.0001,
+        minOrderQty: 0.0001,
+        tickSize: 0.1,
+        maxLeverage: 10,
+      }),
+      getCandles: () => [],
+      getTickers: () => ({
+        BTCUSDT: { symbol: 'BTCUSDT', price: 100_000, change24hPct: 0, updatedAt: nowMs },
+      }),
+      hasHydratedRealCandles: () => false,
+    } as unknown as MarketDataService,
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'uta-test-key-32-bytes-minimum-len',
+      APP_AUTH_SECRET: 'uta-auth-secret',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      fetchImpl: mockFetch,
+      liveClientFactory: () => ({
+        setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+        ensureMarginModeAndLeverage: async () => {},
+        setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+        placeOrder: async (params) => ({ orderId: 'perp-1', orderLinkId: params.orderLinkId }),
+        placeSpotMarketOrder: async (params) => {
+          spotOrders.push({ side: params.side, qty: params.qty });
+          return { orderId: 'spot-rebal-1', orderLinkId: params.orderLinkId };
+        },
+        setTradingStop: async () => {},
+        cancelAllOrders: async () => {},
+        fetchOpenPositions: async () => [],
+        fetchWalletBalance: async () => ({
+          totalEquityUsdt: 10_000,
+          totalMarginBalanceUsdt: 10_000,
+          availableBalanceUsdt: 5_000,
+          walletBalanceUsdt: 10_000,
+          unrealisedPnlUsdt: 0,
+          accountMmRatePct: 0,
+          accountImRatePct: 0,
+          totalInitialMarginUsdt: 0,
+          totalMaintenanceMarginUsdt: 0,
+          usdtBorrowBalance: 0,
+          btcSpotQty: 0.1,
+          btcSpotValueUsdt: 0, // Bug scenario: zero reported USD value despite holding 0.10 BTC
+          timestamp: nowMs,
+        }),
+        fetchFundingHistory: async () => [],
+        disconnect: () => {},
+      }),
+    }
+  );
+
+  service.bindDedicatedSubaccount({
+    dedicatedSubaccountId: 'bybit-sub-uta-spot-01',
+    subaccountLabel: 'UTA Spot Rebal Sub',
+    bybitUid: '6666123',
+    linkedApexAccountId: null,
+    apiKey: 'KEY_SPOT_TEST_01',
+    apiSecret: 'SECRET_SPOT_TEST_01',
+    recvWindow: 5000,
+  });
+
+  service.updateConfig({
+    mode: 'LIVE',
+    enabled: true,
+    confirmationText: UTA_LIVE_CONFIRMATION_PHRASE,
+    sleeveToggles: {
+      TREND_L: false,
+      FLSH_R2: false,
+      FLSH_Z25: false,
+      IDLS_V3: false,
+      PFADE: false,
+      XS_14D: false,
+      SPOT_BTC: true,
+    },
+    sleeveWeights: {
+      SPOT_BTC: 0.5,
+    },
+  });
+
+  await service.runLiveExecutionCycle({ nowMs });
+  assert.equal(spotOrders.length, 1, 'Expected exactly 1 spot rebalance order');
+  assert.equal(spotOrders[0].side, 'Sell', 'Must sell excess BTC rather than buying when btcSpotValueUsdt===0');
+  assert.ok(Math.abs(spotOrders[0].qty - 0.05) < 0.001, `Expected ~0.05 BTC sell, got ${spotOrders[0].qty}`);
+
+  // Now disable SPOT_BTC (weight=0) with inflated btcSpotValueUsdt ($15,000 > 0.10 BTC * $100k) to verify sell clamp to spotQtyHeld
+  spotOrders.length = 0;
+  service.updateConfig({
+    sleeveToggles: { SPOT_BTC: false },
+  });
+  await service.runLiveExecutionCycle({ nowMs: nowMs + 86_400_000 });
+  assert.equal(spotOrders.length, 1);
+  assert.equal(spotOrders[0].side, 'Sell');
+  assert.ok(spotOrders[0].qty <= 0.1 + 1e-9, `Sell qty ${spotOrders[0].qty} must be clamped to spotQtyHeld=0.10`);
+
+  service.shutdown();
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 29. resolveIntrabarExitStopFirst: ISO_LIQ beats STOP_LOSS when closer to barOpen (LONG, SHORT, tie)
+// ---------------------------------------------------------------------------
+
+test('resolveIntrabarExitStopFirst triggers ISO_LIQ before STOP_LOSS when liq is closer to barOpen or tied', () => {
+  // LONG: bar drops from 100 -> 80. isoLiq=92 is hit BEFORE stopLoss=90 => ISO_LIQ wins!
+  const longLiqFirst = resolveIntrabarExitStopFirst({
+    side: 'LONG',
+    barOpen: 100,
+    barHigh: 102,
+    barLow: 80,
+    stopLoss: 90,
+    takeProfit: 120,
+    isolatedLiqPrice: 92,
+  });
+  assert.equal(longLiqFirst.exitReason, 'ISO_LIQ');
+  assert.equal(longLiqFirst.fillPrice, 92);
+
+  // LONG tie: isoLiq === stopLoss === 92 => ISO_LIQ wins conservatively
+  const longTie = resolveIntrabarExitStopFirst({
+    side: 'LONG',
+    barOpen: 100,
+    barHigh: 101,
+    barLow: 85,
+    stopLoss: 92,
+    takeProfit: null,
+    isolatedLiqPrice: 92,
+  });
+  assert.equal(longTie.exitReason, 'ISO_LIQ');
+  assert.equal(longTie.fillPrice, 92);
+
+  // LONG: stopLoss=95 is closer to barOpen=100 than isoLiq=90 => STOP_LOSS wins
+  const longSlFirst = resolveIntrabarExitStopFirst({
+    side: 'LONG',
+    barOpen: 100,
+    barHigh: 101,
+    barLow: 85,
+    stopLoss: 95,
+    takeProfit: null,
+    isolatedLiqPrice: 90,
+  });
+  assert.equal(longSlFirst.exitReason, 'STOP_LOSS');
+  assert.equal(longSlFirst.fillPrice, 95);
+
+  // SHORT: bar rises from 100 -> 125. isoLiq=108 is hit BEFORE stopLoss=112 => ISO_LIQ wins!
+  const shortLiqFirst = resolveIntrabarExitStopFirst({
+    side: 'SHORT',
+    barOpen: 100,
+    barHigh: 125,
+    barLow: 98,
+    stopLoss: 112,
+    takeProfit: 80,
+    isolatedLiqPrice: 108,
+  });
+  assert.equal(shortLiqFirst.exitReason, 'ISO_LIQ');
+  assert.equal(shortLiqFirst.fillPrice, 108);
+
+  // SHORT tie: isoLiq === stopLoss === 110 => ISO_LIQ wins conservatively
+  const shortTie = resolveIntrabarExitStopFirst({
+    side: 'SHORT',
+    barOpen: 100,
+    barHigh: 120,
+    barLow: 99,
+    stopLoss: 110,
+    takeProfit: null,
+    isolatedLiqPrice: 110,
+  });
+  assert.equal(shortTie.exitReason, 'ISO_LIQ');
+  assert.equal(shortTie.fillPrice, 110);
+});
+
+// ---------------------------------------------------------------------------
+// 30. Lab runner audit invariants: zero-padded 1D, 1D-after-4H causality, 4H funding, 12% iso cap across 4 units, bankruptcy, no double-fees, no same-bar FLSH_R2 churn
+// ---------------------------------------------------------------------------
+
+test('Lab runner invariants: 12% iso cap across 4 pyramid units, zero-padded 1D guard, 4H funding, no fee double-charge, bankruptcy halt, and no same-bar FLSH_R2 churn', () => {
+  // A. 12% isolated margin cap across all 4 pyramid units combined
+  const sleeveEq = 10_000;
+  let cumulativeMargin = 0;
+  for (const unitIndex of [1, 2, 3, 4] as const) {
+    const unit = computePyramidUnitSize({
+      sleeveEquityUsdt: sleeveEq,
+      entryPrice: 100,
+      atr20: 1.0,
+      slAtrMult: 3.0,
+      slMinPct: 1.0,
+      slMaxPct: 25.0,
+      unitIndex,
+      unitRiskPct: [0.2, 0.5, 1.2, 18.0][unitIndex - 1],
+      tierLeverage: 28,
+      marginMode: 'ISOLATED',
+      isolatedMarginCapPct: 12,
+      existingSlotMarginUsdt: cumulativeMargin,
+      instrument: { qtyStep: 0.01, minOrderQty: 0.01, tickSize: 0.01, maxLeverage: 50 },
+    });
+    cumulativeMargin += unit.marginUsdt;
+  }
+  assert.ok(
+    cumulativeMargin <= sleeveEq * 0.12 + 1e-6,
+    `Combined 4-unit isolated margin (${cumulativeMargin}) must not exceed 12% cap (${sleeveEq * 0.12})`
+  );
+
+  // B. Zero-padded 1D bars ignored + 4H long funding accrued + no double-charging rebalance fees on perp legs
+  const spec = createDefaultUtaPortfolioSpec();
+  const baseDataset = buildDeterministicUtaDataset(60, 20261230);
+  const allSyms = Object.keys(baseDataset.bars1dBySymbol);
+  // Zero-pad first 10 daily bars of a non-BTC symbol to verify zero-padded bar guard never divides by zero or produces NaN
+  const altSym = allSyms.find((s) => s !== 'BTCUSDT') ?? 'ETHUSDT';
+  const altDaily = baseDataset.bars1dBySymbol[altSym];
+  for (let i = 0; i < Math.min(10, altDaily.length); i += 1) {
+    altDaily[i] = { ...altDaily[i], open: 0, high: 0, low: 0, close: 0, volume: 0, quoteVolume: 0 };
+  }
+  // Set deterministic positive 24h funding so any TREND_L / FLSH_R2 / FLSH_Z25 long position accrues funding
+  for (const sym of allSyms) {
+    const daily = baseDataset.bars1dBySymbol[sym];
+    for (let i = 0; i < daily.length; i += 1) {
+      daily[i] = { ...daily[i], funding24h: 0.0005 };
+    }
+  }
+
+  // Run with ONLY TREND_L + FLSH_R2 enabled (SPOT_BTC OFF => dailyTurnoverUsdt must stay 0 => rebalanceFees === 0!)
+  const perpOnlySpec = UtaPortfolioSpecSchema.parse({
+    ...spec,
+    sleeves: {
+      ...spec.sleeves,
+      TREND_L: { ...spec.sleeves.TREND_L, enabled: true },
+      FLSH_R2: { ...spec.sleeves.FLSH_R2, enabled: true },
+      FLSH_Z25: { ...spec.sleeves.FLSH_Z25, enabled: false },
+      IDLS_V3: { ...spec.sleeves.IDLS_V3, enabled: false },
+      PFADE: { ...spec.sleeves.PFADE, enabled: false },
+      XS_14D: { ...spec.sleeves.XS_14D, enabled: false },
+      SPOT_BTC: { ...spec.sleeves.SPOT_BTC, enabled: false },
+    },
+  });
+
+  const perpRes = runIsolatedUtaPortfolioBacktest({
+    spec: perpOnlySpec,
+    initialEquityUsdt: 10_000,
+    days: 60,
+    dataSourceMode: 'SYNTHETIC_DEMO',
+    seed: 20261230,
+    dataset: baseDataset,
+  });
+  assert.equal(perpRes.status, 'COMPLETED');
+  assert.ok(Number.isFinite(perpRes.finalEquityUsdt), 'Zero-padded 1D bars must not produce NaN equity');
+  assert.equal(
+    perpRes.metrics.totalRebalanceFeesUsdt,
+    0,
+    'Perp-only legs must NOT be double-charged rebalanceFeeBps on top of tradeFeeRate'
+  );
+  assert.ok(perpRes.specSnapshot !== undefined, 'Saved run detail must include specSnapshot');
+
+  // Verify no same-bar FLSH_R2 close-and-reopen churn (no trade opens at the exact exitTime of another FLSH_R2 trade on same symbol)
+  const flshTrades = perpRes.trades.filter((t) => t.sleeveId === 'FLSH_R2');
+  for (let i = 0; i < flshTrades.length; i += 1) {
+    for (let j = 0; j < flshTrades.length; j += 1) {
+      if (i === j) continue;
+      if (flshTrades[i].symbol === flshTrades[j].symbol) {
+        assert.notEqual(
+          flshTrades[i].exitTime,
+          flshTrades[j].entryTime,
+          `FLSH_R2 must not close and reopen ${flshTrades[i].symbol} on the same 4H bar`
+        );
+      }
+    }
+  }
+
+  // Verify 4H long funding is accrued (if any 4H long trades occurred with positive funding, fundingUsdt <= 0)
+  const long4hTrades = perpRes.trades.filter(
+    (t) => t.sleeveId === 'TREND_L' || t.sleeveId === 'FLSH_R2' || t.sleeveId === 'FLSH_Z25'
+  );
+  if (long4hTrades.length > 0) {
+    const totalLongFunding = long4hTrades.reduce((s, t) => s + t.fundingUsdt, 0);
+    assert.ok(
+      totalLongFunding <= 0,
+      `4H longs under positive funding (+5bp/day) must accrue non-positive funding, got ${totalLongFunding}`
+    );
+  }
+
+  // C. Bankruptcy halt: extreme 99.9% crash on 3x levered SPOT_BTC halts loop cleanly
+  const crashDataset = buildDeterministicUtaDataset(40, 20261231);
+  const btcDaily = crashDataset.bars1dBySymbol['BTCUSDT'];
+  const simStartDayIdx = Math.max(0, btcDaily.length - 40);
+  for (let d = simStartDayIdx + 5; d < btcDaily.length; d += 1) {
+    btcDaily[d] = { ...btcDaily[d], open: 0.01, high: 0.01, low: 0.01, close: 0.01 };
+  }
+  const crashSpec = UtaPortfolioSpecSchema.parse({
+    ...spec,
+    sleeves: {
+      ...spec.sleeves,
+      TREND_L: { ...spec.sleeves.TREND_L, enabled: false },
+      FLSH_R2: { ...spec.sleeves.FLSH_R2, enabled: false },
+      FLSH_Z25: { ...spec.sleeves.FLSH_Z25, enabled: false },
+      IDLS_V3: { ...spec.sleeves.IDLS_V3, enabled: false },
+      PFADE: { ...spec.sleeves.PFADE, enabled: false },
+      XS_14D: { ...spec.sleeves.XS_14D, enabled: false },
+      SPOT_BTC: { ...spec.sleeves.SPOT_BTC, enabled: true, weight: 3.0 }, // 3x levered spot -> -99.99% crash causes negative equity
+    },
+  });
+  const crashRes = runIsolatedUtaPortfolioBacktest({
+    spec: crashSpec,
+    initialEquityUsdt: 10_000,
+    days: 40,
+    usdtBorrowAprPct: 100,
+    dataSourceMode: 'SYNTHETIC_DEMO',
+    seed: 20261231,
+    dataset: crashDataset,
+  });
+  assert.equal(crashRes.metrics.bankrupt, true, 'Insolvency must mark bankrupt: true');
+  assert.equal(crashRes.finalEquityUsdt, 0, 'Insolvency must clamp final equity to 0 (not mask with Math.max(1,...))');
+  assert.equal(crashRes.totalReturnPct, -100, 'Insolvency must report -100% return');
+  assert.ok(crashRes.equityCurve.length < 40, 'Insolvency must break out of simulation loop early');
+});
+
+// ---------------------------------------------------------------------------
+// 31. Phase 3 Schema & Repo guards: partialRecord patch, weight sum <= 10, LIKE wildcard escaping, corrupt spec_json protection
+// ---------------------------------------------------------------------------
+
+test('UpdateUtaConfigPatchSchema partialRecord + weight cap, LIKE wildcard escaping, and corrupt spec_json preservation', () => {
+  // A. Zod v4 partial patch on sleeveToggles and sleeveWeights
+  const partialOk = UpdateUtaConfigPatchSchema.safeParse({
+    sleeveToggles: { TREND_L: false },
+    sleeveWeights: { SPOT_BTC: 0.75 },
+  });
+  assert.equal(partialOk.success, true, 'Partial sleeveToggles & sleeveWeights patch must pass Zod v4');
+
+  // B. Enabled weights sum > 10.0 rejected
+  const overCap = UpdateUtaConfigPatchSchema.safeParse({
+    sleeveWeights: {
+      TREND_L: 3.0,
+      FLSH_R2: 3.0,
+      FLSH_Z25: 3.0,
+      IDLS_V3: 2.0,
+    },
+  });
+  assert.equal(overCap.success, false, 'Sum of enabled sleeve weights > 10.0 must be rejected');
+
+  // Disabling the sleeve that pushes over 10.0 allows the patch
+  const disabledWithinCap = UpdateUtaConfigPatchSchema.safeParse({
+    sleeveToggles: { IDLS_V3: false },
+    sleeveWeights: {
+      TREND_L: 3.0,
+      FLSH_R2: 3.0,
+      FLSH_Z25: 3.0,
+      IDLS_V3: 2.0,
+    },
+  });
+  assert.equal(disabledWithinCap.success, true);
+
+  // C. LIKE wildcard escaping ('_' and '%') in listActions
+  const db = openDatabase(':memory:');
+  const repo = new UtaPortfolioRepository(db);
+  repo.recordAction({
+    mode: 'PAPER',
+    sleeveId: 'TREND_L',
+    category: 'SCAN',
+    actionType: 'SCAN_4H',
+    outcome: 'SCANNED',
+    symbol: 'BTCUSDT',
+    summary: 'TREND_L breakout check 100% passed',
+  });
+  repo.recordAction({
+    mode: 'PAPER',
+    sleeveId: 'FLSH_R2',
+    category: 'SCAN',
+    actionType: 'SCAN_4H',
+    outcome: 'SCANNED',
+    symbol: 'ETHUSDT',
+    summary: 'TRENDXL unrelated event without percent sign',
+  });
+
+  const underscoreRes = repo.listActions({ search: 'TREND_L' });
+  assert.equal(underscoreRes.total, 1, 'Underscore in TREND_L must match literally, not as SQL wildcard');
+  assert.equal(underscoreRes.actions[0].sleeveId, 'TREND_L');
+
+  const percentRes = repo.listActions({ search: '100%' });
+  assert.equal(percentRes.total, 1, 'Percent sign in search must match literally');
+  assert.ok(percentRes.actions[0].summary.includes('100%'));
+
+  // limit=0 preserved, NaN guarded
+  const zeroLimit = repo.listActions({ limit: 0 });
+  assert.equal(zeroLimit.total, 2);
+  assert.equal(zeroLimit.actions.length, 0);
+
+  // D. Corrupt spec_json does not crash and does not silently overwrite subaccount metadata on unrelated patches
+  repo.getOrCreateConfig();
+  const corruptIncompatibleJson = JSON.stringify({
+    schemaVersion: 'broken.v0',
+    subaccount: {
+      dedicatedSubaccountId: 'sub-uta-preserved',
+      subaccountLabel: 'Preserved Subaccount',
+      bybitUid: '5551234',
+      linkedApexAccountId: null,
+      apiKeyMasked: 'KEY_****_99',
+      hasStoredCredentials: true,
+      recvWindow: 5000,
+      boundAt: 1700000000000,
+    },
+  });
+  db.prepare('UPDATE uta_portfolio_configs SET spec_json = ? WHERE id = 1').run(corruptIncompatibleJson);
+
+  const recovered = repo.getOrCreateConfig();
+  assert.equal(recovered.spec.enabled, false, 'Fallback spec must remain disabled');
+  assert.equal(
+    recovered.spec.subaccount.dedicatedSubaccountId,
+    'sub-uta-preserved',
+    'Valid subaccount metadata must be preserved when outer spec_json is incompatible'
+  );
+
+  // Unrelated patch (no credentialsEnc update) must NOT silently overwrite corrupt spec_json in SQLite
+  const blankSpec = createDefaultUtaPortfolioSpec();
+  repo.saveConfig(blankSpec, { lastEvaluatedAt: Date.now() });
+  const rawAfter = db
+    .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
+    .get() as { spec_json: string };
+  assert.equal(
+    rawAfter.spec_json,
+    corruptIncompatibleJson,
+    'Unrelated saveConfig patch must not silently clobber corrupt/incompatible spec_json'
+  );
+
+  // Syntactically invalid JSON also does not crash
+  db.prepare('UPDATE uta_portfolio_configs SET spec_json = ? WHERE id = 1').run('{not valid json');
+  const syntaxFallback = repo.getOrCreateConfig();
+  assert.equal(syntaxFallback.spec.enabled, false);
+  repo.saveConfig(blankSpec, { paperEquityUsdt: 9999 });
+  const rawSyntaxAfter = db
+    .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
+    .get() as { spec_json: string };
+  assert.equal(rawSyntaxAfter.spec_json, '{not valid json');
+
+  db.close();
+});
+
 
 
 

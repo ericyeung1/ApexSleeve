@@ -8,6 +8,7 @@ import {
 } from 'lightweight-charts';
 import { CheckCircle2, Plus, RefreshCw, XCircle } from 'lucide-react';
 import type {
+  AuthStatus,
   DashboardState,
   ManualOrderInput,
   NetExposureStatus,
@@ -66,6 +67,10 @@ interface OverviewViewProps {
     data?: { ok: boolean; action: StrategyActionRecord };
   }>;
   onOpenFullHistory?: (engine: 'single' | 'portfolio') => void;
+  authStatus?: AuthStatus;
+  onAuthorizedGet?: <T = unknown>(
+    url: string
+  ) => Promise<{ ok: boolean; error?: string; needsAuth?: boolean; data?: T }>;
 }
 
 function formatExposureStatusLabel(status: NetExposureStatus): { label: string; className: string } {
@@ -111,6 +116,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   latestStrategyAction = null,
   onTriggerScanSnapshot,
   onOpenFullHistory,
+  authStatus,
+  onAuthorizedGet,
 }) => {
   const {
     kpis,
@@ -752,6 +759,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         targetAccountId={isConsolidated ? (accounts[0]?.id ?? 'default') : selectedAccountId}
         isConsolidated={isConsolidated}
         latestStrategyAction={latestStrategyAction}
+        authStatus={authStatus}
+        onAuthorizedGet={onAuthorizedGet}
         onTriggerScanSnapshot={onTriggerScanSnapshot}
         onOpenFullHistory={(engine) => {
           if (onOpenFullHistory) {

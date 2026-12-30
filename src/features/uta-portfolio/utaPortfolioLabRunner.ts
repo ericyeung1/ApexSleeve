@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { InstrumentInfo } from '../../../shared/schemas/trading';
 import {
+  buildPortableUtaPortfolioExport,
   computeEnabledGrossTarget,
   type UtaLabDataSourceMode,
   type UtaLabEquityPoint,
@@ -12,6 +13,7 @@ import {
   type UtaPortfolioSpec,
   type UtaSleeveId,
 } from '../../../shared/schemas/utaPortfolioSpec';
+import { floorToQtyStep, roundToTickSize } from '../risk/riskMath';
 import { alignPrem4hSeries, computeCausalPremStats, FOUR_HOURS_MS } from './premDataService';
 import type { Prem4hBar } from './utaPortfolioRepo';
 import {
@@ -457,7 +459,7 @@ export function runIsolatedUtaPortfolioBacktest(
         if (rets.length > 1) {
           const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
           const variance =
-            rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / rets.length;
+            rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (rets.length - 1);
           std14d[d] = Math.sqrt(variance);
         }
       }
@@ -510,6 +512,16 @@ export function runIsolatedUtaPortfolioBacktest(
   const getInstrument = (sym: string, refPrice: number) =>
     dataset.instrumentsBySymbol?.[sym] ?? defaultInstrumentForPrice(refPrice);
 
+  const applyHalfSpread = (
+    px: number,
+    side: 'BUY' | 'SELL',
+    spreadBps: number | undefined
+  ): number => {
+    if (px <= 0) return px;
+    const half = spreadBps && spreadBps > 0 ? spreadBps / 20_000 : 0;
+    return side === 'BUY' ? px * (1 + half) : px * (1 - half);
+  };
+
   const computeCurrentEquity = (priceLookup: (sym: string) => number): number => {
     const btcPx = priceLookup('BTCUSDT');
     let unreal = 0;
@@ -527,11 +539,16 @@ export function runIsolatedUtaPortfolioBacktest(
 
   const closePosition = (
     posIndex: number,
-    exitPrice: number,
+    rawExitPrice: number,
     exitTime: number,
-    exitReason: string
+    exitReason: string,
+    spreadBps?: number
   ): void => {
     const pos = activePositions[posIndex];
+    const exitPrice =
+      exitReason === 'TAKE_PROFIT'
+        ? rawExitPrice
+        : applyHalfSpread(rawExitPrice, pos.side === 'LONG' ? 'SELL' : 'BUY', spreadBps);
     const grossPnlRaw =
       pos.side === 'LONG'
         ? (exitPrice - pos.avgEntryPrice) * pos.qty
@@ -597,11 +614,66 @@ export function runIsolatedUtaPortfolioBacktest(
   let maxGrossLev = 0;
   let dailyPointCount = 0;
   let lastEquity = initialEquity;
+  let prevDayEndEquity = initialEquity;
+  let bankrupt = false;
+  let lastSimulatedDayIdx = simStartDay;
   const dailyReturns: number[] = [];
   const yearlyStartEquity = new Map<number, number>();
   const yearlyEndEquity = new Map<number, number>();
 
+  const triggerBankruptcy = (
+    ts: number,
+    dayOpenMs: number,
+    dateUtc: string,
+    utcYear: number,
+    priceLookup: (sym: string) => number,
+    spreadLookup: (sym: string) => number | undefined,
+    dailyBorrowInterestUsdt: number,
+    dailyRebalFeeUsdt: number
+  ): void => {
+    for (let p = activePositions.length - 1; p >= 0; p -= 1) {
+      const pos = activePositions[p];
+      const rawPx = priceLookup(pos.symbol);
+      const px = rawPx > 0 ? rawPx : pos.avgEntryPrice;
+      closePosition(p, px, ts, 'BANKRUPT_INSOLVENCY', spreadLookup(pos.symbol));
+    }
+    if (spotBtcQty > 0) {
+      const btcPx = priceLookup('BTCUSDT');
+      const soldVal = spotBtcQty * Math.max(0, btcPx);
+      const realizedSpotPnl = soldVal - spotBtcCostBasis;
+      sleeveStats.SPOT_BTC.grossPnl += realizedSpotPnl;
+      sleeveStats.SPOT_BTC.netPnl += realizedSpotPnl;
+      spotBtcQty = 0;
+      spotBtcCostBasis = 0;
+    }
+    usdtCash = 0;
+    bankrupt = true;
+    maxDrawdownPct = -100;
+    if (lastEquity > 0) {
+      dailyReturns.push(-1);
+    }
+    lastEquity = 0;
+    if (!yearlyStartEquity.has(utcYear)) {
+      yearlyStartEquity.set(utcYear, prevDayEndEquity);
+    }
+    yearlyEndEquity.set(utcYear, 0);
+    prevDayEndEquity = 0;
+    dailyPointCount += 1;
+    equityCurve.push({
+      timestamp: dayOpenMs,
+      dateUtc,
+      equityUsdt: 0,
+      usdtCashUsdt: 0,
+      spotBtcValueUsdt: 0,
+      grossExposureRatio: 0,
+      drawdownPct: -100,
+      dailyBorrowInterestUsdt,
+      dailyRebalFeeUsdt,
+    });
+  };
+
   for (let d = simStartDay; d < dataset.timestamps1d.length; d += 1) {
+    lastSimulatedDayIdx = d;
     const dayOpenMs = dataset.timestamps1d[d];
     const prevDayIdx = d - 1;
     const dateUtc = new Date(dayOpenMs).toISOString().slice(0, 10);
@@ -609,13 +681,20 @@ export function runIsolatedUtaPortfolioBacktest(
 
     const priceAtDayOpen = (sym: string): number =>
       dataset.bars1dBySymbol[sym]?.[d]?.open ?? dataset.bars1dBySymbol[sym]?.[prevDayIdx]?.close ?? 0;
+    const spreadAtDay = (sym: string): number | undefined =>
+      dataset.bars1dBySymbol[sym]?.[d]?.spreadBps ?? dataset.bars1dBySymbol[sym]?.[prevDayIdx]?.spreadBps;
 
     // =========================================================================
     // A. DAILY 00:00 UTC REBALANCE & SIGNAL EXECUTION (strictly causal: prevDayIdx -> open[d])
     // =========================================================================
-    const equityAtOpen = Math.max(1, computeCurrentEquity(priceAtDayOpen));
+    const rawEquityAtOpen = computeCurrentEquity(priceAtDayOpen);
+    if (rawEquityAtOpen <= 0) {
+      triggerBankruptcy(dayOpenMs, dayOpenMs, dateUtc, utcYear, priceAtDayOpen, spreadAtDay, 0, 0);
+      break;
+    }
+    const equityAtOpen = rawEquityAtOpen;
 
-    // 1. Apply daily 24h funding & force exits on existing 1D short/L-S positions
+    // 1. Apply daily 24h funding & force exits on existing positions (1D shorts, XS_14D, and 4H longs)
     for (let p = activePositions.length - 1; p >= 0; p -= 1) {
       const pos = activePositions[p];
       if (pos.sleeveId === 'IDLS_V3' || pos.sleeveId === 'PFADE') {
@@ -630,7 +709,8 @@ export function runIsolatedUtaPortfolioBacktest(
         totalFunding += fundingCash;
 
         const holdDays = d - pos.entryDayIndex;
-        const bleedPct = notional > 0 ? (pos.cumulativeFundingUsdt / notional) * 100 : 0;
+        const entryNotional = pos.qty * pos.avgEntryPrice;
+        const bleedPct = entryNotional > 0 ? (pos.cumulativeFundingUsdt / entryNotional) * 100 : 0;
         const cfg =
           pos.sleeveId === 'IDLS_V3' ? spec.sleeves.IDLS_V3 : spec.sleeves.PFADE;
 
@@ -643,7 +723,7 @@ export function runIsolatedUtaPortfolioBacktest(
           live1hFundingBleedExitPct: cfg.live1hFundingBleedExitPct,
         });
         if (exitCheck.shouldExit && openPx > 0) {
-          closePosition(p, openPx, dayOpenMs, exitCheck.reason ?? 'FORCE_EXIT');
+          closePosition(p, openPx, dayOpenMs, exitCheck.reason ?? 'FORCE_EXIT', spreadAtDay(pos.symbol));
         }
       } else if (pos.sleeveId === 'XS_14D') {
         const prevBar = dataset.bars1dBySymbol[pos.symbol]?.[prevDayIdx];
@@ -654,6 +734,20 @@ export function runIsolatedUtaPortfolioBacktest(
         pos.cumulativeFundingUsdt += fundingCash;
         usdtCash += fundingCash;
         totalFunding += fundingCash;
+      } else if (
+        pos.sleeveId === 'TREND_L' ||
+        pos.sleeveId === 'FLSH_R2' ||
+        pos.sleeveId === 'FLSH_Z25'
+      ) {
+        const prevBar = dataset.bars1dBySymbol[pos.symbol]?.[prevDayIdx];
+        const openPx = priceAtDayOpen(pos.symbol);
+        const fund24h = prevBar?.funding24h ?? 0;
+        if (openPx > 0 && fund24h !== 0) {
+          const fundingCash = -pos.qty * openPx * fund24h;
+          pos.cumulativeFundingUsdt += fundingCash;
+          usdtCash += fundingCash;
+          totalFunding += fundingCash;
+        }
       }
     }
 
@@ -712,6 +806,7 @@ export function runIsolatedUtaPortfolioBacktest(
         const openPx = priceAtDayOpen(c.symbol);
         if (openPx <= 0) continue;
 
+        const fillPx = applyHalfSpread(openPx, 'SELL', spreadAtDay(c.symbol));
         const capRes = applyAltcoinShortCapacityCap({
           symbol: c.symbol,
           desiredNotionalUsdt: sleeveBudget * (cfg.slotWeightPct / 100),
@@ -719,13 +814,14 @@ export function runIsolatedUtaPortfolioBacktest(
           capConfig: spec.altcoinShortCapacityCap,
         });
         if (capRes.capped) shortCapTriggers += 1;
-        const qty = capRes.notionalUsdt / openPx;
-        if (qty <= 0) continue;
+        const inst = getInstrument(c.symbol, fillPx);
+        const qty = floorToQtyStep(capRes.notionalUsdt / fillPx, inst.qtyStep);
+        if (qty < inst.minOrderQty) continue;
 
-        const entryFee = capRes.notionalUsdt * tradeFeeRate;
+        const actualNotional = qty * fillPx;
+        const entryFee = actualNotional * tradeFeeRate;
         usdtCash -= entryFee;
         totalTradingFees += entryFee;
-        dailyTurnoverUsdt += capRes.notionalUsdt;
 
         activePositions.push({
           id: `${sleeveId.toLowerCase()}-${c.symbol}-${d}`,
@@ -735,13 +831,13 @@ export function runIsolatedUtaPortfolioBacktest(
           marginMode: 'CROSS',
           units: 1,
           qty,
-          avgEntryPrice: openPx,
-          lastAddPrice: openPx,
-          stopLoss: openPx * (1 + cfg.slPct / 100),
-          takeProfit: openPx * (1 - cfg.tpPct / 100),
+          avgEntryPrice: fillPx,
+          lastAddPrice: fillPx,
+          stopLoss: roundToTickSize(fillPx * (1 + cfg.slPct / 100), inst.tickSize),
+          takeProfit: roundToTickSize(fillPx * (1 - cfg.tpPct / 100), inst.tickSize),
           isolatedLiqPrice: null,
-          marginUsdt: capRes.notionalUsdt / 5,
-          effectiveLeverage: capRes.notionalUsdt / Math.max(1, sleeveBudget),
+          marginUsdt: actualNotional / 5,
+          effectiveLeverage: actualNotional / Math.max(1, sleeveBudget),
           entryTime: dayOpenMs,
           entryDayIndex: d,
           cumulativeFundingUsdt: 0,
@@ -799,8 +895,13 @@ export function runIsolatedUtaPortfolioBacktest(
         if (activePositions[p].sleeveId === 'XS_14D') {
           const openPx = priceAtDayOpen(activePositions[p].symbol);
           if (openPx > 0) {
-            dailyTurnoverUsdt += activePositions[p].qty * openPx;
-            closePosition(p, openPx, dayOpenMs, 'XS_3D_REBALANCE');
+            closePosition(
+              p,
+              openPx,
+              dayOpenMs,
+              'XS_3D_REBALANCE',
+              spreadAtDay(activePositions[p].symbol)
+            );
           }
         }
       }
@@ -828,10 +929,18 @@ export function runIsolatedUtaPortfolioBacktest(
         for (const leg of legs) {
           const openPx = priceAtDayOpen(leg.symbol);
           if (openPx <= 0 || leg.targetNotionalUsdt <= 0) continue;
-          const entryFee = leg.targetNotionalUsdt * tradeFeeRate;
+          const fillPx = applyHalfSpread(
+            openPx,
+            side === 'LONG' ? 'BUY' : 'SELL',
+            spreadAtDay(leg.symbol)
+          );
+          const inst = getInstrument(leg.symbol, fillPx);
+          const qty = floorToQtyStep(leg.targetNotionalUsdt / fillPx, inst.qtyStep);
+          if (qty < inst.minOrderQty) continue;
+          const actualNotional = qty * fillPx;
+          const entryFee = actualNotional * tradeFeeRate;
           usdtCash -= entryFee;
           totalTradingFees += entryFee;
-          dailyTurnoverUsdt += leg.targetNotionalUsdt;
           activePositions.push({
             id: `xs-${side === 'LONG' ? 'L' : 'S'}-${leg.symbol}-${d}`,
             sleeveId: 'XS_14D',
@@ -839,13 +948,13 @@ export function runIsolatedUtaPortfolioBacktest(
             side,
             marginMode: 'CROSS',
             units: 1,
-            qty: leg.targetNotionalUsdt / openPx,
-            avgEntryPrice: openPx,
-            lastAddPrice: openPx,
+            qty,
+            avgEntryPrice: fillPx,
+            lastAddPrice: fillPx,
             stopLoss: null, // Explicitly NO per-coin SL
             takeProfit: null,
             isolatedLiqPrice: null,
-            marginUsdt: leg.targetNotionalUsdt / 5,
+            marginUsdt: actualNotional / 5,
             effectiveLeverage: 1,
             entryTime: dayOpenMs,
             entryDayIndex: d,
@@ -859,7 +968,8 @@ export function runIsolatedUtaPortfolioBacktest(
       openXsLegsSim(plan.shorts, 'SHORT');
     }
 
-    // 6. Daily 00:00 UTC rebalance fee (10 bps) & 12% USDT borrow APR accrual
+    // 6. Daily 00:00 UTC portfolio rebalance fee (SPOT_BTC turnover only — no double-charging perp legs)
+    //    & 12% USDT borrow APR accrual
     const dailyCosts = computeDailyRebalanceAndBorrowCosts({
       rebalanceTurnoverUsdt: dailyTurnoverUsdt,
       rebalanceFeeBps: rebalFeeBps,
@@ -869,6 +979,8 @@ export function runIsolatedUtaPortfolioBacktest(
     if (dailyCosts.rebalanceFeeUsdt > 0) {
       usdtCash -= dailyCosts.rebalanceFeeUsdt;
       totalRebalFees += dailyCosts.rebalanceFeeUsdt;
+      sleeveStats.SPOT_BTC.fees += dailyCosts.rebalanceFeeUsdt;
+      sleeveStats.SPOT_BTC.netPnl -= dailyCosts.rebalanceFeeUsdt;
       rebalanceCount += 1;
     }
     if (dailyCosts.dailyBorrowInterestUsdt > 0) {
@@ -877,38 +989,39 @@ export function runIsolatedUtaPortfolioBacktest(
     }
 
     // =========================================================================
-    // B. INTRABAR STOP-FIRST CHECKS ON 1D SHORT POSITIONS + 6x 4H SLEEVE BARS
+    // B. 6x 4H SLEEVE BARS (00:00..20:00 UTC) FOLLOWED BY 1D INTRABAR SL/TP CHECK
+    //    (Causal ordering: 23:59 UTC 1D closes cannot fund same-day 4H entries)
     // =========================================================================
-    // Check 1D intrabar SL/TP (strictly stop-first)
-    for (let p = activePositions.length - 1; p >= 0; p -= 1) {
-      const pos = activePositions[p];
-      if (pos.sleeveId !== 'IDLS_V3' && pos.sleeveId !== 'PFADE') continue;
-      const bar = dataset.bars1dBySymbol[pos.symbol]?.[d];
-      if (!bar) continue;
-      const res = resolveIntrabarExitStopFirst({
-        side: pos.side,
-        barOpen: bar.open,
-        barHigh: bar.high,
-        barLow: bar.low,
-        stopLoss: pos.stopLoss,
-        takeProfit: pos.takeProfit,
-      });
-      if (res.triggered && res.fillPrice !== null && res.exitReason) {
-        closePosition(p, res.fillPrice, bar.closeTime, res.exitReason);
-      }
-    }
-
-    // Process the 6x 4H bars belonging to day `d`
     const start4h = dayTo4hStart.get(dayOpenMs);
     if (start4h !== undefined) {
       for (let step = 0; step < 6; step += 1) {
         const idx4h = start4h + step;
         const prev4h = idx4h - 1;
         if (idx4h >= dataset.timestamps4h.length || prev4h < 5) continue;
+        if (dataset.timestamps4h[idx4h] !== dayOpenMs + step * FOUR_HOURS_MS) continue;
 
         const barOpenTime = dataset.timestamps4h[idx4h];
         const priceAt4hOpen = (sym: string): number =>
           dataset.bars4hBySymbol[sym]?.[idx4h]?.open ?? 0;
+        const spreadAt4h = (sym: string): number | undefined =>
+          dataset.bars4hBySymbol[sym]?.[idx4h]?.spreadBps;
+
+        const rawEq4hStart = computeCurrentEquity(priceAt4hOpen);
+        if (rawEq4hStart <= 0) {
+          triggerBankruptcy(
+            barOpenTime,
+            dayOpenMs,
+            dateUtc,
+            utcYear,
+            priceAt4hOpen,
+            spreadAt4h,
+            dailyCosts.dailyBorrowInterestUsdt,
+            dailyCosts.rebalanceFeeUsdt
+          );
+          break;
+        }
+
+        const closedThisBar = new Set<string>();
 
         // B1. Causal signal exits & pyramid adds evaluated on closed bar `prev4h`, executed at `open[idx4h]`
         for (let p = activePositions.length - 1; p >= 0; p -= 1) {
@@ -936,7 +1049,14 @@ export function runIsolatedUtaPortfolioBacktest(
           });
 
           if (exitDecision.shouldExit) {
-            closePosition(p, currBar.open, barOpenTime, exitDecision.reason ?? 'SIGNAL_EXIT');
+            closedThisBar.add(`${pos.sleeveId}:${pos.symbol}`);
+            closePosition(
+              p,
+              currBar.open,
+              barOpenTime,
+              exitDecision.reason ?? 'SIGNAL_EXIT',
+              currBar.spreadBps
+            );
             continue;
           }
 
@@ -954,11 +1074,13 @@ export function runIsolatedUtaPortfolioBacktest(
             })
           ) {
             const nextUnit = (pos.units + 1) as 2 | 3 | 4;
-            const eqNow = Math.max(1, computeCurrentEquity(priceAt4hOpen));
+            const eqNow = computeCurrentEquity(priceAt4hOpen);
+            if (eqNow <= 0) continue;
             const isTrendL = pos.sleeveId === 'TREND_L';
+            const addFillPx = applyHalfSpread(currBar.open, 'BUY', currBar.spreadBps);
             const sizing = computePyramidUnitSize({
               sleeveEquityUsdt: eqNow * sleeveCfg.weight,
-              entryPrice: currBar.open,
+              entryPrice: addFillPx,
               atr20,
               slAtrMult: sleeveCfg.slAtrMult,
               slMinPct: sleeveCfg.slMinPct,
@@ -972,18 +1094,19 @@ export function runIsolatedUtaPortfolioBacktest(
               ),
               marginMode: isTrendL ? 'ISOLATED' : 'CROSS',
               isolatedMarginCapPct: isTrendL ? spec.sleeves.TREND_L.isolatedMarginCapPct : undefined,
+              existingSlotMarginUsdt: pos.marginUsdt,
               mmr: isTrendL ? spec.sleeves.TREND_L.mmr : 0.005,
               probeMmrBufferMult: isTrendL ? spec.sleeves.TREND_L.probeMmrBufferMult : undefined,
-              instrument: getInstrument(pos.symbol, currBar.open),
+              instrument: getInstrument(pos.symbol, addFillPx),
             });
 
             if (!sizing.rejectedReason && sizing.qty > 0) {
               const totalQty = pos.qty + sizing.qty;
               pos.avgEntryPrice =
-                (pos.avgEntryPrice * pos.qty + currBar.open * sizing.qty) / totalQty;
+                (pos.avgEntryPrice * pos.qty + addFillPx * sizing.qty) / totalQty;
               pos.qty = totalQty;
               pos.units = nextUnit;
-              pos.lastAddPrice = currBar.open;
+              pos.lastAddPrice = addFillPx;
               pos.marginUsdt += sizing.marginUsdt;
               const blendedLev =
                 pos.marginUsdt > 0
@@ -1007,7 +1130,20 @@ export function runIsolatedUtaPortfolioBacktest(
         }
 
         // B2. New 4H entries strictly from closed bar `prev4h` -> `open[idx4h]`
-        const eq4h = Math.max(1, computeCurrentEquity(priceAt4hOpen));
+        const eq4h = computeCurrentEquity(priceAt4hOpen);
+        if (eq4h <= 0) {
+          triggerBankruptcy(
+            barOpenTime,
+            dayOpenMs,
+            dateUtc,
+            utcYear,
+            priceAt4hOpen,
+            spreadAt4h,
+            dailyCosts.dailyBorrowInterestUsdt,
+            dailyCosts.rebalanceFeeUsdt
+          );
+          break;
+        }
         const btcPrevClose = btc4h[prev4h].close;
 
         const open4hLongSleeveSim = (
@@ -1026,12 +1162,14 @@ export function runIsolatedUtaPortfolioBacktest(
           for (const c of cands) {
             if (opened >= slotsFree) break;
             if (openSyms.has(c.symbol)) continue;
+            if (closedThisBar.has(`${sleeveId}:${c.symbol}`)) continue;
             const openPx = priceAt4hOpen(c.symbol);
             if (openPx <= 0) continue;
 
+            const fillPx = applyHalfSpread(openPx, 'BUY', spreadAt4h(c.symbol));
             const sizing = computePyramidUnitSize({
               sleeveEquityUsdt: eq4h * cfg.weight,
-              entryPrice: openPx,
+              entryPrice: fillPx,
               atr20: c.atr20,
               slAtrMult: cfg.slAtrMult,
               slMinPct: cfg.slMinPct,
@@ -1047,7 +1185,7 @@ export function runIsolatedUtaPortfolioBacktest(
               isolatedMarginCapPct: isTrendL ? spec.sleeves.TREND_L.isolatedMarginCapPct : undefined,
               mmr: isTrendL ? spec.sleeves.TREND_L.mmr : 0.005,
               probeMmrBufferMult: isTrendL ? spec.sleeves.TREND_L.probeMmrBufferMult : undefined,
-              instrument: getInstrument(c.symbol, openPx),
+              instrument: getInstrument(c.symbol, fillPx),
             });
             if (sizing.rejectedReason || sizing.qty <= 0) continue;
 
@@ -1062,12 +1200,12 @@ export function runIsolatedUtaPortfolioBacktest(
               marginMode: isTrendL ? 'ISOLATED' : 'CROSS',
               units: 1,
               qty: sizing.qty,
-              avgEntryPrice: openPx,
-              lastAddPrice: openPx,
+              avgEntryPrice: fillPx,
+              lastAddPrice: fillPx,
               stopLoss: sizing.stopLoss,
               takeProfit: null,
               isolatedLiqPrice: isTrendL
-                ? computeIsolatedLongLiqPrice(openPx, sizing.positionLeverage, spec.sleeves.TREND_L.mmr)
+                ? computeIsolatedLongLiqPrice(fillPx, sizing.positionLeverage, spec.sleeves.TREND_L.mmr)
                 : null,
               marginUsdt: sizing.marginUsdt,
               effectiveLeverage: sizing.positionLeverage,
@@ -1156,7 +1294,7 @@ export function runIsolatedUtaPortfolioBacktest(
             continue;
           }
           const bar = dataset.bars4hBySymbol[pos.symbol]?.[idx4h];
-          if (!bar || bar.open <= 0 || bar.close <= 0) continue;
+          if (!bar || bar.open <= 0 || bar.high <= 0 || bar.low <= 0 || bar.close <= 0) continue;
           const res = resolveIntrabarExitStopFirst({
             side: pos.side,
             barOpen: bar.open,
@@ -1167,9 +1305,30 @@ export function runIsolatedUtaPortfolioBacktest(
             isolatedLiqPrice: pos.isolatedLiqPrice,
           });
           if (res.triggered && res.fillPrice !== null && res.exitReason) {
-            closePosition(p, res.fillPrice, bar.closeTime, res.exitReason);
+            closePosition(p, res.fillPrice, bar.closeTime, res.exitReason, bar.spreadBps);
           }
         }
+      }
+    }
+
+    if (bankrupt) break;
+
+    // B4. Check 1D intrabar SL/TP AFTER the day's 6x 4H bar loop (strictly stop-first, ignoring zero-padded bars)
+    for (let p = activePositions.length - 1; p >= 0; p -= 1) {
+      const pos = activePositions[p];
+      if (pos.sleeveId !== 'IDLS_V3' && pos.sleeveId !== 'PFADE') continue;
+      const bar = dataset.bars1dBySymbol[pos.symbol]?.[d];
+      if (!bar || bar.open <= 0 || bar.high <= 0 || bar.low <= 0 || bar.close <= 0) continue;
+      const res = resolveIntrabarExitStopFirst({
+        side: pos.side,
+        barOpen: bar.open,
+        barHigh: bar.high,
+        barLow: bar.low,
+        stopLoss: pos.stopLoss,
+        takeProfit: pos.takeProfit,
+      });
+      if (res.triggered && res.fillPrice !== null && res.exitReason) {
+        closePosition(p, res.fillPrice, bar.closeTime, res.exitReason, bar.spreadBps);
       }
     }
 
@@ -1178,7 +1337,21 @@ export function runIsolatedUtaPortfolioBacktest(
     // =========================================================================
     const priceAtDayClose = (sym: string): number =>
       dataset.bars1dBySymbol[sym]?.[d]?.close ?? 0;
-    const eodEquity = Math.max(1, computeCurrentEquity(priceAtDayClose));
+    const rawEodEquity = computeCurrentEquity(priceAtDayClose);
+    if (rawEodEquity <= 0) {
+      triggerBankruptcy(
+        dayOpenMs + ONE_DAY_MS - 1,
+        dayOpenMs,
+        dateUtc,
+        utcYear,
+        priceAtDayClose,
+        spreadAtDay,
+        dailyCosts.dailyBorrowInterestUsdt,
+        dailyCosts.rebalanceFeeUsdt
+      );
+      break;
+    }
+    const eodEquity = rawEodEquity;
     const eodBtcPx = priceAtDayClose('BTCUSDT');
     const spotVal = spotBtcQty * eodBtcPx;
     const perpGross = activePositions.reduce(
@@ -1200,9 +1373,10 @@ export function runIsolatedUtaPortfolioBacktest(
     lastEquity = eodEquity;
 
     if (!yearlyStartEquity.has(utcYear)) {
-      yearlyStartEquity.set(utcYear, eodEquity);
+      yearlyStartEquity.set(utcYear, prevDayEndEquity);
     }
     yearlyEndEquity.set(utcYear, eodEquity);
+    prevDayEndEquity = eodEquity;
 
     equityCurve.push({
       timestamp: dayOpenMs,
@@ -1218,22 +1392,31 @@ export function runIsolatedUtaPortfolioBacktest(
   }
 
   // Mark remaining open positions at final close for unrealized attribution
-  const lastDayIdx = dataset.timestamps1d.length - 1;
+  const lastDayIdx = bankrupt ? lastSimulatedDayIdx : dataset.timestamps1d.length - 1;
   const finalBtcClose = dataset.bars1dBySymbol['BTCUSDT'][lastDayIdx].close;
-  const finalEquity = Math.max(
-    1,
-    computeCurrentEquity((sym) => dataset.bars1dBySymbol[sym]?.[lastDayIdx]?.close ?? 0)
-  );
+  const finalEquity = bankrupt
+    ? 0
+    : Math.max(
+        0,
+        computeCurrentEquity((sym) => dataset.bars1dBySymbol[sym]?.[lastDayIdx]?.close ?? 0)
+      );
 
   // Include unrealized Spot BTC MtM in SPOT_BTC attribution
-  const unrealizedSpotPnl = spotBtcQty * finalBtcClose - spotBtcCostBasis;
-  sleeveStats.SPOT_BTC.grossPnl += unrealizedSpotPnl;
-  sleeveStats.SPOT_BTC.netPnl += unrealizedSpotPnl;
+  if (!bankrupt) {
+    const unrealizedSpotPnl = spotBtcQty * finalBtcClose - spotBtcCostBasis;
+    sleeveStats.SPOT_BTC.grossPnl += unrealizedSpotPnl;
+    sleeveStats.SPOT_BTC.netPnl += unrealizedSpotPnl;
+  }
 
-  const totalReturnPct = ((finalEquity - initialEquity) / initialEquity) * 100;
-  const elapsedYears = Math.max(1 / 365, (dataset.timestamps1d[lastDayIdx] - simStartMs) / (365 * ONE_DAY_MS));
+  const totalReturnPct = bankrupt
+    ? -100
+    : ((finalEquity - initialEquity) / initialEquity) * 100;
+  const elapsedYears = Math.max(
+    1 / 365,
+    (dataset.timestamps1d[lastDayIdx] - simStartMs + ONE_DAY_MS) / (365 * ONE_DAY_MS)
+  );
   const cagrPct =
-    finalEquity > 0 && initialEquity > 0
+    !bankrupt && finalEquity > 0 && initialEquity > 0
       ? (Math.pow(finalEquity / initialEquity, 1 / elapsedYears) - 1) * 100
       : -100;
 
@@ -1241,7 +1424,7 @@ export function runIsolatedUtaPortfolioBacktest(
   if (dailyReturns.length > 2) {
     const mean = dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length;
     const variance =
-      dailyReturns.reduce((a, b) => a + (b - mean) * (b - mean), 0) / dailyReturns.length;
+      dailyReturns.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (dailyReturns.length - 1);
     const std = Math.sqrt(variance);
     sharpe = std > 1e-9 ? (mean / std) * Math.sqrt(365) : 0;
   }
@@ -1273,6 +1456,7 @@ export function runIsolatedUtaPortfolioBacktest(
     };
   });
 
+  const actualSimulatedDays = Math.max(1, equityCurve.length);
   const enabledSleeves = ALL_SLEEVE_IDS.filter((id) => spec.sleeves[id].enabled);
   const metrics: UtaLabMetrics = {
     initialEquityUsdt: Number(initialEquity.toFixed(2)),
@@ -1294,6 +1478,7 @@ export function runIsolatedUtaPortfolioBacktest(
     shortCapTriggers,
     positiveYears,
     totalYears: yearlyStartEquity.size,
+    bankrupt,
   };
 
   const completedAt = Date.now();
@@ -1301,13 +1486,13 @@ export function runIsolatedUtaPortfolioBacktest(
     id: runId,
     name:
       input.name?.trim() ||
-      `BY_FULL_INV_D (${computeEnabledGrossTarget(spec).toFixed(2)}x · ${days}d)`,
+      `BY_FULL_INV_D (${computeEnabledGrossTarget(spec).toFixed(2)}x · ${actualSimulatedDays}d)`,
     status: 'COMPLETED',
     dataSourceMode,
     dataSourceNote,
     createdAt,
     completedAt,
-    days,
+    days: actualSimulatedDays,
     initialEquityUsdt: metrics.initialEquityUsdt,
     finalEquityUsdt: metrics.finalEquityUsdt,
     totalReturnPct: metrics.totalReturnPct,
@@ -1320,6 +1505,7 @@ export function runIsolatedUtaPortfolioBacktest(
     sleeveAttribution,
     equityCurve,
     trades: closedTrades.slice(-250).reverse(),
+    specSnapshot: buildPortableUtaPortfolioExport(spec),
     errorText: null,
   };
 }

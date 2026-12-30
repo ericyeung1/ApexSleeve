@@ -47,6 +47,7 @@ export interface PyramidUnitSizingInput {
   tierLeverage: number;
   marginMode: 'ISOLATED' | 'CROSS';
   isolatedMarginCapPct?: number;
+  existingSlotMarginUsdt?: number;
   mmr?: number;
   probeMmrBufferMult?: number; // Applies on probe units u1..u3 for live safety
   instrument: Pick<InstrumentInfo, 'qtyStep' | 'minOrderQty' | 'tickSize' | 'maxLeverage'>;
@@ -76,7 +77,12 @@ export function defaultInstrumentForPrice(
   if (price >= 500) return { qtyStep: 0.01, minOrderQty: 0.01, tickSize: 0.05, maxLeverage: 50 };
   if (price >= 10) return { qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.01, maxLeverage: 25 };
   if (price >= 1) return { qtyStep: 1, minOrderQty: 1, tickSize: 0.001, maxLeverage: 25 };
-  return { qtyStep: 10, minOrderQty: 10, tickSize: 0.0001, maxLeverage: 25 };
+  if (price >= 0.01) return { qtyStep: 10, minOrderQty: 10, tickSize: 0.0001, maxLeverage: 25 };
+  if (price >= 0.001) return { qtyStep: 100, minOrderQty: 100, tickSize: 0.00001, maxLeverage: 25 };
+  if (price >= 0.0001) {
+    return { qtyStep: 1000, minOrderQty: 1000, tickSize: 0.000001, maxLeverage: 25 };
+  }
+  return { qtyStep: 10_000, minOrderQty: 10_000, tickSize: 0.0000001, maxLeverage: 25 };
 }
 
 /**
@@ -91,7 +97,7 @@ export function computeIsolatedLongLiqPrice(
   if (!Number.isFinite(entryPrice) || entryPrice <= 0) return null;
   const lev = Math.max(1, positionLeverage);
   const liq = entryPrice * (1 - 1 / lev + mmr);
-  return Number.isFinite(liq) && liq > 0 ? Number(liq.toFixed(6)) : null;
+  return Number.isFinite(liq) && liq > 0 ? Number(liq.toPrecision(7)) : null;
 }
 
 export interface IntrabarExitInput {
@@ -335,11 +341,11 @@ export function computeCausalDonchianHigh(
   for (let i = period; i < bars.length; i += 1) {
     let maxH = -Infinity;
     for (let j = i - period; j < i; j += 1) {
-      if (Number.isFinite(bars[j].high) && bars[j].high > maxH) {
+      if (Number.isFinite(bars[j].high) && bars[j].high > 0 && bars[j].high > maxH) {
         maxH = bars[j].high;
       }
     }
-    if (Number.isFinite(maxH)) {
+    if (Number.isFinite(maxH) && maxH > 0) {
       out[i] = maxH;
     }
   }
@@ -355,7 +361,7 @@ function median(values: number[]): number {
 
 /**
  * Computes `qv_med20` on 4H bars:
- * 1) 24h rolling quote volume = sum of 6 consecutive 4H bars ending at j
+ * 1) 24h rolling quote volume = sum of 6 consecutive 4H bars ending at j (excluding zero-padded bars)
  * 2) 20-day (= 120 4H bars) rolling median of 24h quote volume, shifted by 1 bar
  *    so at bar `i`, only bars up to `i - 1` contribute (strictly causal).
  */
@@ -363,16 +369,22 @@ export function computeCausalQvMed20_4h(bars: readonly UtaBar[]): Array<number |
   const n = bars.length;
   const qv24h: Array<number | null> = new Array(n).fill(null);
   let rolling6 = 0;
+  let valid6 = 0;
   for (let i = 0; i < n; i += 1) {
-    const qv = Number.isFinite(bars[i].quoteVolume) ? Math.max(0, bars[i].quoteVolume) : 0;
-    rolling6 += qv;
-    if (i >= 6) {
-      const drop = Number.isFinite(bars[i - 6].quoteVolume)
-        ? Math.max(0, bars[i - 6].quoteVolume)
-        : 0;
-      rolling6 -= drop;
+    const rawQv = bars[i].quoteVolume;
+    const isPos = Number.isFinite(rawQv) && rawQv > 0;
+    if (isPos) {
+      rolling6 += rawQv;
+      valid6 += 1;
     }
-    if (i >= 5) {
+    if (i >= 6) {
+      const dropQv = bars[i - 6].quoteVolume;
+      if (Number.isFinite(dropQv) && dropQv > 0) {
+        rolling6 -= dropQv;
+        valid6 -= 1;
+      }
+    }
+    if (i >= 5 && valid6 === 6 && rolling6 > 0) {
       qv24h[i] = rolling6;
     }
   }
@@ -386,7 +398,7 @@ export function computeCausalQvMed20_4h(bars: readonly UtaBar[]): Array<number |
     const sample: number[] = [];
     for (let j = start; j <= end; j += 1) {
       const v = qv24h[j];
-      if (v !== null && Number.isFinite(v)) {
+      if (v !== null && Number.isFinite(v) && v > 0) {
         sample.push(v);
       }
     }
@@ -399,6 +411,7 @@ export function computeCausalQvMed20_4h(bars: readonly UtaBar[]): Array<number |
 
 /**
  * Computes 7-day rolling median daily quote volume shifted by 1 bar (strictly causal).
+ * Excludes zero-padded bars (quoteVolume <= 0).
  */
 export function computeCausalQvMed7_1d(bars: readonly UtaBar[]): Array<number | null> {
   const n = bars.length;
@@ -406,8 +419,8 @@ export function computeCausalQvMed7_1d(bars: readonly UtaBar[]): Array<number | 
   for (let i = 7; i < n; i += 1) {
     const sample: number[] = [];
     for (let j = i - 7; j < i; j += 1) {
-      if (Number.isFinite(bars[j].quoteVolume)) {
-        sample.push(Math.max(0, bars[j].quoteVolume));
+      if (Number.isFinite(bars[j].quoteVolume) && bars[j].quoteVolume > 0) {
+        sample.push(bars[j].quoteVolume);
       }
     }
     if (sample.length === 7) {
@@ -508,7 +521,11 @@ export function computePyramidUnitSize(input: PyramidUnitSizingInput): PyramidUn
     input.isolatedMarginCapPct !== undefined &&
     input.isolatedMarginCapPct > 0
   ) {
-    const maxIsoMargin = input.sleeveEquityUsdt * (input.isolatedMarginCapPct / 100);
+    const maxIsoMargin = Math.max(
+      0,
+      input.sleeveEquityUsdt * (input.isolatedMarginCapPct / 100) -
+        Math.max(0, input.existingSlotMarginUsdt ?? 0)
+    );
     const maxIsoNotional = maxIsoMargin * maxAllowedLev;
     if (desiredNotional > maxIsoNotional) {
       desiredNotional = maxIsoNotional;
@@ -573,25 +590,44 @@ export function shouldTriggerPyramidAdd(params: {
  */
 export function resolveIntrabarExitStopFirst(input: IntrabarExitInput): IntrabarExitResult {
   const { side, barOpen, barHigh, barLow, stopLoss, takeProfit, isolatedLiqPrice } = input;
+  const hasLiq =
+    isolatedLiqPrice !== null && isolatedLiqPrice !== undefined && Number.isFinite(isolatedLiqPrice);
+  const hasSl = stopLoss !== null && Number.isFinite(stopLoss);
 
   if (side === 'LONG') {
-    // 1. Check isolated liquidation gap/hit first if worse than or equal to open
-    if (isolatedLiqPrice !== null && isolatedLiqPrice !== undefined && barOpen <= isolatedLiqPrice) {
+    // 1. Gap-through open: compare ISO_LIQ vs STOP_LOSS strictly by whichever triggers first
+    //    along the downward price path (higher trigger price wins; tie -> ISO_LIQ).
+    const liqGap = hasLiq && barOpen <= isolatedLiqPrice!;
+    const slGap = hasSl && barOpen <= stopLoss!;
+    if (liqGap && slGap) {
+      return isolatedLiqPrice! >= stopLoss!
+        ? { triggered: true, exitReason: 'ISO_LIQ', fillPrice: barOpen }
+        : { triggered: true, exitReason: 'STOP_LOSS', fillPrice: barOpen };
+    }
+    if (liqGap) {
       return { triggered: true, exitReason: 'ISO_LIQ', fillPrice: barOpen };
     }
-    // 2. Stop-loss gap-through open
-    if (stopLoss !== null && barOpen <= stopLoss) {
+    if (slGap) {
       return { triggered: true, exitReason: 'STOP_LOSS', fillPrice: barOpen };
     }
-    // 3. Stop-loss intrabar hit (strictly before TP on ambiguous bar)
-    if (stopLoss !== null && barLow <= stopLoss) {
-      return { triggered: true, exitReason: 'STOP_LOSS', fillPrice: stopLoss };
+
+    // 2. Intrabar hit: strictly compare ISO_LIQ vs STOP_LOSS along downward bar path
+    //    (higher price triggers first; tie -> ISO_LIQ) before TP.
+    const liqHit = hasLiq && barLow <= isolatedLiqPrice!;
+    const slHit = hasSl && barLow <= stopLoss!;
+    if (liqHit && slHit) {
+      return isolatedLiqPrice! >= stopLoss!
+        ? { triggered: true, exitReason: 'ISO_LIQ', fillPrice: isolatedLiqPrice! }
+        : { triggered: true, exitReason: 'STOP_LOSS', fillPrice: stopLoss! };
     }
-    // 4. Isolated liquidation intrabar hit (when SL absent or below liq)
-    if (isolatedLiqPrice !== null && isolatedLiqPrice !== undefined && barLow <= isolatedLiqPrice) {
-      return { triggered: true, exitReason: 'ISO_LIQ', fillPrice: isolatedLiqPrice };
+    if (liqHit) {
+      return { triggered: true, exitReason: 'ISO_LIQ', fillPrice: isolatedLiqPrice! };
     }
-    // 5. Take-profit gap or intrabar hit
+    if (slHit) {
+      return { triggered: true, exitReason: 'STOP_LOSS', fillPrice: stopLoss! };
+    }
+
+    // 3. Take-profit gap or intrabar hit
     if (takeProfit !== null && barOpen >= takeProfit) {
       return { triggered: true, exitReason: 'TAKE_PROFIT', fillPrice: barOpen };
     }
@@ -601,19 +637,35 @@ export function resolveIntrabarExitStopFirst(input: IntrabarExitInput): Intrabar
     return { triggered: false, exitReason: null, fillPrice: null };
   }
 
-  // SHORT side
-  if (isolatedLiqPrice !== null && isolatedLiqPrice !== undefined && barOpen >= isolatedLiqPrice) {
+  // SHORT side (adverse price moves upward from barOpen to barHigh: lower trigger price wins; tie -> ISO_LIQ)
+  const liqGap = hasLiq && barOpen >= isolatedLiqPrice!;
+  const slGap = hasSl && barOpen >= stopLoss!;
+  if (liqGap && slGap) {
+    return isolatedLiqPrice! <= stopLoss!
+      ? { triggered: true, exitReason: 'ISO_LIQ', fillPrice: barOpen }
+      : { triggered: true, exitReason: 'STOP_LOSS', fillPrice: barOpen };
+  }
+  if (liqGap) {
     return { triggered: true, exitReason: 'ISO_LIQ', fillPrice: barOpen };
   }
-  if (stopLoss !== null && barOpen >= stopLoss) {
+  if (slGap) {
     return { triggered: true, exitReason: 'STOP_LOSS', fillPrice: barOpen };
   }
-  if (stopLoss !== null && barHigh >= stopLoss) {
-    return { triggered: true, exitReason: 'STOP_LOSS', fillPrice: stopLoss };
+
+  const liqHit = hasLiq && barHigh >= isolatedLiqPrice!;
+  const slHit = hasSl && barHigh >= stopLoss!;
+  if (liqHit && slHit) {
+    return isolatedLiqPrice! <= stopLoss!
+      ? { triggered: true, exitReason: 'ISO_LIQ', fillPrice: isolatedLiqPrice! }
+      : { triggered: true, exitReason: 'STOP_LOSS', fillPrice: stopLoss! };
   }
-  if (isolatedLiqPrice !== null && isolatedLiqPrice !== undefined && barHigh >= isolatedLiqPrice) {
-    return { triggered: true, exitReason: 'ISO_LIQ', fillPrice: isolatedLiqPrice };
+  if (liqHit) {
+    return { triggered: true, exitReason: 'ISO_LIQ', fillPrice: isolatedLiqPrice! };
   }
+  if (slHit) {
+    return { triggered: true, exitReason: 'STOP_LOSS', fillPrice: stopLoss! };
+  }
+
   if (takeProfit !== null && barOpen <= takeProfit) {
     return { triggered: true, exitReason: 'TAKE_PROFIT', fillPrice: barOpen };
   }
@@ -1159,7 +1211,9 @@ export function evaluateXs14dRebalance(params: {
   const longNotionalPerSlot =
     longPicks.length > 0 ? (sleeveNotionalUsdt * config.longLegShare) / longPicks.length : 0;
   const shortNotionalPerSlot =
-    shortPicks.length > 0 ? (sleeveNotionalUsdt * config.shortLegShare) / shortPicks.length : 0;
+    shortPicks.length > 0 && config.shortBottomN > 0
+      ? (sleeveNotionalUsdt * config.shortLegShare) / config.shortBottomN
+      : 0;
 
   let shortCapTriggers = 0;
   const shorts = shortPicks.map((p) => {
@@ -1254,7 +1308,7 @@ export function buildUtaSafetyWarnings(spec: UtaPortfolioSpec): Array<{
     warnings.push({
       severity: 'WARNING',
       title: 'Trend_L Local Leverage & Probe MMR Buffer',
-      message: `Trend_L uses local 28x/22x isolated leverage (12% cap, mmr=0.005) with ${spec.sleeves.TREND_L.probeMmrBufferMult.toFixed(1)}x SL probe MMR safety buffer on u1..u3.`,
+      message: `Trend_L uses local ${spec.sleeves.TREND_L.leverageTierPrimary}x/${spec.sleeves.TREND_L.leverageTierSecondary}x isolated leverage (${spec.sleeves.TREND_L.isolatedMarginCapPct}% cap, mmr=${spec.sleeves.TREND_L.mmr}) with ${spec.sleeves.TREND_L.probeMmrBufferMult.toFixed(1)}x SL probe MMR safety buffer on u1..u3.`,
     });
   }
 

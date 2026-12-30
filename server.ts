@@ -33,6 +33,8 @@ async function startServer(): Promise<void> {
   let wsServer!: WebSocketServer;
   const clientScope = new Map<WebSocket, string>();
   let lastTickerBroadcastAt = 0;
+  let shuttingDown = false;
+  let dbClosed = false;
 
   const getEffectiveScope = (socket: WebSocket): string => {
     const scope = clientScope.get(socket) ?? CONSOLIDATED_ACCOUNT_ID;
@@ -141,20 +143,33 @@ async function startServer(): Promise<void> {
     publicBybitClient,
     {
       onPriceTick: (symbol, price) => {
-        if (!accountManager) return;
-        void accountManager.onPriceTick(symbol, price).then((closedAny) => {
-          if (closedAny) {
-            broadcastFullState();
-            return;
-          }
-          const now = Date.now();
-          if (now - lastTickerBroadcastAt >= 1200) {
-            lastTickerBroadcastAt = now;
-            broadcastTickerUpdate();
-          }
-        });
+        if (shuttingDown || !accountManager) return;
+        void accountManager
+          .onPriceTick(symbol, price)
+          .then((closedAny) => {
+            if (shuttingDown) return;
+            if (closedAny) {
+              broadcastFullState();
+              return;
+            }
+            const now = Date.now();
+            if (now - lastTickerBroadcastAt >= 1200) {
+              lastTickerBroadcastAt = now;
+              broadcastTickerUpdate();
+            }
+          })
+          .catch((err) => {
+            accountManager?.logToDefault(
+              'ERROR',
+              'TickLoop',
+              `Unhandled error during price tick (${symbol} @ ${price}): ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          });
       },
       onCandleClosed: (candle) => {
+        if (shuttingDown) return;
         accountManager?.onCandleClosed(candle);
       },
       onLog: (level, component, message) => {
@@ -346,18 +361,38 @@ async function startServer(): Promise<void> {
     );
   });
 
+  const closeDbOnce = (): void => {
+    if (dbClosed) return;
+    dbClosed = true;
+    try {
+      db.close();
+    } catch {
+      // Ignore already-closed SQLite handle
+    }
+  };
+
   const gracefulShutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     accountManager.logToDefault('INFO', 'Server', `Received ${signal}, shutting down gracefully...`);
     utaPortfolioService.shutdown();
     accountManager.shutdown();
     marketData.shutdown();
+    for (const client of wsServer.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore WS client close errors
+      }
+    }
     wsServer.close();
     server.close(() => {
-      db.close();
+      closeDbOnce();
       process.exit(0);
     });
+    server.closeAllConnections?.();
     setTimeout(() => {
-      db.close();
+      closeDbOnce();
       process.exit(0);
     }, 5000).unref();
   };

@@ -29,6 +29,7 @@ export interface MutationResult<T = unknown> {
 export function useTradingSocket() {
   const [selectedAccountId, setSelectedAccountId] = useState<string>('ALL');
   const selectedAccountRef = useRef<string>('ALL');
+  const fetchSeqRef = useRef<number>(0);
   const wsRef = useRef<WebSocket | null>(null);
 
   const [state, setState] = useState<DashboardState | null>(null);
@@ -66,13 +67,16 @@ export function useTradingSocket() {
 
   const fetchState = useCallback(async (overrideAccountId?: string) => {
     const scope = overrideAccountId ?? selectedAccountRef.current;
+    const seq = ++fetchSeqRef.current;
     try {
       setError(null);
       const res = await fetch(`/api/state?accountId=${encodeURIComponent(scope)}`);
+      if (seq !== fetchSeqRef.current) return;
       if (!res.ok) {
         throw new Error(`Server returned HTTP ${res.status}`);
       }
       const data = (await res.json()) as DashboardState;
+      if (seq !== fetchSeqRef.current) return;
       setState(data);
       if (data.selectedAccountId !== selectedAccountRef.current) {
         selectedAccountRef.current = data.selectedAccountId;
@@ -80,6 +84,7 @@ export function useTradingSocket() {
       }
       setLoading(false);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to reach trading bot backend');
       setLoading(false);
     }
@@ -129,18 +134,12 @@ export function useTradingSocket() {
         try {
           const msg = JSON.parse(String(event.data)) as WsBroadcastMessage;
           if (msg.type === 'state:snapshot') {
-            if (
-              msg.payload.selectedAccountId === selectedAccountRef.current ||
-              msg.payload.selectedAccountId === 'ALL'
-            ) {
-              setState(msg.payload);
-              if (msg.payload.selectedAccountId !== selectedAccountRef.current) {
-                selectedAccountRef.current = msg.payload.selectedAccountId;
-                setSelectedAccountId(msg.payload.selectedAccountId);
-              }
-              setLoading(false);
-              setError(null);
+            if (msg.payload.selectedAccountId !== selectedAccountRef.current) {
+              return;
             }
+            setState(msg.payload);
+            setLoading(false);
+            setError(null);
           } else if (msg.type === 'ticker:update') {
             if (msg.payload.selectedAccountId !== selectedAccountRef.current) {
               return;

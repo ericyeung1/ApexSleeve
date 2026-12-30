@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Radar, RefreshCw } from 'lucide-react';
 import type {
+  AuthStatus,
   StrategyActionHistoryResponse,
   StrategyActionRecord,
 } from '../../shared/schemas/trading';
@@ -22,6 +23,10 @@ interface OverviewStrategyActivityPanelProps {
   targetAccountId: string;
   isConsolidated: boolean;
   latestStrategyAction: StrategyActionRecord | null;
+  authStatus?: AuthStatus;
+  onAuthorizedGet?: <T = unknown>(
+    url: string
+  ) => Promise<{ ok: boolean; error?: string; needsAuth?: boolean; data?: T }>;
   onTriggerScanSnapshot?: (
     accountId?: string
   ) => Promise<{ ok: boolean; error?: string; data?: { ok: boolean; action: StrategyActionRecord } }>;
@@ -136,6 +141,8 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
   targetAccountId,
   isConsolidated,
   latestStrategyAction,
+  authStatus,
+  onAuthorizedGet,
   onTriggerScanSnapshot,
   onOpenFullHistory,
 }) => {
@@ -149,6 +156,8 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
 
+  const canFetchProtectedUta = !(authStatus?.configured && !authStatus.authenticated);
+
   const fetchActivity = useCallback(async () => {
     setError(null);
     const singleParams = new URLSearchParams();
@@ -156,34 +165,74 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
     singleParams.set('limit', '40');
 
     try {
-      const [singleRes, utaActionsRes, utaStateRes] = await Promise.all([
-        fetch(`/api/strategy-actions?${singleParams.toString()}`),
-        fetch('/api/uta-portfolio/actions?limit=40'),
-        fetch('/api/uta-portfolio/state'),
-      ]);
+      const singlePromise = fetch(`/api/strategy-actions?${singleParams.toString()}`);
 
-      if (!singleRes.ok && !utaActionsRes.ok) {
-        throw new Error(`Unable to load activity feed (${singleRes.status})`);
-      }
+      let utaActionsData: UtaActionHistoryResponse | null = null;
+      let utaStateData: UtaPortfolioStateResponse | null = null;
+      let utaOk = false;
 
-      if (singleRes.ok) {
+      if (canFetchProtectedUta) {
+        if (onAuthorizedGet) {
+          const [singleRes, actionsRes, stateRes] = await Promise.all([
+            singlePromise,
+            onAuthorizedGet<UtaActionHistoryResponse>('/api/uta-portfolio/actions?limit=40'),
+            onAuthorizedGet<UtaPortfolioStateResponse>('/api/uta-portfolio/state'),
+          ]);
+          if (actionsRes.ok && actionsRes.data) {
+            utaActionsData = actionsRes.data;
+            utaOk = true;
+          }
+          if (stateRes.ok && stateRes.data) {
+            utaStateData = stateRes.data;
+          }
+          if (!singleRes.ok && !utaOk) {
+            throw new Error(`Unable to load activity feed (${singleRes.status})`);
+          }
+          if (singleRes.ok) {
+            const json = (await singleRes.json()) as StrategyActionHistoryResponse;
+            setSingleActions(json.actions ?? []);
+          }
+        } else {
+          const [singleRes, utaActionsRes, utaStateRes] = await Promise.all([
+            singlePromise,
+            fetch('/api/uta-portfolio/actions?limit=40'),
+            fetch('/api/uta-portfolio/state'),
+          ]);
+          if (!singleRes.ok && !utaActionsRes.ok) {
+            throw new Error(`Unable to load activity feed (${singleRes.status})`);
+          }
+          if (singleRes.ok) {
+            const json = (await singleRes.json()) as StrategyActionHistoryResponse;
+            setSingleActions(json.actions ?? []);
+          }
+          if (utaActionsRes.ok) {
+            utaActionsData = (await utaActionsRes.json()) as UtaActionHistoryResponse;
+          }
+          if (utaStateRes.ok) {
+            utaStateData = (await utaStateRes.json()) as UtaPortfolioStateResponse;
+          }
+        }
+      } else {
+        const singleRes = await singlePromise;
+        if (!singleRes.ok) {
+          throw new Error(`Unable to load activity feed (${singleRes.status})`);
+        }
         const json = (await singleRes.json()) as StrategyActionHistoryResponse;
         setSingleActions(json.actions ?? []);
       }
-      if (utaActionsRes.ok) {
-        const json = (await utaActionsRes.json()) as UtaActionHistoryResponse;
-        setUtaActions(json.actions ?? []);
+
+      if (utaActionsData) {
+        setUtaActions(utaActionsData.actions ?? []);
       }
-      if (utaStateRes.ok) {
-        const json = (await utaStateRes.json()) as UtaPortfolioStateResponse;
-        setUtaState(json);
+      if (utaStateData) {
+        setUtaState(utaStateData);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to fetch recent strategy activity');
     } finally {
       setLoading(false);
     }
-  }, [selectedAccountId]);
+  }, [selectedAccountId, canFetchProtectedUta, onAuthorizedGet]);
 
   useEffect(() => {
     setLoading(true);

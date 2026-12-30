@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { StrategySpec } from '../../../shared/schemas/strategySpec';
 import {
+  MAX_TRADING_SYMBOLS_PER_ACCOUNT,
   SymbolSchema,
   type AccountProvisionResult,
   type AccountProvisionStep,
@@ -179,6 +180,7 @@ export class PortfolioService {
   private dynamicCandidateIntervalMap = new Map<TradingSymbol, number>();
   private lastDynamicBatchCloseTime: number = 0;
   private lastDailyDigestDateUtc: string = '';
+  private fallbackActionId: number = 0;
 
   private accountName: string;
   private onModeSwitched?: (targetMode: TradingMode) => Promise<void>;
@@ -951,7 +953,7 @@ export class PortfolioService {
           ? Array.from(new Set(input.symbolsScanned)).slice(0, 200)
           : Array.from(new Set(scannedCoins.map((c) => c.symbol))).slice(0, 200);
       return {
-        id: -1,
+        id: --this.fallbackActionId,
         accountId: this.initialEnv.accountId ?? 'default',
         accountName: this.accountName,
         timestamp: input.timestamp ?? now,
@@ -1928,20 +1930,23 @@ export class PortfolioService {
             spec.spotCollateralOverlay.rebalanceFreq
           )
         ) {
-          this.lastSpotRebalanceAt = candle.closeTime;
-          this.executionService.recordSpotRebalanceTimestamp(
-            candle.closeTime,
-            spec.spotCollateralOverlay
-          );
-          void this.executionService
-            .rebalanceSpotCollateral(spec.spotCollateralOverlay, candle.close)
-            .catch((err) => {
-              this.log(
-                'WARN',
-                'SpotCollateral',
-                `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
-              );
-            });
+          try {
+            await this.executionService.rebalanceSpotCollateral(
+              spec.spotCollateralOverlay,
+              candle.close
+            );
+            this.lastSpotRebalanceAt = candle.closeTime;
+            this.executionService.recordSpotRebalanceTimestamp(
+              candle.closeTime,
+              spec.spotCollateralOverlay
+            );
+          } catch (err) {
+            this.log(
+              'WARN',
+              'SpotCollateral',
+              `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
+            );
+          }
         }
         this.checkAndUpdateDrawdownBreaker();
         this.recordEquitySnapshot();
@@ -2315,21 +2320,28 @@ export class PortfolioService {
       if (
         spec.spotCollateralOverlay?.enabled &&
         isSpotRebalanceDue(
-          this.lastSpotRebalanceAt ?? 0,
+          this.lastSpotRebalanceAt || this.executionService.getPersistedLastSpotRebalanceAt(),
           candle.closeTime,
           spec.spotCollateralOverlay.rebalanceFreq
         )
       ) {
-        this.lastSpotRebalanceAt = candle.closeTime;
-        void this.executionService
-          .rebalanceSpotCollateral(spec.spotCollateralOverlay, candle.close)
-          .catch((err) => {
-            this.log(
-              'WARN',
-              'SpotCollateral',
-              `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
-            );
-          });
+        try {
+          await this.executionService.rebalanceSpotCollateral(
+            spec.spotCollateralOverlay,
+            candle.close
+          );
+          this.lastSpotRebalanceAt = candle.closeTime;
+          this.executionService.recordSpotRebalanceTimestamp(
+            candle.closeTime,
+            spec.spotCollateralOverlay
+          );
+        } catch (err) {
+          this.log(
+            'WARN',
+            'SpotCollateral',
+            `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
+          );
+        }
       }
     }
 
@@ -2425,8 +2437,10 @@ export class PortfolioService {
       for (const s of patch.tradingSymbols) {
         if (!deduped.includes(s)) deduped.push(s);
       }
-      if (deduped.length < 1 || deduped.length > 200) {
-        throw new Error('Select between 1 and 200 trading pairs per account');
+      if (deduped.length < 1 || deduped.length > MAX_TRADING_SYMBOLS_PER_ACCOUNT) {
+        throw new Error(
+          `Select between 1 and ${MAX_TRADING_SYMBOLS_PER_ACCOUNT} trading pairs per account`
+        );
       }
       const openPositions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
       const blockedRemovals = openPositions

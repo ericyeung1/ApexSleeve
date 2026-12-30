@@ -72,6 +72,7 @@ import {
   formatPortfolioRefreshSummaryMessage,
   mergeConsolidatedWalletCoins,
 } from './portfolioSyncMath';
+import { isAccountBoundToUta } from '../uta-portfolio/utaPortfolioService';
 
 export const CONSOLIDATED_ACCOUNT_ID = 'ALL';
 
@@ -177,6 +178,11 @@ export class AccountManager {
       accountId && accountId !== CONSOLIDATED_ACCOUNT_ID && this.runtimes.has(accountId)
         ? accountId
         : this.getDefaultAccountId();
+    if (isAccountBoundToUta(targetId)) {
+      throw new Error(
+        `Account "${targetId}" is already bound to the isolated UTA 7-Engine Portfolio (linkedApexAccountId). Unbind it or select a separate account before activating "${stored.spec.name}".`
+      );
+    }
     const runtime = this.getRuntime(targetId);
 
     const { notices } = runtime.portfolioService.activateCustomStrategy(stored.spec);
@@ -441,10 +447,21 @@ export class AccountManager {
     bybitClient.setPrivateListeners({
       onPrivateOrder: (ev) => executionService.handlePrivateOrder(ev),
       onPrivateExecution: (ev) => {
-        void executionService.handlePrivateExecution(ev).then(() => {
-          portfolioService.checkAndUpdateDrawdownBreaker();
-          portfolioService.recordEquitySnapshot();
-        });
+        void executionService
+          .handlePrivateExecution(ev)
+          .then(() => {
+            portfolioService.checkAndUpdateDrawdownBreaker();
+            portfolioService.recordEquitySnapshot();
+          })
+          .catch((err) => {
+            portfolioService.log(
+              'ERROR',
+              'PrivateWS',
+              `Failed to handle private execution (${ev.symbol} ${ev.execId || 'no-exec-id'}): ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          });
       },
       onPrivatePosition: (pos) => executionService.handlePrivatePosition(pos),
       onPrivateWallet: (wallet) => executionService.handlePrivateWallet(wallet),
@@ -454,10 +471,21 @@ export class AccountManager {
           'Reconcile',
           `Private WS reconnected for ${row.name}; running full exchange state reconciliation`
         );
-        void executionService.reconcileWithExchange().then(() => {
-          portfolioService.recordEquitySnapshot();
-          this.hooks.onStateChanged(row.id);
-        });
+        void executionService
+          .reconcileWithExchange()
+          .then(() => {
+            portfolioService.recordEquitySnapshot();
+            this.hooks.onStateChanged(row.id);
+          })
+          .catch((err) => {
+            portfolioService.log(
+              'ERROR',
+              'Reconcile',
+              `Private WS reconnect reconciliation failed for ${row.name}: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          });
       },
     });
 
@@ -528,45 +556,61 @@ export class AccountManager {
     const nowMs = Date.now();
     const tickers = this.marketData.getTickers();
     for (const rt of this.runtimes.values()) {
-      const closed = await rt.executionService.evaluateLiveStops(symbol, price);
-      rt.portfolioService.checkAndUpdateDrawdownBreaker();
-      if (closed) {
-        rt.portfolioService.recordEquitySnapshot();
-        closedAny = true;
-      }
+      try {
+        const closed = await rt.executionService.evaluateLiveStops(symbol, price);
+        rt.portfolioService.checkAndUpdateDrawdownBreaker();
+        if (closed) {
+          rt.portfolioService.recordEquitySnapshot();
+          closedAny = true;
+        }
 
-      const lastEval = this.lastAlertEvalAt.get(rt.record.id) ?? 0;
-      if (nowMs - lastEval >= 2000) {
-        this.lastAlertEvalAt.set(rt.record.id, nowMs);
-        const rules = this.alertRuleRepo.listRules(rt.record.id);
-        if (rules.length > 0) {
-          const dayStart = rt.portfolioService.getDayStartEquity();
-          const currentEq = rt.portfolioService.getTotalEquity();
-          const currentDdPct =
-            dayStart > 0 ? Math.max(0, Number((((dayStart - currentEq) / dayStart) * 100).toFixed(2))) : 0;
-          const events = evaluateAlertRules({
-            rules,
-            tickers,
-            currentDrawdownPct: currentDdPct,
-            nowMs,
-          });
-          for (const ev of events) {
-            this.alertRuleRepo.markTriggered(ev.rule.id, nowMs);
-            rt.portfolioService.log('RISK', 'AlertRule', `[${rt.record.name}] ${ev.message}`, {
-              ruleId: ev.rule.id,
-              ruleType: ev.rule.ruleType,
-              symbol: ev.rule.symbol,
-              threshold: ev.rule.threshold,
-              observedValue: ev.observedValue,
+        const lastEval = this.lastAlertEvalAt.get(rt.record.id) ?? 0;
+        if (nowMs - lastEval >= 2000) {
+          this.lastAlertEvalAt.set(rt.record.id, nowMs);
+          const rules = this.alertRuleRepo.listRules(rt.record.id);
+          if (rules.length > 0) {
+            const dayStart = rt.portfolioService.getDayStartEquity();
+            const currentEq = rt.portfolioService.getTotalEquity();
+            const currentDdPct =
+              dayStart > 0 ? Math.max(0, Number((((dayStart - currentEq) / dayStart) * 100).toFixed(2))) : 0;
+            const events = evaluateAlertRules({
+              rules,
+              tickers,
+              currentDrawdownPct: currentDdPct,
+              nowMs,
             });
-            void rt.alertService.sendAlert(
-              'RISK',
-              `[${rt.record.name}] ${ev.title}`,
-              ev.message
-            );
-            closedAny = true;
+            for (const ev of events) {
+              this.alertRuleRepo.markTriggered(ev.rule.id, nowMs);
+              rt.portfolioService.log('RISK', 'AlertRule', `[${rt.record.name}] ${ev.message}`, {
+                ruleId: ev.rule.id,
+                ruleType: ev.rule.ruleType,
+                symbol: ev.rule.symbol,
+                threshold: ev.rule.threshold,
+                observedValue: ev.observedValue,
+              });
+              void rt.alertService
+                .sendAlert('RISK', `[${rt.record.name}] ${ev.title}`, ev.message)
+                .catch((err) => {
+                  rt.portfolioService.log(
+                    'WARN',
+                    'AlertRule',
+                    `Failed to dispatch alert rule notification: ${
+                      err instanceof Error ? err.message : String(err)
+                    }`
+                  );
+                });
+              closedAny = true;
+            }
           }
         }
+      } catch (err) {
+        rt.portfolioService.log(
+          'ERROR',
+          'TickLoop',
+          `Price tick handling failed for ${rt.record.name} (${symbol} @ ${price}): ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
       }
     }
     return closedAny;
@@ -574,7 +618,15 @@ export class AccountManager {
 
   public onCandleClosed(candle: Candle): void {
     for (const rt of this.runtimes.values()) {
-      void rt.portfolioService.onConfirmedClosedCandle(candle);
+      void rt.portfolioService.onConfirmedClosedCandle(candle).catch((err) => {
+        rt.portfolioService.log(
+          'ERROR',
+          'CandleLoop',
+          `Confirmed candle evaluation failed for ${rt.record.name} (${candle.symbol} ${candle.timeframe}): ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      });
     }
   }
 

@@ -84,7 +84,12 @@ export const TrendLSleeveConfigSchema = UtaSleeveBaseSchema.extend({
   superTrendMultiplier: z.number().positive().default(3.4),
   exitPremAvg6Min: z.number().default(0.0012), // +12 bps
   exitCoinEmaPeriod: z.number().int().min(5).max(100).default(20),
-}).strict();
+})
+  .strict()
+  .refine((v) => v.slMinPct <= v.slMaxPct, {
+    message: 'slMinPct must be <= slMaxPct',
+    path: ['slMinPct'],
+  });
 export type TrendLSleeveConfig = z.infer<typeof TrendLSleeveConfigSchema>;
 
 export const FlshR2SleeveConfigSchema = UtaSleeveBaseSchema.extend({
@@ -110,7 +115,12 @@ export const FlshR2SleeveConfigSchema = UtaSleeveBaseSchema.extend({
   superTrendAtrPeriod: z.number().int().min(5).max(100).default(20),
   superTrendMultiplier: z.number().positive().default(3.4),
   exitPremAvg6Min: z.number().default(0.001), // +0.10%
-}).strict();
+})
+  .strict()
+  .refine((v) => v.slMinPct <= v.slMaxPct, {
+    message: 'slMinPct must be <= slMaxPct',
+    path: ['slMinPct'],
+  });
 export type FlshR2SleeveConfig = z.infer<typeof FlshR2SleeveConfigSchema>;
 
 export const FlshZ25SleeveConfigSchema = UtaSleeveBaseSchema.extend({
@@ -138,7 +148,12 @@ export const FlshZ25SleeveConfigSchema = UtaSleeveBaseSchema.extend({
   superTrendMultiplier: z.number().positive().default(3.4),
   exitPremZ540Min: z.number().default(2.0),
   exitCoinEmaPeriod: z.number().int().min(5).max(100).default(20),
-}).strict();
+})
+  .strict()
+  .refine((v) => v.slMinPct <= v.slMaxPct, {
+    message: 'slMinPct must be <= slMaxPct',
+    path: ['slMinPct'],
+  });
 export type FlshZ25SleeveConfig = z.infer<typeof FlshZ25SleeveConfigSchema>;
 
 export const IdlsV3SleeveConfigSchema = UtaSleeveBaseSchema.extend({
@@ -270,7 +285,20 @@ export const UtaPortfolioSpecSchema = z
       .strict(),
     benchmark: UtaBenchmarkMetadataSchema,
   })
-  .strict();
+  .strict()
+  .refine(
+    (spec) => {
+      const enabledSum = Object.values(spec.sleeves).reduce(
+        (acc, sleeve) => acc + (sleeve.enabled ? sleeve.weight : 0),
+        0
+      );
+      return enabledSum <= 10.0 + 1e-9;
+    },
+    {
+      message: 'Sum of enabled sleeve weights must not exceed 10.0',
+      path: ['sleeves'],
+    }
+  );
 export type UtaPortfolioSpec = z.infer<typeof UtaPortfolioSpecSchema>;
 
 export const UpdateUtaConfigPatchSchema = z
@@ -281,11 +309,27 @@ export const UpdateUtaConfigPatchSchema = z
     usdtBorrowAprPct: z.number().min(0).max(100).optional(),
     probeMmrBufferMult: z.number().min(1.0).max(5.0).optional(),
     altcoinShortCapacityCap: UtaAltcoinShortCapConfigSchema.partial().optional(),
-    sleeveToggles: z.record(UtaSleeveIdSchema, z.boolean()).optional(),
-    sleeveWeights: z.record(UtaSleeveIdSchema, z.number().min(0).max(3.0)).optional(),
+    sleeveToggles: z.partialRecord(UtaSleeveIdSchema, z.boolean()).optional(),
+    sleeveWeights: z.partialRecord(UtaSleeveIdSchema, z.number().min(0).max(3.0)).optional(),
     confirmationText: z.string().max(120).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (patch) => {
+      if (!patch.sleeveWeights) return true;
+      let enabledSum = 0;
+      for (const [id, weight] of Object.entries(patch.sleeveWeights)) {
+        if (typeof weight !== 'number') continue;
+        if (patch.sleeveToggles?.[id as UtaSleeveId] === false) continue;
+        enabledSum += weight;
+      }
+      return enabledSum <= 10.0 + 1e-9;
+    },
+    {
+      message: 'Sum of enabled sleeve weights must not exceed 10.0',
+      path: ['sleeveWeights'],
+    }
+  );
 export type UpdateUtaConfigPatch = z.infer<typeof UpdateUtaConfigPatchSchema>;
 
 export const BindUtaSubaccountInputSchema = z
@@ -298,7 +342,11 @@ export const BindUtaSubaccountInputSchema = z
     apiSecret: z.string().trim().min(6).max(200).optional(),
     recvWindow: z.number().int().min(1000).max(60000).optional().default(5000),
   })
-  .strict();
+  .strict()
+  .refine((v) => Boolean(v.apiKey) === Boolean(v.apiSecret), {
+    message: 'apiKey and apiSecret must both be provided together or both omitted',
+    path: ['apiSecret'],
+  });
 export type BindUtaSubaccountInput = z.infer<typeof BindUtaSubaccountInputSchema>;
 
 export const UtaLabRunRequestSchema = z
@@ -309,7 +357,15 @@ export const UtaLabRunRequestSchema = z
     rebalanceFeeBps: z.number().min(0).max(100).optional(),
     usdtBorrowAprPct: z.number().min(0).max(100).optional(),
     dataSourceMode: UtaLabDataSourceModeSchema.default('BYBIT_REAL'),
-    symbols: z.array(z.string().trim().min(4).max(24)).max(30).optional(),
+    symbols: z
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(/^[A-Z0-9]{2,20}USDT$/i, 'Symbol must be a valid USDT perpetual symbol')
+      )
+      .max(30)
+      .optional(),
     useLiveBybitPremFetch: z.boolean().default(false),
     seed: z.number().int().min(1).max(2_147_483_647).default(20261229),
   })
@@ -388,6 +444,7 @@ export interface UtaLabMetrics {
   shortCapTriggers: number;
   positiveYears: number;
   totalYears: number;
+  bankrupt?: boolean;
 }
 
 export interface UtaLabRunSummary {
@@ -415,6 +472,7 @@ export interface UtaLabRunDetail extends UtaLabRunSummary {
   equityCurve: UtaLabEquityPoint[];
   trades: UtaLabTradeRecord[];
   errorText: string | null;
+  specSnapshot?: UtaPortfolioSpec;
 }
 
 export interface UtaPortfolioPosition {
@@ -855,7 +913,7 @@ export function createDefaultUtaPortfolioSpec(): UtaPortfolioSpec {
       maxDrawdownPct: -48.9,
       positiveYearsLabel: '7/7 pos yrs',
       referenceBundlePath:
-        'G:\\My Drive\\project\\Backtest\\strategies\\crypto\\bybit_uta_full7\\20261229_BYBIT_UTA_FULL7_DAILY_SAVED\\',
+        'benchmarks/bybit_uta_full7/20261229_BYBIT_UTA_FULL7_DAILY_SAVED',
     },
   });
 }

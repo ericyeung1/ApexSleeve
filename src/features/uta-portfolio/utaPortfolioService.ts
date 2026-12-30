@@ -175,8 +175,36 @@ export interface UtaLiveBybitClient {
   cancelAllOrders(symbol?: TradingSymbol): Promise<void>;
   fetchOpenPositions(): Promise<BybitPositionSnapshot[]>;
   fetchWalletBalance(fallbackBtcCollateralRatio?: number): Promise<BybitWalletBalance>;
-  fetchFundingHistory(symbol: TradingSymbol, limit?: number): Promise<BybitFundingHistoryPoint[]>;
+  fetchFundingHistory(
+    symbol: TradingSymbol,
+    limit?: number,
+    startTime?: number,
+    endTime?: number
+  ): Promise<BybitFundingHistoryPoint[]>;
   disconnect(): void;
+}
+
+export class UtaProtectedAccountError extends Error {
+  public readonly statusCode = 403;
+  constructor(message: string) {
+    super(message);
+    this.name = 'UtaProtectedAccountError';
+  }
+}
+
+const activeUtaPortfolioServices = new Set<UtaPortfolioService>();
+
+/**
+ * Read-only helper for Phase 4 account isolation checks: returns true when the given
+ * accountId is currently bound as the UTA portfolio's dedicatedSubaccountId or linkedApexAccountId.
+ */
+export function isAccountBoundToUta(accountId: string): boolean {
+  const normalized = accountId.trim().toLowerCase();
+  if (!normalized) return false;
+  for (const svc of activeUtaPortfolioServices) {
+    if (svc.isAccountBoundToUta(normalized)) return true;
+  }
+  return false;
 }
 
 export interface UtaPortfolioServiceOptions {
@@ -374,6 +402,7 @@ export class UtaPortfolioService {
   private schedulerTimer: NodeJS.Timeout | null = null;
   private isSchedulerTickRunning = false;
   private readonly live4hBarCache = new Map<string, { current4hOpenMs: number; bars: UtaBar[] }>();
+  private readonly live1dBarCache = new Map<string, { current1dOpenMs: number; bars: UtaBar[] }>();
   private readonly liveWarmupWarned4hOpen = new Map<string, number>();
 
   constructor(
@@ -429,23 +458,68 @@ export class UtaPortfolioService {
           },
         }));
 
-    // Startup safety: never auto-start LIVE orders at boot without a valid bound subaccount & key.
+    activeUtaPortfolioServices.add(this);
+
+    // Startup safety: resume LIVE scheduler only when all credential, key, and protection checks pass;
+    // otherwise fail-safe reset enabled: false with a RISK log.
     const stored = this.repo.getOrCreateConfig();
-    if (
+    if (stored.spec.enabled && stored.spec.mode === 'LIVE') {
+      let liveReady =
+        this.hasValidDedicatedSubaccount(stored.spec) &&
+        Boolean(stored.credentialsEnc) &&
+        Boolean(this.encryptionKey);
+      let failReason =
+        'dedicated subaccount credentials or encryption key are unavailable';
+      if (liveReady) {
+        try {
+          this.assertSubaccountNotProtected({
+            dedicatedSubaccountId: stored.spec.subaccount.dedicatedSubaccountId,
+            bybitUid: stored.spec.subaccount.bybitUid,
+            linkedApexAccountId: stored.spec.subaccount.linkedApexAccountId,
+          });
+          this.syncSchedulerLifecycle(stored.spec);
+        } catch (err) {
+          liveReady = false;
+          failReason = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (!liveReady) {
+        this.clearSchedulerTimer();
+        this.stopLiveClient();
+        this.repo.saveConfig({ ...stored.spec, enabled: false });
+        this.repo.appendLog(
+          'RISK',
+          'StartupSafety',
+          `Disabled UTA LIVE portfolio at startup (${failReason}).`
+        );
+      }
+    } else if (
       stored.spec.mode === 'LIVE' &&
       (!this.hasValidDedicatedSubaccount(stored.spec) ||
         !stored.credentialsEnc ||
         !this.encryptionKey)
     ) {
-      this.repo.saveConfig({ ...stored.spec, mode: 'PAPER', enabled: false });
+      this.repo.saveConfig({ ...stored.spec, enabled: false });
       this.repo.appendLog(
         'RISK',
         'StartupSafety',
-        'Disabled UTA portfolio at startup because dedicated subaccount credentials or encryption key are unavailable.'
+        'Kept UTA LIVE portfolio disabled at startup because dedicated subaccount credentials or encryption key are unavailable.'
       );
     } else if (stored.spec.enabled && stored.spec.mode === 'PAPER') {
       this.syncSchedulerLifecycle(stored.spec);
     }
+  }
+
+  public isAccountBoundToUta(accountId: string): boolean {
+    const normalized = accountId.trim().toLowerCase();
+    if (!normalized) return false;
+    const stored = this.repo.getOrCreateConfig();
+    const sub = stored.spec.subaccount;
+    if (sub.dedicatedSubaccountId.trim().toLowerCase() === normalized) return true;
+    if (sub.linkedApexAccountId && sub.linkedApexAccountId.trim().toLowerCase() === normalized) {
+      return true;
+    }
+    return false;
   }
 
   private requireEncryptionKey(): Buffer {
@@ -482,7 +556,7 @@ export class UtaPortfolioService {
     const targetLinked = (input.linkedApexAccountId ?? '').trim();
 
     if (targetSubId.includes(PROTECTED_LIVE_RUN_ID.toLowerCase())) {
-      throw new Error(
+      throw new UtaProtectedAccountError(
         `Refused: subaccount identifier references protected strategy ${PROTECTED_LIVE_RUN_ID}.`
       );
     }
@@ -491,10 +565,12 @@ export class UtaPortfolioService {
       const protection = checkAccountProtectedFromUta(rt);
       if (!protection.blocked) continue;
       if (targetLinked && rt.record.id === targetLinked) {
-        throw new Error(protection.reason ?? 'Account is protected from UTA portfolio attachment.');
+        throw new UtaProtectedAccountError(
+          protection.reason ?? 'Account is protected from UTA portfolio attachment.'
+        );
       }
       if (targetSubId && rt.record.id.toLowerCase() === targetSubId) {
-        throw new Error(
+        throw new UtaProtectedAccountError(
           protection.reason ?? 'Subaccount ID collides with a protected live account.'
         );
       }
@@ -503,7 +579,7 @@ export class UtaPortfolioService {
         rt.record.bybitUid.trim() &&
         rt.record.bybitUid.trim().toLowerCase() === targetUid
       ) {
-        throw new Error(
+        throw new UtaProtectedAccountError(
           `Refused: Bybit UID "${input.bybitUid}" belongs to protected account "${rt.record.name}" running ${PROTECTED_LIVE_RUN_ID}.`
         );
       }
@@ -812,6 +888,11 @@ export class UtaPortfolioService {
       grossTargetLeverage: 0,
     };
     nextSpec.grossTargetLeverage = computeEnabledGrossTarget(nextSpec);
+    if (nextSpec.grossTargetLeverage > 10.0) {
+      throw new Error(
+        `Sum of enabled sleeve weights (${nextSpec.grossTargetLeverage.toFixed(2)}x) exceeds maximum gross target leverage of 10.00x.`
+      );
+    }
 
     this.repo.saveConfig(nextSpec);
     this.repo.appendLog(
@@ -852,7 +933,11 @@ export class UtaPortfolioService {
     return { symbolsFetched: targetSymbols.length, totalBarsCached: stats.bars };
   }
 
-  public buildClosedBarSnapshotFromMarketData(nowMs: number = Date.now()): UtaClosedBarSnapshot {
+  public buildClosedBarSnapshotFromMarketData(
+    nowMs: number = Date.now(),
+    opts?: { skipUnhydratedMarketData?: boolean }
+  ): UtaClosedBarSnapshot {
+    const skipUnhydrated = opts?.skipUnhydratedMarketData === true;
     const tickers = this.marketData.getTickers() as Record<
       string,
       { price?: number; turnover24h?: number; spreadBps?: number; fundingRate?: number }
@@ -920,7 +1005,13 @@ export class UtaPortfolioService {
       spreadBpsBySymbol[sym] = spreadBps;
       funding24hBySymbol[sym] = funding24h;
 
-      const closed4h: UtaBar[] = (this.marketData.getCandles(sym as TradingSymbol, '4H', 600) ?? [])
+      const allow4hRead =
+        !skipUnhydrated ||
+        this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '4H') === true;
+      const raw4h = allow4hRead
+        ? (this.marketData.getCandles(sym as TradingSymbol, '4H', 600) ?? [])
+        : [];
+      const closed4h: UtaBar[] = raw4h
         .filter((c) => c.openTime < current4hOpen && c.close > 0 && c.open > 0)
         .sort((a, b) => a.openTime - b.openTime)
         .map((c) => ({
@@ -936,7 +1027,13 @@ export class UtaPortfolioService {
           spreadBps,
         }));
 
-      const closed1d: UtaBar[] = (this.marketData.getCandles(sym as TradingSymbol, '1D', 90) ?? [])
+      const allow1dRead =
+        !skipUnhydrated ||
+        this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '1D') === true;
+      const raw1d = allow1dRead
+        ? (this.marketData.getCandles(sym as TradingSymbol, '1D', 90) ?? [])
+        : [];
+      const closed1d: UtaBar[] = raw1d
         .filter((c) => c.openTime < current1dOpen && c.close > 0 && c.open > 0)
         .sort((a, b) => a.openTime - b.openTime)
         .map((c, idx, arr) => ({
@@ -975,29 +1072,53 @@ export class UtaPortfolioService {
   /**
    * LIVE-safe closed-bar snapshot loader.
    * Refuses to rely on MarketDataService's synthetic fallback candles in LIVE mode:
-   * fetches verified closed Bybit 4H bars (>= 600 depth for FLSH_Z25 540-bar z-score)
-   * at most once per (symbol, 4H UTC window) and caches non-empty verified bars in memory
-   * so 60-second scheduler ticks do not trigger repeated Bybit REST refetches.
+   * - Avoids calling marketData.getCandles() on unhydrated symbols so the shared SQLite
+   *   candles table is never polluted with synthetic bars.
+   * - Fetches verified closed Bybit 4H bars (>= 600 depth for FLSH_Z25 540-bar z-score)
+   *   at most once per (symbol, 4H UTC window) and caches non-empty verified bars in memory.
+   * - Fetches verified closed Bybit 1D bars (>= 90 depth) at most once per (symbol, 1D UTC day)
+   *   and caches them in live1dBarCache; deletes snapshot.bars1dBySymbol[sym] on failure instead
+   *   of trading synthetic fallback candles.
    */
   private async buildLiveClosedBarSnapshot(
     nowMs: number,
     spec: UtaPortfolioSpec,
-    gateOpts: { current4hOpenMs: number; needs4hBackfill: boolean }
+    gateOpts: {
+      current4hOpenMs: number;
+      needs4hBackfill: boolean;
+      current1dOpenMs: number;
+      needs1dBackfill: boolean;
+    }
   ): Promise<UtaClosedBarSnapshot> {
-    const snapshot = this.buildClosedBarSnapshotFromMarketData(nowMs);
+    const snapshot = this.buildClosedBarSnapshotFromMarketData(nowMs, {
+      skipUnhydratedMarketData: true,
+    });
     const baseUrl = this.publicBybitClient.getPublicRestBaseUrl();
-    const { current4hOpenMs, needs4hBackfill } = gateOpts;
-    const symbols = Object.keys(snapshot.bars4hBySymbol);
+    const { current4hOpenMs, needs4hBackfill, current1dOpenMs, needs1dBackfill } = gateOpts;
+    const tickers = this.marketData.getTickers() as Record<string, { turnover24h?: number }>;
+    const candidateSet = new Set<string>([
+      ...Object.keys(tickers),
+      ...Object.keys(snapshot.bars4hBySymbol),
+      ...Object.keys(snapshot.bars1dBySymbol),
+    ]);
+    if (candidateSet.size === 0) {
+      candidateSet.add('BTCUSDT');
+      for (const s of DEFAULT_UTA_BYBIT_UNIVERSE) candidateSet.add(s);
+    }
+    const symbols = Array.from(candidateSet)
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => s.length > 0 && !isTradFiOrNonCryptoSymbol(s));
 
     for (const sym of symbols) {
-      const cached = this.live4hBarCache.get(sym);
-      const hasFreshCache =
-        cached !== undefined &&
-        cached.current4hOpenMs === current4hOpenMs &&
-        cached.bars.length > 0;
+      // 4H verified cache / backfill
+      const cached4h = this.live4hBarCache.get(sym);
+      const hasFresh4hCache =
+        cached4h !== undefined &&
+        cached4h.current4hOpenMs === current4hOpenMs &&
+        cached4h.bars.length > 0;
 
-      if (hasFreshCache) {
-        snapshot.bars4hBySymbol[sym] = cached.bars;
+      if (hasFresh4hCache) {
+        snapshot.bars4hBySymbol[sym] = cached4h.bars;
       } else {
         const hasReal4h =
           this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '4H') === true;
@@ -1008,40 +1129,38 @@ export class UtaPortfolioService {
             if (!hasReal4h) {
               delete snapshot.bars4hBySymbol[sym];
             }
-            continue;
-          }
-          try {
-            const real4h = await fetchPaginatedBybitLinearKlines({
-              baseUrl,
-              symbol: sym,
-              interval: '240',
-              barsNeeded: 600,
-              spreadBps: snapshot.spreadBpsBySymbol?.[sym] ?? 4.0,
-              fetchImpl: this.fetchImpl,
-              minRequestIntervalMs: 40,
-              nowMs,
-            });
-            if (real4h.length > 0) {
-              this.live4hBarCache.set(sym, { current4hOpenMs, bars: real4h });
-              snapshot.bars4hBySymbol[sym] = real4h;
-            } else if (!hasReal4h) {
-              delete snapshot.bars4hBySymbol[sym];
-              this.repo.appendLog(
-                'WARN',
-                'LiveWarmup',
-                `Skipped ${sym} in LIVE 4H evaluation: Bybit returned 0 closed 4H bars (refusing synthetic fallback).`
-              );
-              continue;
-            }
-          } catch (err) {
-            if (!hasReal4h) {
-              delete snapshot.bars4hBySymbol[sym];
-              this.repo.appendLog(
-                'WARN',
-                'LiveWarmup',
-                `Skipped ${sym} in LIVE 4H evaluation: failed to fetch verified Bybit 4H bars (${err instanceof Error ? err.message : String(err)}).`
-              );
-              continue;
+          } else {
+            try {
+              const real4h = await fetchPaginatedBybitLinearKlines({
+                baseUrl,
+                symbol: sym,
+                interval: '240',
+                barsNeeded: 600,
+                spreadBps: snapshot.spreadBpsBySymbol?.[sym] ?? 4.0,
+                fetchImpl: this.fetchImpl,
+                minRequestIntervalMs: 40,
+                nowMs,
+              });
+              if (real4h.length > 0) {
+                this.live4hBarCache.set(sym, { current4hOpenMs, bars: real4h });
+                snapshot.bars4hBySymbol[sym] = real4h;
+              } else if (!hasReal4h) {
+                delete snapshot.bars4hBySymbol[sym];
+                this.repo.appendLog(
+                  'WARN',
+                  'LiveWarmup',
+                  `Skipped ${sym} in LIVE 4H evaluation: Bybit returned 0 closed 4H bars (refusing synthetic fallback).`
+                );
+              }
+            } catch (err) {
+              if (!hasReal4h) {
+                delete snapshot.bars4hBySymbol[sym];
+                this.repo.appendLog(
+                  'WARN',
+                  'LiveWarmup',
+                  `Skipped ${sym} in LIVE 4H evaluation: failed to fetch verified Bybit 4H bars (${err instanceof Error ? err.message : String(err)}).`
+                );
+              }
             }
           }
         }
@@ -1050,6 +1169,7 @@ export class UtaPortfolioService {
       const verifiedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
       if (
         spec.sleeves.FLSH_Z25.enabled &&
+        verifiedLen > 0 &&
         verifiedLen < 540 &&
         this.liveWarmupWarned4hOpen.get(sym) !== current4hOpenMs
       ) {
@@ -1059,6 +1179,73 @@ export class UtaPortfolioService {
           'LiveWarmup',
           `${sym} has only ${verifiedLen} verified closed 4H bars (< 540 required for FLSH_Z25 premZ540); FLSH_Z25 will skip ${sym}.`
         );
+      }
+
+      // 1D verified cache / backfill
+      const cached1d = this.live1dBarCache.get(sym);
+      const hasFresh1dCache =
+        cached1d !== undefined &&
+        cached1d.current1dOpenMs === current1dOpenMs &&
+        cached1d.bars.length > 0;
+
+      if (hasFresh1dCache) {
+        snapshot.bars1dBySymbol[sym] = cached1d.bars;
+      } else {
+        const hasReal1d =
+          this.marketData.hasHydratedRealCandles?.(sym as TradingSymbol, '1D') === true;
+        const cached1dLen = snapshot.bars1dBySymbol[sym]?.length ?? 0;
+
+        if (!hasReal1d || cached1dLen < 90) {
+          if (!needs1dBackfill) {
+            if (!hasReal1d) {
+              delete snapshot.bars1dBySymbol[sym];
+            }
+          } else {
+            try {
+              const funding24h = snapshot.funding24hBySymbol?.[sym] ?? 0;
+              const tickerTurnover = tickers[sym]?.turnover24h;
+              const real1d = (
+                await fetchPaginatedBybitLinearKlines({
+                  baseUrl,
+                  symbol: sym,
+                  interval: 'D',
+                  barsNeeded: 90,
+                  spreadBps: snapshot.spreadBpsBySymbol?.[sym] ?? 4.0,
+                  fetchImpl: this.fetchImpl,
+                  minRequestIntervalMs: 40,
+                  nowMs,
+                })
+              ).map((b, idx, arr) => ({
+                ...b,
+                quoteVolume:
+                  idx === arr.length - 1 && tickerTurnover && tickerTurnover > 0
+                    ? tickerTurnover
+                    : b.quoteVolume,
+                funding24h,
+              }));
+              if (real1d.length > 0) {
+                this.live1dBarCache.set(sym, { current1dOpenMs, bars: real1d });
+                snapshot.bars1dBySymbol[sym] = real1d;
+              } else if (!hasReal1d) {
+                delete snapshot.bars1dBySymbol[sym];
+                this.repo.appendLog(
+                  'WARN',
+                  'LiveWarmup',
+                  `Skipped ${sym} in LIVE 1D evaluation: Bybit returned 0 closed 1D bars (refusing synthetic fallback).`
+                );
+              }
+            } catch (err) {
+              if (!hasReal1d) {
+                delete snapshot.bars1dBySymbol[sym];
+                this.repo.appendLog(
+                  'WARN',
+                  'LiveWarmup',
+                  `Skipped ${sym} in LIVE 1D evaluation: failed to fetch verified Bybit 1D bars (${err instanceof Error ? err.message : String(err)}).`
+                );
+              }
+            }
+          }
+        }
       }
     }
 
@@ -1197,7 +1384,7 @@ export class UtaPortfolioService {
         if (rets.length > 1) {
           const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
           const variance =
-            rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / rets.length;
+            rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (rets.length - 1);
           std14d = Math.sqrt(variance);
         }
       }
@@ -1364,7 +1551,8 @@ export class UtaPortfolioService {
     entryPrice: number,
     atr20: number,
     unitIndex: 1 | 2 | 3 | 4,
-    snapshot: UtaClosedBarSnapshot
+    snapshot: UtaClosedBarSnapshot,
+    existingSlotMarginUsdt?: number
   ): PyramidUnitSizingResult {
     const cfg = spec.sleeves[sleeveId];
     const isTrendL = sleeveId === 'TREND_L';
@@ -1384,6 +1572,7 @@ export class UtaPortfolioService {
       ),
       marginMode: isTrendL ? 'ISOLATED' : 'CROSS',
       isolatedMarginCapPct: isTrendL ? spec.sleeves.TREND_L.isolatedMarginCapPct : undefined,
+      existingSlotMarginUsdt,
       mmr: isTrendL ? spec.sleeves.TREND_L.mmr : 0.005,
       probeMmrBufferMult: isTrendL ? spec.sleeves.TREND_L.probeMmrBufferMult : undefined,
       instrument: this.getSnapshotInstrument(snapshot, symbol, entryPrice),
@@ -1446,7 +1635,6 @@ export class UtaPortfolioService {
           : rawPnl;
       const exitNotional = Math.abs(pos.qty * exitPrice);
       usdtCash += grossPnl - exitNotional * PAPER_TRADE_FEE_RATE;
-      dailyTurnoverUsdt += exitNotional;
       positions.splice(idx, 1);
       this.repo.appendLog(
         'INFO',
@@ -1540,7 +1728,8 @@ export class UtaPortfolioService {
             info.latestBar.close,
             info.atr20,
             nextUnit,
-            snapshot
+            snapshot,
+            pos.marginUsdt
           );
           if (!sizing.rejectedReason && sizing.qty > 0) {
             const totalQty = pos.qty + sizing.qty;
@@ -1564,7 +1753,6 @@ export class UtaPortfolioService {
               );
             }
             usdtCash -= sizing.notionalUsdt * PAPER_TRADE_FEE_RATE;
-            dailyTurnoverUsdt += sizing.notionalUsdt;
             this.repo.recordAction({
               timestamp: now,
               mode: spec.mode,
@@ -1642,7 +1830,6 @@ export class UtaPortfolioService {
             continue;
           }
           usdtCash -= sizing.notionalUsdt * PAPER_TRADE_FEE_RATE;
-          dailyTurnoverUsdt += sizing.notionalUsdt;
           positions.push(
             createPositionRecord({
               id: `uta-${sleeveId.toLowerCase()}-${c.symbol}-${now}`,
@@ -1891,7 +2078,6 @@ export class UtaPortfolioService {
             if (qty < inst.minOrderQty) continue;
             const notional = qty * c.close;
             usdtCash -= notional * PAPER_TRADE_FEE_RATE;
-            dailyTurnoverUsdt += notional;
             const slPx = roundToTickSize(c.close * (1 + cfg.slPct / 100), inst.tickSize);
             const tpPx = roundToTickSize(c.close * (1 - cfg.tpPct / 100), inst.tickSize);
             positions.push(
@@ -1969,7 +2155,6 @@ export class UtaPortfolioService {
               if (qty < inst.minOrderQty) continue;
               const notional = qty * px;
               usdtCash -= notional * PAPER_TRADE_FEE_RATE;
-              dailyTurnoverUsdt += notional;
               positions.push(
                 createPositionRecord({
                   id: `uta-xs-${side === 'LONG' ? 'L' : 'S'}-${leg.symbol}-${now}`,
@@ -2131,11 +2316,17 @@ export class UtaPortfolioService {
     const latestClosed4hOpenMs = current4hOpenMs - FOUR_HOURS_MS;
     const needs4hBackfill =
       opts?.force4h === true || stored.last4hClosedBarMs !== latestClosed4hOpenMs;
+    const current1dOpenMs = Math.floor(now / ONE_DAY_MS) * ONE_DAY_MS;
+    const latestClosed1dOpenMs = current1dOpenMs - ONE_DAY_MS;
+    const needs1dBackfill =
+      opts?.force1d === true || stored.last1dClosedBarMs !== latestClosed1dOpenMs;
     const snapshot =
       opts?.snapshot ??
       (await this.buildLiveClosedBarSnapshot(now, spec, {
         current4hOpenMs,
         needs4hBackfill,
+        current1dOpenMs,
+        needs1dBackfill,
       }));
     const errors: string[] = [];
     let ordersPlaced = 0;
@@ -2260,17 +2451,45 @@ export class UtaPortfolioService {
       const pos = positions[i];
       if (pos.sleeveId !== 'IDLS_V3' && pos.sleeveId !== 'PFADE') continue;
       const cfg = spec.sleeves[pos.sleeveId];
+      const entryNotional = pos.qty * (pos.entryPrice > 0 ? pos.entryPrice : pos.markPrice);
       let bleedPct = snapshot.fundingBleedPctOverrideBySymbol?.[pos.symbol];
-      if (bleedPct === undefined) {
+      if (bleedPct !== undefined) {
+        if (entryNotional > 0) {
+          pos.cumulativeFundingUsdt = Number((entryNotional * (bleedPct / 100)).toFixed(4));
+        }
+      } else {
         try {
-          const hist = await client.fetchFundingHistory(pos.symbol as TradingSymbol, 24);
-          bleedPct =
-            hist
-              .filter((h) => h.fundingTime >= pos.openedAt)
-              .reduce((acc, h) => acc + h.fundingRate, 0) * 100;
+          const seenTimes = new Set<number>();
+          const allHist: BybitFundingHistoryPoint[] = [];
+          let endCursor: number | undefined = now;
+          for (let page = 0; page < 5; page += 1) {
+            const batch = await client.fetchFundingHistory(
+              pos.symbol as TradingSymbol,
+              200,
+              pos.openedAt,
+              endCursor
+            );
+            if (!batch || batch.length === 0) break;
+            let oldest = Number.POSITIVE_INFINITY;
+            let added = 0;
+            for (const pt of batch) {
+              if (pt.fundingTime < oldest) oldest = pt.fundingTime;
+              if (pt.fundingTime >= pos.openedAt && !seenTimes.has(pt.fundingTime)) {
+                seenTimes.add(pt.fundingTime);
+                allHist.push(pt);
+                added += 1;
+              }
+            }
+            if (batch.length < 200 || oldest <= pos.openedAt || added === 0) break;
+            endCursor = oldest - 1;
+          }
+          const bleedRate = allHist.reduce((acc, h) => acc + h.fundingRate, 0);
+          bleedPct = bleedRate * 100;
+          if (entryNotional > 0) {
+            pos.cumulativeFundingUsdt = Number((entryNotional * bleedRate).toFixed(4));
+          }
         } catch {
-          const notional = pos.qty * (pos.markPrice || pos.entryPrice);
-          bleedPct = notional > 0 ? (pos.cumulativeFundingUsdt / notional) * 100 : 0;
+          bleedPct = entryNotional > 0 ? (pos.cumulativeFundingUsdt / entryNotional) * 100 : 0;
         }
       }
       if (bleedPct <= cfg.live1hFundingBleedExitPct) {
@@ -2348,7 +2567,8 @@ export class UtaPortfolioService {
             info.latestBar.close,
             info.atr20,
             nextUnit,
-            snapshot
+            snapshot,
+            pos.marginUsdt
           );
           if (!sizing.rejectedReason && sizing.qty > 0) {
             try {
@@ -2365,11 +2585,10 @@ export class UtaPortfolioService {
                 qty: sizing.qty,
                 orderLinkId: `uta-add-${pos.sleeveId.toLowerCase()}-u${nextUnit}-${createUtaRunNonce()}`,
               });
-              const nextSl = Math.max(pos.stopLoss ?? 0, sizing.stopLoss);
-              await client.setTradingStop(pos.symbol as TradingSymbol, nextSl, null, {
-                slTriggerBy: 'MarkPrice',
-              });
+              // Update local tracked position immediately after exchange order succeeds so
+              // a subsequent setTradingStop error never causes state drift.
               ordersPlaced += 1;
+              const nextSl = Math.max(pos.stopLoss ?? 0, sizing.stopLoss);
               const totalQty = pos.qty + sizing.qty;
               pos.entryPrice =
                 (pos.entryPrice * pos.qty + info.latestBar.close * sizing.qty) / totalQty;
@@ -2391,6 +2610,32 @@ export class UtaPortfolioService {
                 );
               }
               pos.orderId = orderRes.orderId;
+
+              const sleeveCount = positions.filter(
+                (p) =>
+                  p.sleeveId !== 'SPOT_BTC' &&
+                  p.symbol.toUpperCase() === pos.symbol.toUpperCase()
+              ).length;
+              if (sleeveCount === 1) {
+                try {
+                  await client.setTradingStop(pos.symbol as TradingSymbol, nextSl, null, {
+                    tpslMode: 'Partial',
+                    size: totalQty,
+                    slTriggerBy: 'MarkPrice',
+                  });
+                } catch (stopErr) {
+                  await recordOrderFailure(
+                    `Pyramid add setTradingStop ${pos.sleeveId} ${pos.symbol} u${nextUnit}`,
+                    stopErr
+                  );
+                }
+              } else {
+                this.repo.appendLog(
+                  'WARN',
+                  'LiveExec',
+                  `Skipped setTradingStop on pyramid add ${pos.sleeveId} ${pos.symbol} u${nextUnit}: ${sleeveCount} sleeves share ${pos.symbol} in CROSS mode (preserving sibling SL/TP).`
+                );
+              }
             } catch (err) {
               await recordOrderFailure(`Pyramid add ${pos.sleeveId} ${pos.symbol} u${nextUnit}`, err);
             }
@@ -2490,7 +2735,7 @@ export class UtaPortfolioService {
         pos.holdDays = (pos.holdDays ?? 0) + 1;
         const fund24h =
           ind1d.bySymbol[pos.symbol]?.funding24h ?? snapshot.funding24hBySymbol?.[pos.symbol] ?? 0;
-        const notional = pos.qty * (pos.markPrice || pos.entryPrice);
+        const notional = pos.qty * (pos.entryPrice > 0 ? pos.entryPrice : pos.markPrice);
         const bleedPct = notional > 0 ? (pos.cumulativeFundingUsdt / notional) * 100 : 0;
         const cfg = spec.sleeves[pos.sleeveId];
         const exitCheck = evaluateDailyShortForceExit({
@@ -2510,24 +2755,33 @@ export class UtaPortfolioService {
       const btcPx = this.getSnapshotPrice(snapshot, 'BTCUSDT');
       if (btcPx > 0) {
         const spotQtyHeld = effectiveSpotBtcQty;
-        const currentSpotVal = wallet.btcSpotValueUsdt ?? spotQtyHeld * btcPx;
+        const currentSpotVal =
+          wallet.btcSpotValueUsdt && wallet.btcSpotValueUsdt > 0
+            ? wallet.btcSpotValueUsdt
+            : spotQtyHeld * btcPx;
         if (spec.sleeves.SPOT_BTC.enabled) {
           const deltaUsdt = totalEquity * spec.sleeves.SPOT_BTC.weight - currentSpotVal;
           if (Math.abs(deltaUsdt) >= 25) {
-            try {
-              await client.setCollateralSwitch('BTC', true);
-              await client.placeSpotMarketOrder({
-                symbol: 'BTCUSDT',
-                side: deltaUsdt > 0 ? 'Buy' : 'Sell',
-                qty: deltaUsdt > 0 ? deltaUsdt : Math.abs(deltaUsdt) / btcPx,
-                marketUnit: deltaUsdt > 0 ? 'quoteCoin' : 'baseCoin',
-                qtyPrecisionStep: deltaUsdt > 0 ? 0.01 : 0.000001,
-                orderLinkId: `uta-spotbtc-${createUtaRunNonce()}`,
-              });
-              ordersPlaced += 1;
-              effectiveSpotBtcQty = Math.max(0, spotQtyHeld + deltaUsdt / btcPx);
-            } catch (err) {
-              await recordOrderFailure('SPOT_BTC rebalance', err);
+            const sellQty = deltaUsdt < 0 ? Math.min(spotQtyHeld, Math.abs(deltaUsdt) / btcPx) : 0;
+            if (deltaUsdt > 0 || sellQty > 0) {
+              try {
+                await client.setCollateralSwitch('BTC', true);
+                await client.placeSpotMarketOrder({
+                  symbol: 'BTCUSDT',
+                  side: deltaUsdt > 0 ? 'Buy' : 'Sell',
+                  qty: deltaUsdt > 0 ? deltaUsdt : sellQty,
+                  marketUnit: deltaUsdt > 0 ? 'quoteCoin' : 'baseCoin',
+                  qtyPrecisionStep: deltaUsdt > 0 ? 0.01 : 0.000001,
+                  orderLinkId: `uta-spotbtc-${createUtaRunNonce()}`,
+                });
+                ordersPlaced += 1;
+                effectiveSpotBtcQty = Math.max(
+                  0,
+                  deltaUsdt > 0 ? spotQtyHeld + deltaUsdt / btcPx : spotQtyHeld - sellQty
+                );
+              } catch (err) {
+                await recordOrderFailure('SPOT_BTC rebalance', err);
+              }
             }
           }
         } else if (spotQtyHeld > 0 && currentSpotVal >= 25) {
@@ -2899,7 +3153,10 @@ export class UtaPortfolioService {
           (wallet?.btcSpotValueUsdt && spotBtcQty > 0
             ? wallet.btcSpotValueUsdt / spotBtcQty
             : existingSpot?.markPrice ?? 0);
-        const spotVal = wallet?.btcSpotValueUsdt ?? spotBtcQty * btcPx;
+        const spotVal =
+          wallet?.btcSpotValueUsdt && wallet.btcSpotValueUsdt > 0
+            ? wallet.btcSpotValueUsdt
+            : spotBtcQty * btcPx;
         const retainedSpot = existingSpot
           ? {
               ...existingSpot,
@@ -3048,12 +3305,14 @@ export class UtaPortfolioService {
     }
     this.liveOneWayInitialized = false;
     this.live4hBarCache.clear();
+    this.live1dBarCache.clear();
     this.liveWarmupWarned4hOpen.clear();
   }
 
   public shutdown(): void {
     this.clearSchedulerTimer();
     this.stopLiveClient();
+    activeUtaPortfolioServices.delete(this);
   }
 }
 

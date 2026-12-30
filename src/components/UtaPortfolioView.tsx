@@ -26,10 +26,12 @@ import {
   type UtaPortfolioStateResponse,
   type UtaSleeveId,
 } from '../../shared/schemas/utaPortfolioSpec';
+import type { AuthStatus } from '../../shared/schemas/trading';
 import type { MutationResult } from '../hooks/useTradingSocket';
 import { UtaActionHistoryPanel } from './UtaActionHistoryPanel';
 
 type UtaSubTab = 'sleeves' | 'history' | 'lab' | 'safety';
+type UtaDraftSection = 'sleeves' | 'safety' | 'subaccount' | 'lab';
 
 interface UtaPortfolioViewProps {
   onAuthorizedRequest: <T>(
@@ -37,6 +39,9 @@ interface UtaPortfolioViewProps {
     method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     body?: Record<string, unknown>
   ) => Promise<MutationResult<T>>;
+  onAuthorizedGet?: <T>(url: string) => Promise<MutationResult<T>>;
+  authStatus?: AuthStatus | null;
+  onOpenAuth?: () => void;
   initialSubTab?: UtaSubTab;
 }
 
@@ -88,8 +93,12 @@ const LabMetricCard: React.FC<{
 );
 
 function formatUsd(value: number): string {
-  const abs = Math.abs(value);
-  const sign = value < 0 ? '-' : '';
+  const safe = Number.isFinite(value) ? value : 0;
+  const abs = Math.abs(safe);
+  if (abs < 0.005) {
+    return '$0.00';
+  }
+  const sign = safe < 0 ? '-' : '';
   if (abs >= 1_000_000) {
     return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
   }
@@ -99,9 +108,38 @@ function formatUsd(value: number): string {
   })}`;
 }
 
+function formatFeeUsd(feesUsdt: number): string {
+  const abs = Math.abs(Number.isFinite(feesUsdt) ? feesUsdt : 0);
+  if (abs < 0.005) return '$0.00';
+  return `-${formatUsd(abs)}`;
+}
+
+function deriveRunSymbolCount(run: UtaLabRunDetail): number | null {
+  if (run.dataSourceNote) {
+    const match = run.dataSourceNote.match(/\b(\d+)\s+(?:real\s+Bybit\s+V5\s+)?symbols?\b/i);
+    if (match) {
+      const n = Number.parseInt(match[1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  if (run.trades.length > 0) {
+    const distinct = new Set(run.trades.map((t) => t.symbol).filter(Boolean));
+    if (distinct.size > 0) return distinct.size;
+  }
+  return null;
+}
+
+function escapeCsvCellClient(value: unknown): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
 function formatCompactUsd(value: number): string {
-  const abs = Math.abs(value);
-  const sign = value < 0 ? '-' : '';
+  const safe = Number.isFinite(value) ? value : 0;
+  const abs = Math.abs(safe);
+  if (abs < 0.5) return '$0';
+  const sign = safe < 0 ? '-' : '';
   if (abs >= 1_000_000) {
     return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
   }
@@ -112,8 +150,9 @@ function formatCompactUsd(value: number): string {
 }
 
 function formatSignedPct(value: number): string {
-  const sign = value > 0 ? '+' : '';
-  return `${sign}${value.toFixed(1)}%`;
+  const safe = Number.isFinite(value) ? value : 0;
+  const sign = safe > 0 ? '+' : '';
+  return `${sign}${safe.toFixed(1)}%`;
 }
 
 function getSleeveSummaryText(sleeveId: UtaSleeveId): string {
@@ -137,6 +176,9 @@ function getSleeveSummaryText(sleeveId: UtaSleeveId): string {
 
 export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   onAuthorizedRequest,
+  onAuthorizedGet,
+  authStatus,
+  onOpenAuth,
   initialSubTab = 'sleeves',
 }) => {
   const [subTab, setSubTab] = useState<UtaSubTab>(initialSubTab);
@@ -144,6 +186,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   const [state, setState] = useState<UtaPortfolioStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [needsAuth, setNeedsAuth] = useState(false);
   const [statusNotice, setStatusNotice] = useState<{
     type: 'ok' | 'error';
     text: string;
@@ -167,6 +210,15 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     PFADE: 0.35,
     XS_14D: 0.35,
     SPOT_BTC: 0.5,
+  });
+  const [draftWeightInputs, setDraftWeightInputs] = useState<Record<UtaSleeveId, string>>({
+    TREND_L: '0.85',
+    FLSH_R2: '0.15',
+    FLSH_Z25: '0.15',
+    IDLS_V3: '0.95',
+    PFADE: '0.35',
+    XS_14D: '0.35',
+    SPOT_BTC: '0.5',
   });
   const [savingSleeves, setSavingSleeves] = useState(false);
   const [copiedSpec, setCopiedSpec] = useState(false);
@@ -192,6 +244,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   const [fetchingPrem, setFetchingPrem] = useState(false);
   const [flattening, setFlattening] = useState(false);
   const [flattenIncludeSpotBtc, setFlattenIncludeSpotBtc] = useState(false);
+  const [flattenConfirmOpen, setFlattenConfirmOpen] = useState(false);
 
   // Lab runner state
   const [labDataSourceMode, setLabDataSourceMode] = useState<UtaLabDataSourceMode>('BYBIT_REAL');
@@ -201,80 +254,208 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   const [labBorrowAprPct, setLabBorrowAprPct] = useState(12);
   const [labRunning, setLabRunning] = useState(false);
   const [selectedRun, setSelectedRun] = useState<UtaLabRunDetail | null>(null);
-  const hasLoadedInitialRunRef = useRef(false);
 
-  const syncDraftsFromState = useCallback((data: UtaPortfolioStateResponse) => {
-    const toggles = {} as Record<UtaSleeveId, boolean>;
-    const weights = {} as Record<UtaSleeveId, number>;
-    for (const id of SLEEVE_ORDER) {
-      toggles[id] = data.spec.sleeves[id].enabled;
-      weights[id] = data.spec.sleeves[id].weight;
-    }
-    setDraftToggles(toggles);
-    setDraftWeights(weights);
-    setTargetMode(data.spec.mode);
-    setTargetEnabled(data.spec.enabled);
-    setProbeMmrBuffer(data.spec.sleeves.TREND_L.probeMmrBufferMult);
-    setShortCapEnabled(data.spec.altcoinShortCapacityCap.enabled);
-    setShortCapEquityThreshold(data.spec.altcoinShortCapacityCap.activateAboveEquityUsdt);
-    setShortCapMaxPerSlot(data.spec.altcoinShortCapacityCap.maxNotionalPerSlotUsdt);
-    setLabRebalFeeBps(data.spec.rebalanceFeeBps);
-    setLabBorrowAprPct(data.spec.usdtBorrowAprPct);
-    if (data.spec.subaccount.dedicatedSubaccountId) {
-      setSubaccountId(data.spec.subaccount.dedicatedSubaccountId);
-      setSubaccountLabel(data.spec.subaccount.subaccountLabel);
-      setBybitUid(data.spec.subaccount.bybitUid);
-      setLinkedAccountId(data.spec.subaccount.linkedApexAccountId ?? '');
-    }
+  const hasLoadedInitialRunRef = useRef(false);
+  const stateSeqRef = useRef(0);
+  const stateAbortRef = useRef<AbortController | null>(null);
+  const runSeqRef = useRef(0);
+  const runAbortRef = useRef<AbortController | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const dirtySectionsRef = useRef<Record<UtaDraftSection, boolean>>({
+    sleeves: false,
+    safety: false,
+    subaccount: false,
+    lab: false,
+  });
+
+  useEffect(() => {
+    return () => {
+      stateAbortRef.current?.abort();
+      runAbortRef.current?.abort();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
   }, []);
 
+  const authorizedGetJson = useCallback(
+    async <T,>(
+      url: string,
+      signal: AbortSignal
+    ): Promise<{ ok: boolean; data?: T; error?: string; needsAuth?: boolean; aborted?: boolean }> => {
+      if (onAuthorizedGet) {
+        const res = await onAuthorizedGet<T>(url);
+        if (signal.aborted) {
+          return { ok: false, aborted: true };
+        }
+        return res;
+      }
+      try {
+        const res = await fetch(url, { signal });
+        if (res.status === 401) {
+          return { ok: false, needsAuth: true, error: 'Authentication required' };
+        }
+        if (!res.ok) {
+          return { ok: false, error: `HTTP ${res.status}` };
+        }
+        const data = (await res.json()) as T;
+        return { ok: true, data };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return { ok: false, aborted: true };
+        }
+        return { ok: false, error: err instanceof Error ? err.message : 'Request failed' };
+      }
+    },
+    [onAuthorizedGet]
+  );
+
+  const syncDraftsFromState = useCallback(
+    (data: UtaPortfolioStateResponse, forceSections?: UtaDraftSection[]) => {
+      const shouldSync = (section: UtaDraftSection) =>
+        Boolean(forceSections?.includes(section)) || !dirtySectionsRef.current[section];
+
+      if (shouldSync('sleeves')) {
+        const toggles = {} as Record<UtaSleeveId, boolean>;
+        const weights = {} as Record<UtaSleeveId, number>;
+        const weightInputs = {} as Record<UtaSleeveId, string>;
+        for (const id of SLEEVE_ORDER) {
+          toggles[id] = data.spec.sleeves[id].enabled;
+          weights[id] = data.spec.sleeves[id].weight;
+          weightInputs[id] = String(data.spec.sleeves[id].weight);
+        }
+        setDraftToggles(toggles);
+        setDraftWeights(weights);
+        setDraftWeightInputs(weightInputs);
+        dirtySectionsRef.current.sleeves = false;
+      }
+
+      if (shouldSync('safety')) {
+        setTargetMode(data.spec.mode);
+        setTargetEnabled(data.spec.enabled);
+        setProbeMmrBuffer(data.spec.sleeves.TREND_L.probeMmrBufferMult);
+        setShortCapEnabled(data.spec.altcoinShortCapacityCap.enabled);
+        setShortCapEquityThreshold(data.spec.altcoinShortCapacityCap.activateAboveEquityUsdt);
+        setShortCapMaxPerSlot(data.spec.altcoinShortCapacityCap.maxNotionalPerSlotUsdt);
+        dirtySectionsRef.current.safety = false;
+      }
+
+      if (shouldSync('lab')) {
+        setLabRebalFeeBps(data.spec.rebalanceFeeBps);
+        setLabBorrowAprPct(data.spec.usdtBorrowAprPct);
+        dirtySectionsRef.current.lab = false;
+      }
+
+      if (shouldSync('subaccount')) {
+        if (data.spec.subaccount.dedicatedSubaccountId) {
+          setSubaccountId(data.spec.subaccount.dedicatedSubaccountId);
+          setSubaccountLabel(data.spec.subaccount.subaccountLabel);
+          setBybitUid(data.spec.subaccount.bybitUid);
+          setLinkedAccountId(data.spec.subaccount.linkedApexAccountId ?? '');
+        } else {
+          setSubaccountId('');
+          setSubaccountLabel('');
+          setBybitUid('');
+          setLinkedAccountId('');
+        }
+        dirtySectionsRef.current.subaccount = false;
+      }
+    },
+    []
+  );
+
   const fetchUtaState = useCallback(async () => {
+    if (authStatus?.configured && !authStatus.authenticated) {
+      setNeedsAuth(true);
+      setLoading(false);
+      return;
+    }
+    const seq = ++stateSeqRef.current;
+    stateAbortRef.current?.abort();
+    const controller = new AbortController();
+    stateAbortRef.current = controller;
+
     try {
       setError(null);
-      const res = await fetch('/api/uta-portfolio/state');
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      const res = await authorizedGetJson<UtaPortfolioStateResponse>(
+        '/api/uta-portfolio/state',
+        controller.signal
+      );
+      if (res.aborted || seq !== stateSeqRef.current) return;
+      if (res.needsAuth) {
+        setNeedsAuth(true);
+        return;
       }
-      const data = (await res.json()) as UtaPortfolioStateResponse;
+      if (!res.ok || !res.data) {
+        throw new Error(res.error ?? 'Unable to load UTA 7-Engine state');
+      }
+      setNeedsAuth(false);
+      const data = res.data;
       setState(data);
       syncDraftsFromState(data);
       if (data.recentRuns.length > 0 && !hasLoadedInitialRunRef.current) {
-        hasLoadedInitialRunRef.current = true;
-        const latestRes = await fetch(
-          `/api/uta-portfolio/runs/${encodeURIComponent(data.recentRuns[0].id)}`
+        const latestRes = await authorizedGetJson<UtaLabRunDetail>(
+          `/api/uta-portfolio/runs/${encodeURIComponent(data.recentRuns[0].id)}`,
+          controller.signal
         );
-        if (latestRes.ok) {
-          setSelectedRun((await latestRes.json()) as UtaLabRunDetail);
+        if (latestRes.aborted || seq !== stateSeqRef.current) return;
+        if (latestRes.ok && latestRes.data) {
+          hasLoadedInitialRunRef.current = true;
+          setSelectedRun(latestRes.data);
         }
       }
     } catch (err) {
+      if (seq !== stateSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to load UTA 7-Engine state');
     } finally {
-      setLoading(false);
+      if (seq === stateSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [syncDraftsFromState]);
+  }, [authorizedGetJson, syncDraftsFromState, authStatus?.configured, authStatus?.authenticated]);
 
   useEffect(() => {
     void fetchUtaState();
   }, [fetchUtaState]);
 
   const draftGrossTarget = useMemo(() => {
-    return SLEEVE_ORDER.reduce(
-      (sum, id) => (draftToggles[id] ? sum + (Number.isFinite(draftWeights[id]) ? draftWeights[id] : 0) : sum),
-      0
-    );
-  }, [draftToggles, draftWeights]);
+    return SLEEVE_ORDER.reduce((sum, id) => {
+      if (!draftToggles[id]) return sum;
+      const raw = draftWeightInputs[id];
+      const parsed = raw.trim() === '' ? 0 : parseFloat(raw);
+      return sum + (Number.isFinite(parsed) ? parsed : 0);
+    }, 0);
+  }, [draftToggles, draftWeightInputs]);
 
   const sleevesDirty = useMemo(() => {
     if (!state) return false;
-    return SLEEVE_ORDER.some(
-      (id) =>
+    return SLEEVE_ORDER.some((id) => {
+      const raw = draftWeightInputs[id];
+      if (raw.trim() === '') return true;
+      const parsed = parseFloat(raw);
+      return (
         draftToggles[id] !== state.spec.sleeves[id].enabled ||
-        Math.abs(draftWeights[id] - state.spec.sleeves[id].weight) > 1e-6
-    );
-  }, [draftToggles, draftWeights, state]);
+        !Number.isFinite(parsed) ||
+        Math.abs(parsed - state.spec.sleeves[id].weight) > 1e-6
+      );
+    });
+  }, [draftToggles, draftWeightInputs, state]);
 
   const handleSaveSleeves = async () => {
+    const parsedWeights = {} as Record<UtaSleeveId, number>;
+    for (const id of SLEEVE_ORDER) {
+      const raw = draftWeightInputs[id].trim();
+      const val = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(val) || val < 0 || val > 3) {
+        setStatusNotice({
+          type: 'error',
+          text: `Enter a valid weight between 0 and 3 for ${id} before saving.`,
+        });
+        return;
+      }
+      parsedWeights[id] = val;
+    }
+
     setSavingSleeves(true);
     setStatusNotice(null);
     const res = await onAuthorizedRequest<UtaPortfolioStateResponse>(
@@ -282,13 +463,13 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       'PATCH',
       {
         sleeveToggles: draftToggles,
-        sleeveWeights: draftWeights,
+        sleeveWeights: parsedWeights,
       }
     );
     setSavingSleeves(false);
     if (res.ok && res.data) {
       setState(res.data);
-      syncDraftsFromState(res.data);
+      syncDraftsFromState(res.data, ['sleeves']);
       setStatusNotice({
         type: 'ok',
         text: `Saved 7-sleeve configuration (Gross Target: ${res.data.computedGrossTarget.toFixed(2)}x).`,
@@ -299,6 +480,17 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
         text: res.error ?? 'Failed to save sleeve configuration',
       });
     }
+  };
+
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExportStrategyJson = () => {
@@ -312,14 +504,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       const blob = new Blob([`${JSON.stringify(portable, null, 2)}\n`], {
         type: 'application/json;charset=utf-8',
       });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, filename);
       setStatusNotice({
         type: 'ok',
         text: `Exported ${filename} (Gross Target ${portable.grossTargetLeverage.toFixed(2)}x — subaccount credentials omitted).`,
@@ -328,6 +513,98 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       setStatusNotice({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to export portfolio strategy JSON',
+      });
+    }
+  };
+
+  const handleExportRunSpec = (run: UtaLabRunDetail) => {
+    if (!state) return;
+    try {
+      let portable;
+      if (run.specSnapshot) {
+        portable = buildPortableUtaPortfolioExport(run.specSnapshot);
+      } else {
+        const toggles: Partial<Record<UtaSleeveId, boolean>> = {};
+        const weights: Partial<Record<UtaSleeveId, number>> = {};
+        for (const attr of run.sleeveAttribution) {
+          toggles[attr.sleeveId] = attr.enabled;
+          weights[attr.sleeveId] = attr.weight;
+        }
+        portable = buildPortableUtaPortfolioExport(state.spec, {
+          sleeveToggles: toggles,
+          sleeveWeights: weights,
+        });
+      }
+      const blob = new Blob([`${JSON.stringify(portable, null, 2)}\n`], {
+        type: 'application/json;charset=utf-8',
+      });
+      triggerBlobDownload(blob, `${run.id}.portfolio.json`);
+      setStatusNotice({
+        type: 'ok',
+        text: run.specSnapshot
+          ? `Exported ${run.id}.portfolio.json from stored run snapshot.`
+          : `Exported ${run.id}.portfolio.json (legacy run without stored snapshot — non-weight parameters reflect current spec).`,
+      });
+    } catch (err) {
+      setStatusNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to export run spec',
+      });
+    }
+  };
+
+  const handleExportRunTradesCsv = (run: UtaLabRunDetail) => {
+    try {
+      const headers = [
+        'id',
+        'sleeveId',
+        'symbol',
+        'side',
+        'marginMode',
+        'units',
+        'entryTimeUtc',
+        'exitTimeUtc',
+        'entryPrice',
+        'exitPrice',
+        'notionalUsdt',
+        'effectiveLeverage',
+        'grossPnlUsdt',
+        'feesUsdt',
+        'fundingUsdt',
+        'netPnlUsdt',
+        'exitReason',
+      ];
+      const rows = run.trades.map((t) =>
+        [
+          t.id,
+          t.sleeveId,
+          t.symbol,
+          t.side,
+          t.marginMode,
+          t.units,
+          Number.isFinite(t.entryTime) ? new Date(t.entryTime).toISOString() : '',
+          Number.isFinite(t.exitTime) ? new Date(t.exitTime).toISOString() : '',
+          t.entryPrice,
+          t.exitPrice,
+          t.notionalUsdt,
+          t.effectiveLeverage,
+          t.grossPnlUsdt,
+          t.feesUsdt,
+          t.fundingUsdt,
+          t.netPnlUsdt,
+          t.exitReason,
+        ]
+          .map(escapeCsvCellClient)
+          .join(',')
+      );
+      const blob = new Blob([`${[headers.join(','), ...rows].join('\n')}\n`], {
+        type: 'text/csv;charset=utf-8',
+      });
+      triggerBlobDownload(blob, `${run.id}.trades.csv`);
+    } catch (err) {
+      setStatusNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to export trades CSV',
       });
     }
   };
@@ -341,7 +618,13 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       });
       await navigator.clipboard.writeText(`${JSON.stringify(portable, null, 2)}\n`);
       setCopiedSpec(true);
-      window.setTimeout(() => setCopiedSpec(false), 2000);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedSpec(false);
+      }, 2000);
       setStatusNotice({
         type: 'ok',
         text: `Copied portable ${portable.schemaVersion} JSON to clipboard (subaccount credentials omitted).`,
@@ -376,7 +659,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     setBindingSubaccount(false);
     if (res.ok && res.data) {
       setState(res.data);
-      syncDraftsFromState(res.data);
+      syncDraftsFromState(res.data, ['subaccount']);
       setApiKey('');
       setApiSecret('');
       setStatusNotice({
@@ -401,11 +684,9 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     setBindingSubaccount(false);
     if (res.ok && res.data) {
       setState(res.data);
-      syncDraftsFromState(res.data);
-      setSubaccountId('');
-      setSubaccountLabel('');
-      setBybitUid('');
-      setLinkedAccountId('');
+      syncDraftsFromState(res.data, ['subaccount', 'safety']);
+      setApiKey('');
+      setApiSecret('');
       setStatusNotice({
         type: 'ok',
         text: 'Unbound dedicated subaccount and reverted mode out of LIVE.',
@@ -440,7 +721,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     setSavingSafety(false);
     if (res.ok && res.data) {
       setState(res.data);
-      syncDraftsFromState(res.data);
+      syncDraftsFromState(res.data, ['safety']);
       setLiveConfirmInput('');
       setStatusNotice({
         type: 'ok',
@@ -495,6 +776,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   };
 
   const handleEmergencyFlatten = async () => {
+    setFlattenConfirmOpen(false);
     setFlattening(true);
     setStatusNotice(null);
     const res = await onAuthorizedRequest<UtaFlattenResult>(
@@ -545,6 +827,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     setLabRunning(false);
     if (res.ok && res.data) {
       setSelectedRun(res.data);
+      hasLoadedInitialRunRef.current = true;
       await fetchUtaState();
       setStatusNotice({
         type: 'ok',
@@ -556,13 +839,35 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   };
 
   const handleSelectSavedRun = async (runId: string) => {
+    const seq = ++runSeqRef.current;
+    runAbortRef.current?.abort();
+    const controller = new AbortController();
+    runAbortRef.current = controller;
+
     try {
-      const res = await fetch(`/api/uta-portfolio/runs/${encodeURIComponent(runId)}`);
-      if (res.ok) {
-        setSelectedRun((await res.json()) as UtaLabRunDetail);
+      const res = await authorizedGetJson<UtaLabRunDetail>(
+        `/api/uta-portfolio/runs/${encodeURIComponent(runId)}`,
+        controller.signal
+      );
+      if (res.aborted || seq !== runSeqRef.current) return;
+      if (res.needsAuth) {
+        onOpenAuth?.();
+        return;
       }
-    } catch {
-      // Ignore transient fetch errors
+      if (!res.ok || !res.data) {
+        setStatusNotice({
+          type: 'error',
+          text: res.error ?? `Failed to load saved backtest run "${runId}".`,
+        });
+        return;
+      }
+      setSelectedRun(res.data);
+    } catch (err) {
+      if (seq !== runSeqRef.current) return;
+      setStatusNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Failed to load saved backtest run "${runId}".`,
+      });
     }
   };
 
@@ -603,6 +908,29 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
       <div className="space-y-4">
         <div className="h-24 rounded-lg border border-border-subtle bg-surface-elevated animate-pulse" />
         <div className="h-64 rounded-lg border border-border-subtle bg-surface-elevated animate-pulse" />
+      </div>
+    );
+  }
+
+  if (needsAuth && !state) {
+    return (
+      <div className="rounded-lg border border-border-strong bg-surface-elevated p-5 text-sm text-text-primary flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="font-semibold">Operator Sign-In Required</div>
+          <p className="text-xs text-text-secondary">
+            Sign in to view and manage the isolated UTA 7-Engine Portfolio, backtest runs, and
+            subaccount settings.
+          </p>
+        </div>
+        {onOpenAuth && (
+          <button
+            type="button"
+            onClick={onOpenAuth}
+            className="rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-white hover:bg-accent-primary-hover shrink-0"
+          >
+            Sign In
+          </button>
+        )}
       </div>
     );
   }
@@ -938,13 +1266,21 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                           min="0"
                           max="3"
                           aria-label={`${sleeve.displayName} weight`}
-                          value={weight}
+                          value={draftWeightInputs[id]}
                           onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setDraftWeights((prev) => ({
+                            const raw = e.target.value;
+                            dirtySectionsRef.current.sleeves = true;
+                            setDraftWeightInputs((prev) => ({
                               ...prev,
-                              [id]: Number.isFinite(val) ? val : 0,
+                              [id]: raw,
                             }));
+                            const val = parseFloat(raw);
+                            if (raw.trim() !== '' && Number.isFinite(val)) {
+                              setDraftWeights((prev) => ({
+                                ...prev,
+                                [id]: val,
+                              }));
+                            }
                           }}
                           className="w-24 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary focus:border-accent-primary focus:outline-none min-h-[36px]"
                         />
@@ -958,9 +1294,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                           aria-checked={enabled}
                           aria-label={`Toggle ${sleeve.displayName}`}
                           data-testid={`uta-toggle-${id}`}
-                          onClick={() =>
-                            setDraftToggles((prev) => ({ ...prev, [id]: !prev[id] }))
-                          }
+                          onClick={() => {
+                            dirtySectionsRef.current.sleeves = true;
+                            setDraftToggles((prev) => ({ ...prev, [id]: !prev[id] }));
+                          }}
                           className={`rounded-md border px-3 py-1.5 text-xs font-mono font-semibold transition-colors min-h-[36px] min-w-[78px] ${
                             enabled
                               ? hasCriticalWarning
@@ -1043,7 +1380,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     max="100"
                     step="1"
                     value={labRebalFeeBps}
-                    onChange={(e) => handleFiniteNumberChange(e, setLabRebalFeeBps)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.lab = true;
+                      handleFiniteNumberChange(e, setLabRebalFeeBps);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1055,7 +1395,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     max="100"
                     step="0.5"
                     value={labBorrowAprPct}
-                    onChange={(e) => handleFiniteNumberChange(e, setLabBorrowAprPct)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.lab = true;
+                      handleFiniteNumberChange(e, setLabBorrowAprPct);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 font-mono text-xs tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1141,7 +1484,12 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                           }`}
                         >
                           {selectedRun.dataSourceMode === 'BYBIT_REAL'
-                            ? 'BYBIT_REAL · 20 ACTIVE PERPS'
+                            ? (() => {
+                                const symCount = deriveRunSymbolCount(selectedRun);
+                                return symCount
+                                  ? `BYBIT_REAL · ${symCount} ACTIVE PERPS`
+                                  : 'BYBIT_REAL · ACTIVE PERPS';
+                              })()
                             : 'SYNTHETIC_DEMO (NOT REAL BYBIT)'}
                         </span>
                       </div>
@@ -1152,22 +1500,22 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={`/api/uta-portfolio/runs/${encodeURIComponent(selectedRun.id)}/export-spec`}
-                        download={`${selectedRun.id}.portfolio.json`}
+                      <button
+                        type="button"
+                        onClick={() => handleExportRunSpec(selectedRun)}
                         className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[34px]"
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Export Spec</span>
-                      </a>
-                      <a
-                        href={`/api/uta-portfolio/runs/${encodeURIComponent(selectedRun.id)}/export-trades.csv`}
-                        download={`${selectedRun.id}.trades.csv`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleExportRunTradesCsv(selectedRun)}
                         className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[34px]"
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Trades CSV</span>
-                      </a>
+                      </button>
                       {state.recentRuns.length > 1 && (
                         <select
                           aria-label="Select saved UTA backtest run"
@@ -1253,7 +1601,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                             {formatUsd(row.grossPnlUsdt)}
                           </td>
                           <td className="px-3 py-2.5 text-right text-text-muted">
-                            -{formatUsd(row.feesUsdt)}
+                            {formatFeeUsd(row.feesUsdt)}
                           </td>
                           <td className="px-3 py-2.5 text-right text-text-secondary">
                             {formatUsd(row.fundingUsdt)}
@@ -1388,7 +1736,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     required
                     placeholder="e.g. bybit-sub-uta-full7"
                     value={subaccountId}
-                    onChange={(e) => setSubaccountId(e.target.value)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.subaccount = true;
+                      setSubaccountId(e.target.value);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1399,7 +1750,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     required
                     placeholder="e.g. UTA Full7 Isolated Sub"
                     value={subaccountLabel}
-                    onChange={(e) => setSubaccountLabel(e.target.value)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.subaccount = true;
+                      setSubaccountLabel(e.target.value);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1412,7 +1766,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     type="text"
                     placeholder="Numeric subaccount UID"
                     value={bybitUid}
-                    onChange={(e) => setBybitUid(e.target.value)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.subaccount = true;
+                      setBybitUid(e.target.value);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1420,7 +1777,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   <span>Link Existing Account (optional)</span>
                   <select
                     value={linkedAccountId}
-                    onChange={(e) => setLinkedAccountId(e.target.value)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.subaccount = true;
+                      setLinkedAccountId(e.target.value);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-text-primary min-h-[38px]"
                   >
                     <option value="">Standalone API key (recommended)</option>
@@ -1441,7 +1801,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     autoComplete="off"
                     placeholder="Encrypted at rest on server"
                     value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.subaccount = true;
+                      setApiKey(e.target.value);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1452,7 +1815,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     autoComplete="off"
                     placeholder="Encrypted at rest on server"
                     value={apiSecret}
-                    onChange={(e) => setApiSecret(e.target.value)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.subaccount = true;
+                      setApiSecret(e.target.value);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1489,7 +1855,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   <select
                     aria-label="UTA Engine Mode"
                     value={targetMode}
-                    onChange={(e) => setTargetMode(e.target.value as UtaPortfolioMode)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.safety = true;
+                      setTargetMode(e.target.value as UtaPortfolioMode);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary min-h-[38px]"
                   >
                     <option value="BACKTEST_ONLY">BACKTEST_ONLY (Disabled)</option>
@@ -1503,7 +1872,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   <button
                     type="button"
                     disabled={targetMode === 'BACKTEST_ONLY'}
-                    onClick={() => setTargetEnabled((v) => !v)}
+                    onClick={() => {
+                      dirtySectionsRef.current.safety = true;
+                      setTargetEnabled((v) => !v);
+                    }}
                     className={`rounded-md border px-3 py-2 text-xs font-mono font-semibold text-left min-h-[38px] disabled:opacity-45 ${
                       targetEnabled && targetMode !== 'BACKTEST_ONLY'
                         ? 'border-semantic-green/50 bg-semantic-green-muted/35 text-semantic-green'
@@ -1541,7 +1913,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                     max="5.0"
                     step="0.1"
                     value={probeMmrBuffer}
-                    onChange={(e) => handleFiniteNumberChange(e, setProbeMmrBuffer)}
+                    onChange={(e) => {
+                      dirtySectionsRef.current.safety = true;
+                      handleFiniteNumberChange(e, setProbeMmrBuffer);
+                    }}
                     className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
                   />
                 </label>
@@ -1552,7 +1927,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setShortCapEnabled((v) => !v)}
+                    onClick={() => {
+                      dirtySectionsRef.current.safety = true;
+                      setShortCapEnabled((v) => !v);
+                    }}
                     className={`rounded border px-2.5 py-1 text-[11px] font-mono font-semibold ${
                       shortCapEnabled
                         ? 'border-semantic-green/50 bg-semantic-green-muted/35 text-semantic-green'
@@ -1571,7 +1949,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       min="0"
                       step="500000"
                       value={shortCapEquityThreshold}
-                      onChange={(e) => handleFiniteNumberChange(e, setShortCapEquityThreshold)}
+                      onChange={(e) => {
+                        dirtySectionsRef.current.safety = true;
+                        handleFiniteNumberChange(e, setShortCapEquityThreshold);
+                      }}
                       className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
                     />
                   </label>
@@ -1582,7 +1963,10 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       min="1000"
                       step="25000"
                       value={shortCapMaxPerSlot}
-                      onChange={(e) => handleFiniteNumberChange(e, setShortCapMaxPerSlot)}
+                      onChange={(e) => {
+                        dirtySectionsRef.current.safety = true;
+                        handleFiniteNumberChange(e, setShortCapMaxPerSlot);
+                      }}
                       className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
                     />
                   </label>
@@ -1634,7 +2018,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                       !spec.subaccount.dedicatedSubaccountId ||
                       !spec.subaccount.hasStoredCredentials
                     }
-                    onClick={() => void handleEmergencyFlatten()}
+                    onClick={() => setFlattenConfirmOpen(true)}
                     data-testid="uta-emergency-flatten-btn"
                     className="inline-flex items-center justify-center gap-1.5 rounded-md border border-semantic-red/60 bg-semantic-red-muted/35 px-3 py-2 text-xs font-semibold text-semantic-red hover:bg-semantic-red-muted/55 disabled:opacity-45 min-h-[38px]"
                   >
@@ -1695,7 +2079,78 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
           onRunPaperEval={handleRunPaperEval}
           evaluatingPaper={evaluatingPaper}
           refreshSignal={historyRefreshSignal}
+          onAuthorizedGet={onAuthorizedGet}
         />
+      )}
+
+      {/* Explicit Emergency Flatten Confirmation Modal */}
+      {flattenConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="uta-flatten-confirm-title"
+          data-testid="uta-flatten-confirm-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+        >
+          <div className="w-full max-w-md rounded-lg border border-semantic-red/60 bg-surface-elevated p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="h-5 w-5 text-semantic-red shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1">
+                <h3
+                  id="uta-flatten-confirm-title"
+                  className="text-sm font-semibold text-text-primary"
+                >
+                  Confirm Emergency Flatten (Dedicated UTA Subaccount)
+                </h3>
+                <p className="text-xs text-text-secondary leading-relaxed">
+                  This will cancel open orders, close all open linear perpetual positions on the
+                  dedicated UTA subaccount, and disable the UTA scheduler.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-md border border-border-subtle bg-surface p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-text-muted">Dedicated Subaccount</span>
+                <span className="font-mono font-semibold text-text-primary">
+                  {spec.subaccount.dedicatedSubaccountId}
+                  {spec.subaccount.subaccountLabel ? ` (${spec.subaccount.subaccountLabel})` : ''}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-text-muted">Spot BTC Collateral</span>
+                <span
+                  className={`font-mono font-semibold ${
+                    flattenIncludeSpotBtc ? 'text-semantic-red' : 'text-semantic-amber'
+                  }`}
+                >
+                  {flattenIncludeSpotBtc
+                    ? 'WILL BE SOLD TO USDT'
+                    : 'KEPT UNTOUCHED'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setFlattenConfirmOpen(false)}
+                className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[36px]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={flattening}
+                data-testid="uta-flatten-confirm-submit-btn"
+                onClick={() => void handleEmergencyFlatten()}
+                className="rounded-md bg-semantic-red px-3.5 py-2 text-xs font-semibold text-white hover:bg-semantic-red/90 disabled:opacity-50 min-h-[36px]"
+              >
+                {flattening ? 'Flattening...' : 'Confirm Flatten'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

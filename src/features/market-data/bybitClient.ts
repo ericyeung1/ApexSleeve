@@ -886,17 +886,23 @@ export class BybitV5Client {
     marginMode: 'CROSS' | 'ISOLATED' = 'ISOLATED'
   ): Promise<void> {
     const safeLeverage = Math.max(1, Math.floor(Number.isFinite(leverage) ? leverage : 1));
-    if (marginMode === 'ISOLATED') {
-      try {
-        await this.privateRequest('POST', '/v5/position/switch-isolated', {
-          category: 'linear',
-          symbol,
-          tradeMode: 1,
-          buyLeverage: String(safeLeverage),
-          sellLeverage: String(safeLeverage),
-        });
-      } catch {
-        // Bybit UTA 2.0 / Demo ignores per-symbol switch-isolated or returns 110026 when already set
+    const tradeMode = marginMode === 'ISOLATED' ? 1 : 0;
+    try {
+      await this.privateRequest('POST', '/v5/position/switch-isolated', {
+        category: 'linear',
+        symbol,
+        tradeMode,
+        buyLeverage: String(safeLeverage),
+        sellLeverage: String(safeLeverage),
+      });
+    } catch (err) {
+      const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (
+        !isBybitAlreadySetError(retCode, msg) &&
+        !isBybitDemoBenignSettingError(this.mode, retCode, msg)
+      ) {
+        throw err;
       }
     }
     try {
@@ -906,8 +912,15 @@ export class BybitV5Client {
         buyLeverage: String(safeLeverage),
         sellLeverage: String(safeLeverage),
       });
-    } catch {
-      // Ignore leverage-not-modified error code (110043)
+    } catch (err) {
+      const retCode = err instanceof BybitRequestError ? err.retCode : undefined;
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (
+        !isBybitAlreadySetError(retCode, msg) &&
+        !isBybitDemoBenignSettingError(this.mode, retCode, msg)
+      ) {
+        throw err;
+      }
     }
   }
 

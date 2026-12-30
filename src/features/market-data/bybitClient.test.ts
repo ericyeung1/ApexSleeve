@@ -686,11 +686,14 @@ describe('Bybit Demo/Live V5 execution parity for IDLS-v2 Quarterly + 1xL BTC Sp
       const client = new BybitV5Client('DEMO', 'k', 's', 5000, createNoopCallbacks());
 
       await client.ensureMarginModeAndLeverage('WIFUSDT', 5, 'CROSS');
-      assert.equal(
-        requests.some((r) => r.url.includes('/v5/position/switch-isolated')),
-        false,
-        'CROSS margin on UTA 2.0 / Demo must skip /v5/position/switch-isolated'
+      const switchIsoReq = requests.find((r) => r.url.includes('/v5/position/switch-isolated'));
+      assert.ok(
+        switchIsoReq,
+        'CROSS margin must explicitly call /v5/position/switch-isolated with tradeMode: 0'
       );
+      assert.equal(switchIsoReq.body.tradeMode, 0);
+      assert.equal(switchIsoReq.body.buyLeverage, '5');
+      assert.equal(switchIsoReq.body.sellLeverage, '5');
       const levReq = requests.find((r) => r.url.includes('/v5/position/set-leverage'));
       assert.ok(levReq);
       assert.equal(levReq.body.buyLeverage, '5');

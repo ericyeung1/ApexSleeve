@@ -669,6 +669,36 @@ export class ExecutionRepository {
     return Boolean(fundingRow);
   }
 
+  public getOrderFillSummary(orderId: string): {
+    count: number;
+    totalQty: number;
+    syntheticCount: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) as cnt,
+                COALESCE(SUM(qty), 0) as total_qty,
+                COALESCE(SUM(CASE WHEN exec_id IS NULL THEN 1 ELSE 0 END), 0) as synth_cnt
+         FROM fills
+         WHERE account_id = ? AND order_id = ?`
+      )
+      .get(this.accountId, orderId) as
+      | { cnt: number; total_qty: number; synth_cnt: number }
+      | undefined;
+    return {
+      count: Number(row?.cnt ?? 0),
+      totalQty: Number(row?.total_qty ?? 0),
+      syntheticCount: Number(row?.synth_cnt ?? 0),
+    };
+  }
+
+  public deleteSyntheticFillsForOrder(orderId: string): number {
+    const info = this.db
+      .prepare('DELETE FROM fills WHERE account_id = ? AND order_id = ? AND exec_id IS NULL')
+      .run(this.accountId, orderId);
+    return info.changes;
+  }
+
   public recordFill(fill: {
     id: string;
     execId?: string | null;

@@ -8,6 +8,8 @@ export const DEFAULT_TRADING_SYMBOLS = [
   'DOGEUSDT',
 ] as const;
 
+export const MAX_TRADING_SYMBOLS_PER_ACCOUNT = 1500;
+
 export const SUPPORTED_TRADING_SYMBOLS = [
   'BTCUSDT',
   'ETHUSDT',
@@ -166,7 +168,7 @@ export const BotConfigSchema = z.object({
   tradingSymbols: z
     .array(SymbolSchema)
     .min(1)
-    .max(1500)
+    .max(MAX_TRADING_SYMBOLS_PER_ACCOUNT)
     .default(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']),
   activeCustomStrategyId: z.string().nullable().optional(),
 });
@@ -179,7 +181,7 @@ export const UpdateBotConfigInputSchema = BotConfigSchema.partial()
     lastRebalanceAt: true,
   })
   .extend({
-    tradingSymbols: z.array(SymbolSchema).min(1).max(1500).optional(),
+    tradingSymbols: z.array(SymbolSchema).min(1).max(MAX_TRADING_SYMBOLS_PER_ACCOUNT).optional(),
     activeCustomStrategyId: z.string().nullable().optional(),
     disableDrawdownAutoFlatten: z.boolean().optional(),
     utaMaxMmRatePct: z.number().min(20).max(95).optional(),

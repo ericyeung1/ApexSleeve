@@ -247,6 +247,11 @@ export default function App() {
     [guardWrite, socket]
   );
 
+  const handleUtaAuthorizedGet = useCallback(
+    <T,>(url: string) => socket.authorizedRequest<T>(url, 'GET' as never),
+    [socket]
+  );
+
   const handleSendDigest = useCallback(
     (accountId?: string) =>
       guardWrite(() =>
@@ -340,6 +345,8 @@ export default function App() {
               latestStrategyAction={socket.latestStrategyAction}
               onTriggerScanSnapshot={handleTriggerScanSnapshot}
               onOpenFullHistory={handleOpenFullHistory}
+              authStatus={socket.authStatus}
+              onAuthorizedGet={handleUtaAuthorizedGet}
             />
           )}
 
@@ -434,6 +441,9 @@ export default function App() {
                 <Suspense fallback={<DashboardSkeleton />}>
                   <UtaPortfolioView
                     onAuthorizedRequest={handleLabWriteRequest}
+                    onAuthorizedGet={handleUtaAuthorizedGet}
+                    authStatus={socket.authStatus}
+                    onOpenAuth={() => setAuthModalOpen(true)}
                     initialSubTab={openHistoryOnSleeves ? 'history' : 'sleeves'}
                   />
                 </Suspense>

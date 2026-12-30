@@ -27,7 +27,7 @@ export const DEFAULT_UTA_BYBIT_UNIVERSE: readonly string[] = [
   'NEARUSDT',
   'APTUSDT',
   'WIFUSDT',
-  'PEPEUSDT',
+  '1000PEPEUSDT',
 ];
 
 interface BybitV5Envelope<T> {
@@ -90,6 +90,7 @@ async function fetchJsonWithBackoff<T>(
         !(err instanceof Error) ||
         (err as { retryable?: boolean }).retryable === true ||
         err.name === 'AbortError' ||
+        err.name === 'TimeoutError' ||
         err.name === 'TypeError';
       attempt += 1;
       if (!isRetryable || attempt >= maxRetries) {
@@ -99,6 +100,20 @@ async function fetchJsonWithBackoff<T>(
       delayMs *= 2;
     }
   }
+}
+
+function createSharedPacer(minIntervalMs: number): () => Promise<void> {
+  let nextSlotAt = 0;
+  return async () => {
+    if (minIntervalMs <= 0) return;
+    const now = Date.now();
+    const scheduled = Math.max(now, nextSlotAt);
+    nextSlotAt = scheduled + minIntervalMs;
+    const waitMs = scheduled - now;
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  };
 }
 
 /**
@@ -114,6 +129,7 @@ export async function fetchPaginatedBybitLinearKlines(opts: {
   fetchImpl?: typeof fetch;
   minRequestIntervalMs?: number;
   nowMs?: number;
+  paceRequest?: () => Promise<void>;
 }): Promise<UtaBar[]> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const intervalMs = opts.interval === '240' ? FOUR_HOURS_MS : ONE_DAY_MS;
@@ -131,7 +147,9 @@ export async function fetchPaginatedBybitLinearKlines(opts: {
   const maxPages = Math.min(12, Math.ceil(opts.barsNeeded / 950) + 2);
 
   for (let page = 0; page < maxPages && byOpen.size < opts.barsNeeded; page += 1) {
-    if (page > 0 && paceMs > 0) {
+    if (opts.paceRequest) {
+      await opts.paceRequest();
+    } else if (page > 0 && paceMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, paceMs));
     }
     const pageLimit = Math.min(1000, Math.max(50, opts.barsNeeded - byOpen.size + 10));
@@ -215,6 +233,7 @@ export async function fetchDailyFundingSumsBybit(opts: {
   endTimeMs: number;
   fetchImpl?: typeof fetch;
   minRequestIntervalMs?: number;
+  paceRequest?: () => Promise<void>;
 }): Promise<{ funding24hByDayOpenMs: Map<number, number>; pointsCount: number }> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const paceMs = opts.minRequestIntervalMs ?? 50;
@@ -222,9 +241,14 @@ export async function fetchDailyFundingSumsBybit(opts: {
   const seen = new Map<number, number>();
   let endCursor = Math.floor(opts.endTimeMs);
 
-  // Up to 24 pages (~4,800 settlements -> >4 years for 8h or ~200 days for 1h); exits early once oldest < startTimeMs
-  for (let page = 0; page < 24 && endCursor >= opts.startTimeMs; page += 1) {
-    if (page > 0 && paceMs > 0) {
+  const maxPages = Math.max(
+    24,
+    Math.ceil(((opts.endTimeMs - opts.startTimeMs) / 3_600_000 + 48) / 200)
+  );
+  for (let page = 0; page < maxPages && endCursor >= opts.startTimeMs; page += 1) {
+    if (opts.paceRequest) {
+      await opts.paceRequest();
+    } else if (page > 0 && paceMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, paceMs));
     }
     const params = new URLSearchParams({
@@ -322,6 +346,8 @@ export async function loadRealBybitUtaDataset(
 ): Promise<RealBybitDatasetLoadResult> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const baseUrl = opts.publicBybitClient.getPublicRestBaseUrl();
+  const nowMs = Date.now();
+  const paceRequest = createSharedPacer(opts.minRequestIntervalMs ?? 50);
   const warmupDays = 100; // 600 4H bars for EMA200 / qv_med20 / prem_z540 warmup
   const totalDaysNeeded = warmupDays + Math.max(30, opts.days);
   const total4hBarsNeeded = totalDaysNeeded * 6;
@@ -355,6 +381,8 @@ export async function loadRealBybitUtaDataset(
     spreadBps: btcSpread,
     fetchImpl,
     minRequestIntervalMs: opts.minRequestIntervalMs,
+    nowMs,
+    paceRequest,
   });
   const btc1d = await fetchPaginatedBybitLinearKlines({
     baseUrl,
@@ -364,6 +392,8 @@ export async function loadRealBybitUtaDataset(
     spreadBps: btcSpread,
     fetchImpl,
     minRequestIntervalMs: opts.minRequestIntervalMs,
+    nowMs,
+    paceRequest,
   });
 
   if (btc1d.length < 35 || btc4h.length < 120) {
@@ -404,13 +434,17 @@ export async function loadRealBybitUtaDataset(
 
   let totalPremBarsUsed = 0;
   let totalFundingPointsUsed = 0;
+  const missingFundingSymbols: string[] = [];
   const loadedSymbols: string[] = [];
 
   // Helper to fetch/load prem_4h from PremDataService & pass directly into dataset
+  const latestBtc4hOpen = btc4h[btc4h.length - 1]?.openTime ?? 0;
   const loadPrem4hForSymbol = async (sym: string): Promise<Prem4hBar[]> => {
     const premTarget = Math.min(6000, Math.max(700, total4hBarsNeeded));
     let cached = opts.premData.getCachedPrem4h(sym, premTarget);
-    const needsFetch = opts.refreshPrem4h === true || cached.length < Math.min(btc4h.length, premTarget);
+    const latestCachedOpen = cached.length > 0 ? cached[cached.length - 1].openTime : 0;
+    const needsFetch =
+      opts.refreshPrem4h === true || cached.length === 0 || latestCachedOpen < latestBtc4hOpen;
     if (needsFetch) {
       try {
         await opts.premData.fetchPrem4hForSymbol(sym, { limit: premTarget });
@@ -430,8 +464,12 @@ export async function loadRealBybitUtaDataset(
     endTimeMs: rangeEndMs,
     fetchImpl,
     minRequestIntervalMs: opts.minRequestIntervalMs,
+    paceRequest,
   }).catch(() => ({ funding24hByDayOpenMs: new Map<number, number>(), pointsCount: 0 }));
   totalFundingPointsUsed += btcFunding.pointsCount;
+  if (btcFunding.pointsCount === 0 || btcFunding.funding24hByDayOpenMs.size < Math.floor(btc1d.length * 0.5)) {
+    missingFundingSymbols.push('BTCUSDT');
+  }
 
   bars4hBySymbol['BTCUSDT'] = btc4h;
   bars1dBySymbol['BTCUSDT'] = btc1d.map((b) => ({
@@ -458,6 +496,8 @@ export async function loadRealBybitUtaDataset(
           spreadBps,
           fetchImpl,
           minRequestIntervalMs: opts.minRequestIntervalMs,
+          nowMs,
+          paceRequest,
         }),
         fetchPaginatedBybitLinearKlines({
           baseUrl,
@@ -467,6 +507,8 @@ export async function loadRealBybitUtaDataset(
           spreadBps,
           fetchImpl,
           minRequestIntervalMs: opts.minRequestIntervalMs,
+          nowMs,
+          paceRequest,
         }),
         fetchDailyFundingSumsBybit({
           baseUrl,
@@ -475,11 +517,18 @@ export async function loadRealBybitUtaDataset(
           endTimeMs: rangeEndMs,
           fetchImpl,
           minRequestIntervalMs: opts.minRequestIntervalMs,
+          paceRequest,
         }).catch(() => ({ funding24hByDayOpenMs: new Map<number, number>(), pointsCount: 0 })),
       ]);
 
       if (raw4h.length < 30 || raw1d.length < 15) continue;
       totalFundingPointsUsed += fundingRes.pointsCount;
+      if (
+        fundingRes.pointsCount === 0 ||
+        fundingRes.funding24hByDayOpenMs.size < Math.floor(raw1d.length * 0.5)
+      ) {
+        missingFundingSymbols.push(sym);
+      }
 
       const map4h = new Map<number, UtaBar>();
       for (const b of raw4h) map4h.set(b.openTime, b);
@@ -547,7 +596,11 @@ export async function loadRealBybitUtaDataset(
 
   const startDate = new Date(timestamps1d[0]).toISOString().slice(0, 10);
   const endDate = new Date(timestamps1d[timestamps1d.length - 1]).toISOString().slice(0, 10);
-  const note = `Real Bybit V5 linear (${loadedSymbols.length} active perps, max 20 — survivorship-biased, no delisted coins; live-pipeline validation only, not full multi-year Colab BY_FULL_INV_D benchmark · ${btc4h.length} 4H / ${btc1d.length} 1D bars, ${totalPremBarsUsed} prem_4h bars, ${totalFundingPointsUsed} funding settlements, ${startDate}..${endDate})`;
+  const fundingCoverageNote =
+    missingFundingSymbols.length > 0
+      ? ` · partial/missing funding history on ${missingFundingSymbols.length} symbol(s): ${missingFundingSymbols.slice(0, 5).join(', ')}${missingFundingSymbols.length > 5 ? '…' : ''}`
+      : '';
+  const note = `Real Bybit V5 linear (${loadedSymbols.length} active perps, max 20 — survivorship-biased, no delisted coins; live-pipeline validation only, not full multi-year Colab BY_FULL_INV_D benchmark · ${btc4h.length} 4H / ${btc1d.length} 1D bars, ${totalPremBarsUsed} prem_4h bars, ${totalFundingPointsUsed} funding settlements, ${startDate}..${endDate}${fundingCoverageNote})`;
 
   return {
     dataset: {

@@ -78,6 +78,7 @@ export interface UtaActionQueryFilters {
 export class UtaPortfolioRepository {
   private logInsertCount = 0;
   private actionInsertCount = 0;
+  private lastCorruptSpecLogged: string | null = null;
 
   constructor(private readonly db: Database.Database) {
     this.ensureSchema();
@@ -90,7 +91,7 @@ export class UtaPortfolioRepository {
         spec_json TEXT NOT NULL,
         credentials_enc TEXT,
         paper_equity_usdt REAL NOT NULL DEFAULT 10000,
-        paper_usdt_cash_usdt REAL NOT NULL DEFAULT 5000,
+        paper_usdt_cash_usdt REAL NOT NULL DEFAULT 10000,
         paper_spot_btc_qty REAL NOT NULL DEFAULT 0,
         last_evaluated_at INTEGER,
         last_rebalance_date_utc TEXT,
@@ -226,6 +227,55 @@ export class UtaPortfolioRepository {
     }
   }
 
+  private parseStoredSpecJson(rawSpecJson: string): {
+    spec: UtaPortfolioSpec;
+    corrupt: boolean;
+    reason?: string;
+  } {
+    let rawObj: unknown;
+    try {
+      rawObj = JSON.parse(rawSpecJson);
+    } catch (err) {
+      const reason = `Failed to JSON.parse uta_portfolio_configs.spec_json: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      return { spec: createDefaultUtaPortfolioSpec(), corrupt: true, reason };
+    }
+
+    const parsed = UtaPortfolioSpecSchema.safeParse(rawObj);
+    if (parsed.success) {
+      return { spec: parsed.data, corrupt: false };
+    }
+
+    const fallback = createDefaultUtaPortfolioSpec();
+    // Preserve valid subaccount metadata from incompatible/partial spec_json if present
+    if (rawObj && typeof rawObj === 'object' && 'subaccount' in rawObj) {
+      const subObj = (rawObj as Record<string, unknown>).subaccount;
+      if (subObj && typeof subObj === 'object') {
+        const subParsed = UtaPortfolioSpecSchema.shape.subaccount.safeParse(subObj);
+        if (subParsed.success) {
+          fallback.subaccount = subParsed.data;
+        }
+      }
+    }
+    const reason = `Stored uta_portfolio_configs.spec_json failed schema validation: ${parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || 'root'}: ${i.message}`)
+      .join('; ')}`;
+    return { spec: fallback, corrupt: true, reason };
+  }
+
+  private logCorruptSpecOnce(rawSpecJson: string, reason: string): void {
+    if (this.lastCorruptSpecLogged === rawSpecJson) return;
+    this.lastCorruptSpecLogged = rawSpecJson;
+    console.error('[UtaPortfolioRepo]', reason);
+    try {
+      this.appendLog('ERROR', 'ConfigRepo', reason);
+    } catch {
+      // Avoid cascading failure if logging fails
+    }
+  }
+
   public getOrCreateConfig(): StoredUtaConfigRecord {
     const row = this.db
       .prepare(
@@ -253,10 +303,14 @@ export class UtaPortfolioRepository {
       | undefined;
 
     if (row) {
-      const parsed = UtaPortfolioSpecSchema.safeParse(JSON.parse(row.spec_json));
-      const spec = parsed.success ? parsed.data : createDefaultUtaPortfolioSpec();
+      const parsed = this.parseStoredSpecJson(row.spec_json);
+      if (parsed.corrupt) {
+        this.logCorruptSpecOnce(row.spec_json, parsed.reason ?? 'Corrupt spec_json detected');
+      } else {
+        this.lastCorruptSpecLogged = null;
+      }
       return {
-        spec,
+        spec: parsed.spec,
         credentialsEnc: row.credentials_enc,
         paperEquityUsdt: row.paper_equity_usdt,
         paperUsdtCashUsdt: row.paper_usdt_cash_usdt,
@@ -316,6 +370,12 @@ export class UtaPortfolioRepository {
     }
   ): StoredUtaConfigRecord {
     const existing = this.getOrCreateConfig();
+    const rawRow = this.db
+      .prepare('SELECT spec_json FROM uta_portfolio_configs WHERE id = 1')
+      .get() as { spec_json: string } | undefined;
+    const rawCheck = rawRow ? this.parseStoredSpecJson(rawRow.spec_json) : null;
+    const existingCorrupt = Boolean(rawCheck?.corrupt);
+
     const validated = UtaPortfolioSpecSchema.parse(spec);
     const now = Date.now();
     const nextCreds =
@@ -348,6 +408,19 @@ export class UtaPortfolioRepository {
         ? patch.lastLiveReconcileAt
         : existing.lastLiveReconcileAt;
 
+    // Never silently overwrite corrupt/incompatible spec_json or subaccount metadata on unrelated patches.
+    const preserveCorruptSpec = existingCorrupt && patch?.credentialsEnc === undefined;
+    const specJsonToPersist = preserveCorruptSpec && rawRow
+      ? rawRow.spec_json
+      : JSON.stringify(validated);
+
+    if (preserveCorruptSpec) {
+      const msg =
+        'Refused to silently overwrite corrupt/incompatible uta_portfolio_configs.spec_json on unrelated patch; preserved existing spec_json.';
+      console.error('[UtaPortfolioRepo]', msg);
+      this.appendLog('ERROR', 'ConfigRepo', msg);
+    }
+
     this.db
       .prepare(
         `UPDATE uta_portfolio_configs
@@ -366,7 +439,7 @@ export class UtaPortfolioRepository {
          WHERE id = 1`
       )
       .run(
-        JSON.stringify(validated),
+        specJsonToPersist,
         nextCreds,
         nextEquity,
         nextCash,
@@ -381,7 +454,7 @@ export class UtaPortfolioRepository {
       );
 
     return {
-      spec: validated,
+      spec: preserveCorruptSpec ? existing.spec : validated,
       credentialsEnc: nextCreds,
       paperEquityUsdt: nextEquity,
       paperUsdtCashUsdt: nextCash,
@@ -497,7 +570,8 @@ export class UtaPortfolioRepository {
           p.unrealizedPnlUsdt,
           p.cumulativeFundingUsdt,
           p.openedAt,
-          p.entryDayUtc ?? new Date(p.openedAt).toISOString().slice(0, 10),
+          p.entryDayUtc ??
+            (Number.isFinite(p.openedAt) ? new Date(p.openedAt).toISOString().slice(0, 10) : ''),
           p.holdDays ?? 0,
           p.orderId ?? null
         );
@@ -561,7 +635,9 @@ export class UtaPortfolioRepository {
       unrealizedPnlUsdt: r.unrealized_pnl_usdt,
       cumulativeFundingUsdt: r.cumulative_funding_usdt,
       openedAt: r.opened_at,
-      entryDayUtc: r.entry_day_utc ?? new Date(r.opened_at).toISOString().slice(0, 10),
+      entryDayUtc:
+        r.entry_day_utc ??
+        (Number.isFinite(r.opened_at) ? new Date(r.opened_at).toISOString().slice(0, 10) : ''),
       holdDays: r.hold_days ?? 0,
       orderId: r.order_id ?? null,
     }));
@@ -627,24 +703,38 @@ export class UtaPortfolioRepository {
       completed_at: number;
     }>;
 
-    return rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      status: r.status,
-      dataSourceMode: r.data_source_mode ?? 'SYNTHETIC_DEMO',
-      dataSourceNote: r.data_source_note ?? '',
-      days: r.days,
-      initialEquityUsdt: r.initial_equity_usdt,
-      finalEquityUsdt: r.final_equity_usdt,
-      totalReturnPct: r.total_return_pct,
-      cagrPct: r.cagr_pct,
-      sharpe: r.sharpe,
-      maxDrawdownPct: r.max_drawdown_pct,
-      totalTrades: r.total_trades,
-      enabledSleeves: JSON.parse(r.enabled_sleeves_json),
-      createdAt: r.created_at,
-      completedAt: r.completed_at,
-    }));
+    return rows.map((r) => {
+      let enabledSleeves: UtaSleeveId[] = [];
+      try {
+        const parsed = JSON.parse(r.enabled_sleeves_json);
+        if (Array.isArray(parsed)) {
+          enabledSleeves = parsed.filter((s): s is UtaSleeveId => typeof s === 'string') as UtaSleeveId[];
+        }
+      } catch (err) {
+        console.error(
+          `[UtaPortfolioRepo] Corrupt enabled_sleeves_json for run ${r.id}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+      return {
+        id: r.id,
+        name: r.name,
+        status: r.status,
+        dataSourceMode: r.data_source_mode ?? 'SYNTHETIC_DEMO',
+        dataSourceNote: r.data_source_note ?? '',
+        days: r.days,
+        initialEquityUsdt: r.initial_equity_usdt,
+        finalEquityUsdt: r.final_equity_usdt,
+        totalReturnPct: r.total_return_pct,
+        cagrPct: r.cagr_pct,
+        sharpe: r.sharpe,
+        maxDrawdownPct: r.max_drawdown_pct,
+        totalTrades: r.total_trades,
+        enabledSleeves,
+        createdAt: r.created_at,
+        completedAt: r.completed_at,
+      };
+    });
   }
 
   public getLabRun(id: string): UtaLabRunDetail | null {
@@ -654,12 +744,21 @@ export class UtaPortfolioRepository {
       | { detail_json: string; data_source_mode: UtaLabDataSourceMode | null; data_source_note: string | null }
       | undefined;
     if (!row) return null;
-    const parsed = JSON.parse(row.detail_json) as UtaLabRunDetail;
-    return {
-      ...parsed,
-      dataSourceMode: parsed.dataSourceMode ?? row.data_source_mode ?? 'SYNTHETIC_DEMO',
-      dataSourceNote: parsed.dataSourceNote ?? row.data_source_note ?? '',
-    };
+    try {
+      const parsed = JSON.parse(row.detail_json) as UtaLabRunDetail;
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        ...parsed,
+        dataSourceMode: parsed.dataSourceMode ?? row.data_source_mode ?? 'SYNTHETIC_DEMO',
+        dataSourceNote: parsed.dataSourceNote ?? row.data_source_note ?? '',
+      };
+    } catch (err) {
+      console.error(
+        `[UtaPortfolioRepo] Corrupt detail_json for run ${id}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      return null;
+    }
   }
 
   public appendLog(
@@ -788,19 +887,23 @@ export class UtaPortfolioRepository {
       where.push('outcome = ?');
       params.push(filters.outcome);
     }
+    const escapeLike = (v: string): string => v.replace(/[\\%_]/g, '\\$&');
+
     if (filters.symbol) {
       const symUpper = filters.symbol.trim().toUpperCase();
       if (symUpper) {
-        where.push('(UPPER(COALESCE(symbol, \'\')) = ? OR UPPER(symbols_scanned_json) LIKE ?)');
-        params.push(symUpper, `%"${symUpper}"%`);
+        where.push(
+          "(UPPER(COALESCE(symbol, '')) = ? OR UPPER(symbols_scanned_json) LIKE ? ESCAPE '\\')"
+        );
+        params.push(symUpper, `%"${escapeLike(symUpper)}"%`);
       }
     }
     if (filters.search) {
       const q = filters.search.trim().toLowerCase();
       if (q) {
-        const pattern = `%${q}%`;
+        const pattern = `%${escapeLike(q)}%`;
         where.push(
-          '(LOWER(summary) LIKE ? OR LOWER(action_type) LIKE ? OR LOWER(sleeve_id) LIKE ? OR LOWER(COALESCE(symbol, \'\')) LIKE ? OR LOWER(symbols_scanned_json) LIKE ?)'
+          "(LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(action_type) LIKE ? ESCAPE '\\' OR LOWER(sleeve_id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(symbol, '')) LIKE ? ESCAPE '\\' OR LOWER(symbols_scanned_json) LIKE ? ESCAPE '\\')"
         );
         params.push(pattern, pattern, pattern, pattern, pattern);
       }
@@ -811,8 +914,16 @@ export class UtaPortfolioRepository {
       .prepare(`SELECT COUNT(*) AS cnt FROM uta_portfolio_actions ${whereSql}`)
       .get(...params) as { cnt: number };
 
-    const limit = Math.max(1, Math.min(500, filters.limit ?? 150));
-    const offset = Math.max(0, filters.offset ?? 0);
+    const rawLimit = filters.limit;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.max(0, Math.min(500, Math.floor(rawLimit)))
+        : 150;
+    const rawOffset = filters.offset;
+    const offset =
+      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.min(100_000, Math.floor(rawOffset)))
+        : 0;
 
     const rows = this.db
       .prepare(`
@@ -911,8 +1022,6 @@ export class UtaPortfolioRepository {
       .prepare(`
         SELECT symbol, symbols_scanned_json
         FROM uta_portfolio_actions
-        ORDER BY timestamp DESC, id DESC
-        LIMIT 300
       `)
       .all() as Array<{ symbol: string | null; symbols_scanned_json: string }>;
 

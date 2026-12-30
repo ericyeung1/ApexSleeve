@@ -68,6 +68,13 @@ const BYBIT_MAKER_FEE_RATE = 0.0002; // 0.02%
 const BYBIT_TAKER_FEE_RATE = 0.00055; // 0.055%
 const TRAIL_PUSH_THROTTLE_MS = 5000;
 
+function isExplicitPostOnlyRejection(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /post[\s_-]*only|ec_postonly|would immediately match|immediately execute|110009|110093|170193/i.test(
+    msg
+  );
+}
+
 interface PendingPostOnlyContext {
   orderId: string;
   sleeve: SleeveState;
@@ -1284,59 +1291,191 @@ export class ExecutionService {
           return null;
         }
         if (isPostOnly && config.postOnlyFallback === 'MARKET') {
+          let confirmedSafeForMarketFallback = false;
           try {
-            const fallbackLink = `${orderLinkId.slice(0, 26)}-mk`;
-            const fallback = await this.bybit.placeOrder({
+            const realtimeOrders = await this.bybit.fetchRealtimeOrders({
               symbol: sleeve.symbol,
-              side: netPlan.bybitSide,
-              orderType: 'Market',
-              qty: netPlan.orderQty,
-              stopLoss: netPlan.attachPartialTpsl ? stops.stopLoss : undefined,
-              takeProfit: netPlan.attachPartialTpsl ? stops.takeProfit : undefined,
-              slTriggerBy,
-              tpOrderType: effectiveTpOrderType,
-              tpLimitPrice:
-                netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
-                  ? stops.takeProfit
-                  : undefined,
-              tpslMode: 'Partial',
-              reduceOnly: netPlan.reduceOnly,
-              orderLinkId: fallbackLink,
+              orderLinkId,
             });
-            const position = this.finalizeFilledPosition({
-              orderId,
-              exchangeOrderId: fallback.orderId,
-              orderLinkId: fallbackLink,
-              sleeve,
-              side,
-              qty: netPlan.orderQty,
-              fillPrice: roundedEntry,
-              benchmarkPrice,
-              stopLoss: stops.stopLoss,
-              takeProfit: stops.takeProfit,
-              trailingStopPrice: stops.trailingStopPrice,
-              slDistance: stops.slDistance,
-              effectiveLeverage: sizing.effectiveLeverage,
-              orderType: config.orderMode,
-              statusOverride: 'FALLBACK_MARKET',
-              isMaker: false,
-              reduceOnly: netPlan.reduceOnly,
-              timestamp,
-              isReplay: false,
-            });
-            if (netPlan.needsNetStopResync) {
-              await this.resyncSymbolPartialStops(sleeve.symbol);
+            const existing =
+              realtimeOrders.find((o) => o.orderLinkId === orderLinkId) ?? realtimeOrders[0];
+            if (!existing) {
+              confirmedSafeForMarketFallback = true;
+            } else {
+              const mappedStatus = mapBybitOrderStatus(existing.orderStatus);
+              if (
+                (mappedStatus === 'CANCELLED' || mappedStatus === 'REJECTED') &&
+                existing.cumExecQty <= 0
+              ) {
+                confirmedSafeForMarketFallback = true;
+              } else if (
+                mappedStatus === 'FILLED' ||
+                (existing.cumExecQty > 0 && existing.leavesQty <= 0)
+              ) {
+                const fillQty = existing.cumExecQty > 0 ? existing.cumExecQty : netPlan.orderQty;
+                const fillPrice = existing.avgPrice ?? existing.price ?? roundedEntry;
+                this.log(
+                  'WARN',
+                  'Execution',
+                  `Post-Only placeOrder threw for ${sleeve.id}, but exchange realtime query confirmed order ${existing.orderId} already FILLED (qty=${fillQty}); aborting Market fallback`
+                );
+                const position = this.finalizeFilledPosition({
+                  orderId,
+                  exchangeOrderId: existing.orderId,
+                  orderLinkId,
+                  sleeve,
+                  side,
+                  qty: fillQty,
+                  fillPrice,
+                  benchmarkPrice,
+                  stopLoss: stops.stopLoss,
+                  takeProfit: stops.takeProfit,
+                  trailingStopPrice: stops.trailingStopPrice,
+                  slDistance: stops.slDistance,
+                  effectiveLeverage: sizing.effectiveLeverage,
+                  orderType: config.orderMode,
+                  isMaker: true,
+                  reduceOnly: netPlan.reduceOnly,
+                  timestamp,
+                  isReplay: false,
+                });
+                if (netPlan.needsNetStopResync) {
+                  await this.resyncSymbolPartialStops(sleeve.symbol);
+                }
+                return position;
+              } else {
+                const restingPrice = existing.price ?? roundedEntry;
+                const timeoutSec = isChase
+                  ? Math.max(
+                      config.postOnlyTimeoutSec,
+                      config.chaseMaxAttempts * config.chaseIntervalSec + 4
+                    )
+                  : config.postOnlyTimeoutSec;
+                this.log(
+                  'WARN',
+                  'Execution',
+                  `Post-Only placeOrder threw for ${sleeve.id}, but exchange realtime query confirmed order ${existing.orderId} is ${existing.orderStatus}; tracking existing order and aborting Market fallback`
+                );
+                this.execRepo.recordOrder({
+                  id: orderId,
+                  sleeveId: sleeve.id,
+                  symbol: sleeve.symbol,
+                  side,
+                  orderType: config.orderMode,
+                  qty: existing.qty || netPlan.orderQty,
+                  filledQty: existing.cumExecQty,
+                  remainingQty: existing.leavesQty || Math.max(0, netPlan.orderQty - existing.cumExecQty),
+                  price: restingPrice,
+                  avgFillPrice: existing.avgPrice,
+                  stopLoss: stops.stopLoss,
+                  takeProfit: stops.takeProfit,
+                  tpslMode: 'PARTIAL',
+                  reduceOnly: netPlan.reduceOnly,
+                  status: mappedStatus,
+                  exchangeOrderId: existing.orderId,
+                  orderLinkId,
+                  expiresAt: timestamp + timeoutSec * 1000,
+                  benchmarkPrice,
+                  chaseAttempts: 0,
+                  timestamp,
+                });
+                this.schedulePostOnlyWatcher({
+                  orderId,
+                  sleeve,
+                  side,
+                  stopLoss: stops.stopLoss,
+                  takeProfit: stops.takeProfit,
+                  trailingStopPrice: stops.trailingStopPrice,
+                  slDistance: stops.slDistance,
+                  effectiveLeverage: sizing.effectiveLeverage,
+                  attachPartialTpsl: netPlan.attachPartialTpsl,
+                  needsNetStopResync: netPlan.needsNetStopResync,
+                  reduceOnly: netPlan.reduceOnly,
+                  benchmarkPrice,
+                  currentLimitPrice: restingPrice,
+                  isChase,
+                  chaseAttempts: 0,
+                  timeoutMs: timeoutSec * 1000,
+                });
+                this.onStateChanged?.();
+                return null;
+              }
             }
-            return position;
-          } catch (fallbackErr) {
-            this.log(
-              'ERROR',
-              'Execution',
-              `Post-Only fallback Market order failed for ${sleeve.id}: ${
-                fallbackErr instanceof Error ? fallbackErr.message : 'unknown error'
-              }`
-            );
-            return null;
+          } catch (verifyErr) {
+            if (isExplicitPostOnlyRejection(err)) {
+              confirmedSafeForMarketFallback = true;
+            } else {
+              this.log(
+                'ERROR',
+                'Execution',
+                `Aborted Post-Only Market fallback for ${sleeve.id}: unable to verify orderLinkId=${orderLinkId} on exchange (${
+                  verifyErr instanceof Error ? verifyErr.message : 'unknown'
+                })`
+              );
+              void this.alerts.sendAlert(
+                'ERROR',
+                `Post-Only Fallback Aborted (${sleeve.symbol})`,
+                `${sleeve.id} ${side} order status unverified after error; skipped Market fallback to prevent duplicate exposure.`
+              );
+              return null;
+            }
+          }
+
+          if (confirmedSafeForMarketFallback) {
+            try {
+              const fallbackLink = `${orderLinkId.slice(0, 26)}-mk`;
+              const fallback = await this.bybit.placeOrder({
+                symbol: sleeve.symbol,
+                side: netPlan.bybitSide,
+                orderType: 'Market',
+                qty: netPlan.orderQty,
+                stopLoss: netPlan.attachPartialTpsl ? stops.stopLoss : undefined,
+                takeProfit: netPlan.attachPartialTpsl ? stops.takeProfit : undefined,
+                slTriggerBy,
+                tpOrderType: effectiveTpOrderType,
+                tpLimitPrice:
+                  netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
+                    ? stops.takeProfit
+                    : undefined,
+                tpslMode: 'Partial',
+                reduceOnly: netPlan.reduceOnly,
+                orderLinkId: fallbackLink,
+              });
+              const position = this.finalizeFilledPosition({
+                orderId,
+                exchangeOrderId: fallback.orderId,
+                orderLinkId: fallbackLink,
+                sleeve,
+                side,
+                qty: netPlan.orderQty,
+                fillPrice: roundedEntry,
+                benchmarkPrice,
+                stopLoss: stops.stopLoss,
+                takeProfit: stops.takeProfit,
+                trailingStopPrice: stops.trailingStopPrice,
+                slDistance: stops.slDistance,
+                effectiveLeverage: sizing.effectiveLeverage,
+                orderType: config.orderMode,
+                statusOverride: 'FALLBACK_MARKET',
+                isMaker: false,
+                reduceOnly: netPlan.reduceOnly,
+                timestamp,
+                isReplay: false,
+              });
+              if (netPlan.needsNetStopResync) {
+                await this.resyncSymbolPartialStops(sleeve.symbol);
+              }
+              return position;
+            } catch (fallbackErr) {
+              this.log(
+                'ERROR',
+                'Execution',
+                `Post-Only fallback Market order failed for ${sleeve.id}: ${
+                  fallbackErr instanceof Error ? fallbackErr.message : 'unknown error'
+                }`
+              );
+              return null;
+            }
           }
         }
 
@@ -1686,24 +1825,27 @@ export class ExecutionService {
       });
     }
 
-    this.execRepo.recordFill({
-      id: crypto.randomUUID(),
-      execId: params.execId ?? null,
-      orderId: params.orderId,
-      sleeveId: params.sleeve.id,
-      symbol: params.sleeve.symbol,
-      side: params.side,
-      qty: params.qty,
-      fillPrice: params.fillPrice,
-      benchmarkPrice,
-      slippageBps: slippage.slippageBps,
-      slippageUsdt: slippage.slippageUsdt,
-      feeUsdt: entryFee,
-      isMaker: params.isMaker,
-      algoType: params.orderType,
-      chaseAttempts,
-      filledAt: params.timestamp,
-    });
+    const existingFillSummary = this.execRepo.getOrderFillSummary(params.orderId);
+    if (existingFillSummary.count === 0) {
+      this.execRepo.recordFill({
+        id: crypto.randomUUID(),
+        execId: params.execId ?? null,
+        orderId: params.orderId,
+        sleeveId: params.sleeve.id,
+        symbol: params.sleeve.symbol,
+        side: params.side,
+        qty: params.qty,
+        fillPrice: params.fillPrice,
+        benchmarkPrice,
+        slippageBps: slippage.slippageBps,
+        slippageUsdt: slippage.slippageUsdt,
+        feeUsdt: entryFee,
+        isMaker: params.isMaker,
+        algoType: params.orderType,
+        chaseAttempts,
+        filledAt: params.timestamp,
+      });
+    }
 
     const position: Position = {
       id: crypto.randomUUID(),
@@ -1728,8 +1870,9 @@ export class ExecutionService {
     };
 
     this.execRepo.upsertPosition(position);
+    const latest = this.execRepo.getSleeveById(params.sleeve.id) ?? params.sleeve;
     this.execRepo.updateSleeve({
-      ...params.sleeve,
+      ...latest,
       currentSide: params.side,
     });
 
@@ -2052,6 +2195,55 @@ export class ExecutionService {
       });
     }
 
+    if (activeTwap && activeTwap.filledQty > 0) {
+      const avgFillPrice =
+        activeTwap.weightedPriceNum > 0
+          ? Number((activeTwap.weightedPriceNum / activeTwap.filledQty).toFixed(6))
+          : (order.avgFillPrice ?? activeTwap.benchmarkPrice);
+      this.finalizeFilledPosition({
+        orderId: order.id,
+        exchangeOrderId: order.exchangeOrderId,
+        orderLinkId: order.orderLinkId,
+        sleeve: activeTwap.sleeve,
+        side: activeTwap.side,
+        qty: activeTwap.filledQty,
+        fillPrice: avgFillPrice,
+        benchmarkPrice: activeTwap.benchmarkPrice,
+        stopLoss: activeTwap.stopLoss,
+        takeProfit: activeTwap.takeProfit,
+        trailingStopPrice: activeTwap.trailingStopPrice,
+        slDistance: activeTwap.slDistance,
+        effectiveLeverage: activeTwap.effectiveLeverage,
+        orderType: 'TWAP_SLICE',
+        statusOverride: 'CANCELLED',
+        isMaker: false,
+        sliceIndex: activeTwap.nextSliceIdx,
+        sliceTotal: activeTwap.slices.length,
+        reduceOnly: activeTwap.reduceOnly,
+        timestamp: Date.now(),
+        isReplay: false,
+      });
+      if (this.getConfig().mode !== 'PAPER') {
+        await this.resyncSymbolPartialStops(activeTwap.sleeve.symbol);
+        await this.reconcileWithExchange().catch((err) => {
+          this.log(
+            'WARN',
+            'TWAP',
+            `Post-cancel exchange reconcile failed for ${activeTwap.sleeve.symbol}: ${
+              err instanceof Error ? err.message : 'unknown'
+            }`
+          );
+        });
+      }
+      this.log(
+        'WARN',
+        'Execution',
+        `Cancelled remaining TWAP order ${order.id.slice(0, 8)} (${order.symbol}); finalized & protected filled exposure (${activeTwap.filledQty} @ ${avgFillPrice})`
+      );
+      this.onStateChanged?.();
+      return this.execRepo.getOrderById(order.id) ?? order;
+    }
+
     this.execRepo.updateOrderState(order.id, {
       status: 'CANCELLED',
       remainingQty: 0,
@@ -2111,13 +2303,18 @@ export class ExecutionService {
         });
         exchangeOrderId = res.orderId;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unknown';
         this.log(
           'ERROR',
           'Execution',
-          `Bybit close order failed for ${position.sleeveId}: ${
-            err instanceof Error ? err.message : 'unknown'
-          }`
+          `Bybit close order failed for ${position.sleeveId} (${position.symbol} ${position.side} qty=${closePlan.orderQty}): ${msg}`
         );
+        void this.alerts.sendAlert(
+          'ERROR',
+          `Close Order Failed (${position.symbol})`,
+          `${position.sleeveId} ${position.side} close (${reason}) failed: ${msg}. Position remains tracked for retry/reconciliation.`
+        );
+        throw err;
       }
     }
 
@@ -2432,6 +2629,74 @@ export class ExecutionService {
     if (!order) return;
 
     const inst = this.marketData.getInstrument(ev.symbol);
+    const benchmarkPrice = order.benchmarkPrice ?? order.price ?? ev.execPrice;
+    const fillSlip = computeSlippageMetrics({
+      side: order.side,
+      benchmarkPrice,
+      fillPrice: ev.execPrice,
+      qty: ev.execQty,
+    });
+
+    const wasAlreadyFinalized =
+      order.status === 'FILLED' || order.status === 'FALLBACK_MARKET';
+    const existingFillSummary = this.execRepo.getOrderFillSummary(order.id);
+
+    if (wasAlreadyFinalized) {
+      if (existingFillSummary.syntheticCount > 0) {
+        // Replace synthetic fill (exec_id=NULL) created during live Market/privateOrder finalize
+        // with the authoritative exchange execution carrying execId & actual fee/price.
+        this.execRepo.deleteSyntheticFillsForOrder(order.id);
+        this.execRepo.recordFill({
+          id: crypto.randomUUID(),
+          execId: ev.execId || null,
+          orderId: order.id,
+          sleeveId: order.sleeveId,
+          symbol: ev.symbol,
+          side: order.side,
+          qty: ev.execQty,
+          fillPrice: ev.execPrice,
+          benchmarkPrice,
+          slippageBps: fillSlip.slippageBps,
+          slippageUsdt: fillSlip.slippageUsdt,
+          feeUsdt: Math.abs(ev.execFee),
+          isMaker: ev.isMaker,
+          algoType: order.orderType,
+          chaseAttempts: order.chaseAttempts,
+          filledAt: ev.execTime,
+        });
+        this.execRepo.updateOrderState(order.id, {
+          avgFillPrice: ev.execPrice,
+          slippageBps: fillSlip.slippageBps,
+          slippageUsdt: fillSlip.slippageUsdt,
+        });
+      } else if (
+        ev.execId &&
+        existingFillSummary.totalQty < order.qty - inst.qtyStep * 0.5
+      ) {
+        // Additional partial execution split for an already-finalized order
+        this.execRepo.recordFill({
+          id: crypto.randomUUID(),
+          execId: ev.execId,
+          orderId: order.id,
+          sleeveId: order.sleeveId,
+          symbol: ev.symbol,
+          side: order.side,
+          qty: ev.execQty,
+          fillPrice: ev.execPrice,
+          benchmarkPrice,
+          slippageBps: fillSlip.slippageBps,
+          slippageUsdt: fillSlip.slippageUsdt,
+          feeUsdt: Math.abs(ev.execFee),
+          isMaker: ev.isMaker,
+          algoType: order.orderType,
+          chaseAttempts: order.chaseAttempts,
+          filledAt: ev.execTime,
+        });
+      }
+      this.onStateChanged?.();
+      return;
+    }
+
     const updatedFill = applyOrderFillUpdate(
       {
         qty: order.qty,
@@ -2445,14 +2710,9 @@ export class ExecutionService {
       inst.qtyStep
     );
 
-    const benchmarkPrice = order.benchmarkPrice ?? order.price ?? ev.execPrice;
-    const fillSlip = computeSlippageMetrics({
-      side: order.side,
-      benchmarkPrice,
-      fillPrice: ev.execPrice,
-      qty: ev.execQty,
-    });
-
+    if (existingFillSummary.syntheticCount > 0) {
+      this.execRepo.deleteSyntheticFillsForOrder(order.id);
+    }
     this.execRepo.recordFill({
       id: crypto.randomUUID(),
       execId: ev.execId || null,
@@ -3151,13 +3411,25 @@ export class ExecutionService {
       },
       closeAllOpenPositionsReduceOnly: async () => {
         const positions = this.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+        let closedCount = 0;
         for (const pos of positions) {
-          await this.closeSleevePosition({
-            position: pos,
-            exitPrice: this.marketData.getPrice(pos.symbol),
-            reason: 'KILL_SWITCH',
-            timestamp: Date.now(),
-          });
+          try {
+            await this.closeSleevePosition({
+              position: pos,
+              exitPrice: this.marketData.getPrice(pos.symbol),
+              reason: 'KILL_SWITCH',
+              timestamp: Date.now(),
+            });
+            closedCount += 1;
+          } catch (err) {
+            this.log(
+              'ERROR',
+              'KillSwitch',
+              `Failed to close sleeve ${pos.sleeveId} (${pos.symbol}) during kill switch: ${
+                err instanceof Error ? err.message : 'unknown'
+              }`
+            );
+          }
         }
 
         // Sweep any remaining live/orphaned positions directly on Bybit V5
@@ -3188,7 +3460,7 @@ export class ExecutionService {
           }
         }
 
-        return positions.length;
+        return closedCount;
       },
       pauseAllSleeves: async () => {
         onPauseBot();

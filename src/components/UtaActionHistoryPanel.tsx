@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -14,12 +14,16 @@ import type {
   UtaScannedCoinItem,
   UtaSleeveId,
 } from '../../shared/schemas/utaPortfolioSpec';
+import type { MutationResult } from '../hooks/useTradingSocket';
 
 interface UtaActionHistoryPanelProps {
   onRunPaperEval: () => Promise<void>;
   evaluatingPaper: boolean;
   refreshSignal: number;
+  onAuthorizedGet?: <T>(url: string) => Promise<MutationResult<T>>;
 }
+
+const ACTION_PAGE_SIZE = 150;
 
 const SLEEVE_FILTERS: Array<{ id: UtaSleeveId | 'PORTFOLIO' | 'ALL'; label: string }> = [
   { id: 'ALL', label: 'All Sleeves' },
@@ -239,15 +243,31 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
   onRunPaperEval,
   evaluatingPaper,
   refreshSignal,
+  onAuthorizedGet,
 }) => {
   const [data, setData] = useState<UtaActionHistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sleeveFilter, setSleeveFilter] = useState<UtaSleeveId | 'PORTFOLIO' | 'ALL'>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<UtaActionCategory | 'ALL'>('ALL');
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [expandedId, setExpandedId] = useState<number | null>(null);
+
+  const fetchSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const loadedCountRef = useRef(0);
+
+  useEffect(() => {
+    loadedCountRef.current = data?.actions.length ?? 0;
+  }, [data]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -256,31 +276,84 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  const fetchActions = useCallback(async () => {
-    setError(null);
-    const params = new URLSearchParams();
-    params.set('limit', '200');
-    if (sleeveFilter !== 'ALL') params.set('sleeveId', sleeveFilter);
-    if (categoryFilter !== 'ALL') params.set('category', categoryFilter);
-    if (appliedSearch) params.set('search', appliedSearch);
+  const fetchActions = useCallback(
+    async (append: boolean = false) => {
+      const seq = ++fetchSeqRef.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    try {
-      const res = await fetch(`/api/uta-portfolio/actions?${params.toString()}`);
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      setError(null);
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
       }
-      const json = (await res.json()) as UtaActionHistoryResponse;
-      setData(json);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load UTA action history');
-    } finally {
-      setLoading(false);
-    }
-  }, [sleeveFilter, categoryFilter, appliedSearch]);
+
+      const nextOffset = append ? loadedCountRef.current : 0;
+      const params = new URLSearchParams();
+      params.set('limit', String(ACTION_PAGE_SIZE));
+      params.set('offset', String(nextOffset));
+      if (sleeveFilter !== 'ALL') params.set('sleeveId', sleeveFilter);
+      if (categoryFilter !== 'ALL') params.set('category', categoryFilter);
+      if (appliedSearch) params.set('search', appliedSearch);
+
+      const url = `/api/uta-portfolio/actions?${params.toString()}`;
+
+      try {
+        let json: UtaActionHistoryResponse;
+        if (onAuthorizedGet) {
+          const res = await onAuthorizedGet<UtaActionHistoryResponse>(url);
+          if (controller.signal.aborted || seq !== fetchSeqRef.current) return;
+          if (!res.ok || !res.data) {
+            throw new Error(res.error ?? 'Unable to load UTA action history');
+          }
+          json = res.data;
+        } else {
+          const res = await fetch(url, { signal: controller.signal });
+          if (seq !== fetchSeqRef.current) return;
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          json = (await res.json()) as UtaActionHistoryResponse;
+          if (seq !== fetchSeqRef.current) return;
+        }
+
+        if (append) {
+          setData((prev) => {
+            if (!prev) return json;
+            const seen = new Set(prev.actions.map((a) => a.id));
+            const merged = [...prev.actions];
+            for (const item of json.actions) {
+              if (!seen.has(item.id)) {
+                seen.add(item.id);
+                merged.push(item);
+              }
+            }
+            return {
+              ...json,
+              actions: merged,
+            };
+          });
+        } else {
+          setData(json);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (seq !== fetchSeqRef.current) return;
+        setError(err instanceof Error ? err.message : 'Unable to load UTA action history');
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [sleeveFilter, categoryFilter, appliedSearch, onAuthorizedGet]
+  );
 
   useEffect(() => {
-    setLoading(true);
-    void fetchActions();
+    void fetchActions(false);
   }, [fetchActions, refreshSignal]);
 
   const handleExportCsv = () => {
@@ -301,7 +374,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
       'Summary',
     ];
     const rows = data.actions.map((a) => [
-      new Date(a.timestamp).toISOString(),
+      Number.isFinite(a.timestamp) ? new Date(a.timestamp).toISOString() : '',
       a.mode,
       a.sleeveId,
       a.timeframe ?? '',
@@ -321,12 +394,16 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `uta-7engine-action-history-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const stats = data?.stats;
   const actions = data?.actions ?? [];
+  const totalCount = data?.total ?? actions.length;
+  const hasMore = actions.length < totalCount;
 
   return (
     <div className="space-y-4" data-testid="uta-action-history-panel">
@@ -399,7 +476,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
             <button
               type="button"
               disabled={evaluatingPaper}
-              onClick={() => void onRunPaperEval().then(() => void fetchActions())}
+              onClick={() => void onRunPaperEval()}
               className="inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-primary-hover disabled:opacity-50 min-h-[36px] whitespace-nowrap shrink-0"
             >
               <RefreshCw
@@ -412,7 +489,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
             <button
               type="button"
               disabled={loading}
-              onClick={() => void fetchActions()}
+              onClick={() => void fetchActions(false)}
               className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[36px] whitespace-nowrap shrink-0"
             >
               <RefreshCw
@@ -538,7 +615,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
             <button
               type="button"
               disabled={evaluatingPaper}
-              onClick={() => void onRunPaperEval().then(() => void fetchActions())}
+              onClick={() => void onRunPaperEval()}
               className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-primary-hover disabled:opacity-50"
             >
               <RefreshCw
@@ -703,6 +780,26 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
                         {action.scannedCoins.length > 0 && (
                           <UtaScannedCoinsTable coins={action.scannedCoins} />
                         )}
+
+                        {action.details && Object.keys(action.details).length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-semibold uppercase tracking-wide text-text-muted">
+                              Cycle Metadata
+                            </div>
+                            <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-md border border-border-subtle bg-surface-elevated px-3 py-2.5 text-xs">
+                              {Object.entries(action.details).map(([k, v]) => (
+                                <div key={k} className="min-w-0">
+                                  <dt className="text-[10px] text-text-muted truncate">{k}</dt>
+                                  <dd className="font-mono text-[11px] text-text-primary break-words">
+                                    {typeof v === 'object' && v !== null
+                                      ? JSON.stringify(v)
+                                      : String(v ?? '—')}
+                                  </dd>
+                                </div>
+                              ))}
+                            </dl>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -710,8 +807,21 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
               })}
             </div>
 
-            <div className="text-[11px] font-mono text-text-muted">
-              Showing {actions.length} of {data?.total ?? actions.length} UTA action records
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-text-muted">
+              <span>
+                Showing {actions.length} of {totalCount} UTA action records
+              </span>
+              {hasMore && (
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  data-testid="uta-actions-load-more-btn"
+                  onClick={() => void fetchActions(true)}
+                  className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-sans font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50"
+                >
+                  {loadingMore ? 'Loading more...' : 'Load more'}
+                </button>
+              )}
             </div>
           </>
         )}
