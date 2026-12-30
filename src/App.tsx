@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import { BellRing, X } from 'lucide-react';
 import type {
   CreateAlertRuleInput,
@@ -23,8 +23,13 @@ import { DashboardSkeleton, ErrorRetryBanner } from './components/StateViews';
 import { TradesAnalyticsView } from './components/TradesAnalyticsView';
 import { useTradingSocket, type MutationResult } from './hooks/useTradingSocket';
 
+const UtaPortfolioView = lazy(() =>
+  import('./components/UtaPortfolioView').then((mod) => ({ default: mod.UtaPortfolioView }))
+);
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('overview');
+  const [strategyEngineTab, setStrategyEngineTab] = useState<'single' | 'portfolio'>('single');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [killModalOpen, setKillModalOpen] = useState(false);
   const [refreshingPortfolio, setRefreshingPortfolio] = useState(false);
@@ -334,21 +339,80 @@ export default function App() {
           )}
 
           {activeTab === 'sleeves' && (
-            <SleevesStrategyView
-              state={socket.state}
-              onSelectAccount={socket.selectAccount}
-              onUpdateConfig={handleUpdateConfig}
-              onToggleSleeve={handleToggleSleeve}
-              onCopyStrategyFrom={handleCopyStrategyFrom}
-              onValidateStrategySpec={handleValidateStrategySpec as never}
-              onUploadStrategySpec={handleUploadStrategySpec}
-              onUpdateStrategySpec={handleUpdateStrategySpec}
-              onActivateStrategySpec={handleActivateStrategySpec}
-              onDeactivateStrategySpec={handleDeactivateStrategySpec}
-              onDeleteStrategySpec={handleDeleteStrategySpec}
-              onSyncAccountToStrategy={handleSyncAccountToStrategy}
-              onLabWriteRequest={handleLabWriteRequest}
-            />
+            <div className="space-y-4">
+              {/* Unified Engine-Family Switcher (keeps strategy.v1 and portfolio.v1 strictly isolated underneath) */}
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 border-b border-border-subtle pb-3">
+                <div
+                  role="tablist"
+                  aria-label="Strategy engine family"
+                  className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated p-1"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={strategyEngineTab === 'single'}
+                    data-testid="engine-family-single"
+                    onClick={() => setStrategyEngineTab('single')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[38px] ${
+                      strategyEngineTab === 'single'
+                        ? 'bg-accent-primary text-white'
+                        : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+                    }`}
+                  >
+                    <span>Single-Strategy</span>
+                    <span className="hidden md:inline font-mono text-[10px] opacity-80">
+                      strategy.v1
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={strategyEngineTab === 'portfolio'}
+                    data-testid="engine-family-portfolio"
+                    onClick={() => setStrategyEngineTab('portfolio')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[38px] ${
+                      strategyEngineTab === 'portfolio'
+                        ? 'bg-accent-primary text-white'
+                        : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+                    }`}
+                  >
+                    <span className="sm:hidden">Multi-Sleeve</span>
+                    <span className="hidden sm:inline">Multi-Sleeve Portfolios</span>
+                    <span className="hidden md:inline font-mono text-[10px] opacity-80">
+                      portfolio.v1
+                    </span>
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-text-muted font-mono truncate">
+                  {strategyEngineTab === 'single'
+                    ? 'Active single-strategy engine & Lab'
+                    : 'Isolated UTA 7-Engine L+S portfolio (BY_FULL_INV_D)'}
+                </p>
+              </div>
+
+              {strategyEngineTab === 'single' ? (
+                <SleevesStrategyView
+                  state={socket.state}
+                  onSelectAccount={socket.selectAccount}
+                  onUpdateConfig={handleUpdateConfig}
+                  onToggleSleeve={handleToggleSleeve}
+                  onCopyStrategyFrom={handleCopyStrategyFrom}
+                  onValidateStrategySpec={handleValidateStrategySpec as never}
+                  onUploadStrategySpec={handleUploadStrategySpec}
+                  onUpdateStrategySpec={handleUpdateStrategySpec}
+                  onActivateStrategySpec={handleActivateStrategySpec}
+                  onDeactivateStrategySpec={handleDeactivateStrategySpec}
+                  onDeleteStrategySpec={handleDeleteStrategySpec}
+                  onSyncAccountToStrategy={handleSyncAccountToStrategy}
+                  onLabWriteRequest={handleLabWriteRequest}
+                />
+              ) : (
+                <Suspense fallback={<DashboardSkeleton />}>
+                  <UtaPortfolioView onAuthorizedRequest={handleLabWriteRequest} />
+                </Suspense>
+              )}
+            </div>
           )}
 
           {activeTab === 'charts' && <ChartsView state={socket.state} />}

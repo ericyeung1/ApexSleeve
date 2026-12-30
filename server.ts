@@ -17,6 +17,8 @@ import { MarketDataService } from './src/features/market-data/marketDataService'
 import { createPortfolioRoutes } from './src/features/portfolio/portfolioRoutes';
 import { createStrategyRoutes } from './src/features/strategy-engine/strategyRoutes';
 import { createStrategyLabRoutes } from './src/features/strategy-lab/strategyLabRoutes';
+import { createUtaPortfolioRoutes } from './src/features/uta-portfolio/utaPortfolioRoutes';
+import { UtaPortfolioService } from './src/features/uta-portfolio/utaPortfolioService';
 import { AuthService } from './src/middleware/auth';
 
 async function startServer(): Promise<void> {
@@ -228,6 +230,22 @@ async function startServer(): Promise<void> {
     })
   );
 
+  // Separate UTA 7-Engine Portfolio runtime (disabled by default; strictly mounted under /api/uta-portfolio/*)
+  const utaPortfolioService = new UtaPortfolioService(
+    db,
+    accountManager,
+    marketData,
+    publicBybitClient,
+    env
+  );
+  app.use(
+    '/api/uta-portfolio',
+    createUtaPortfolioRoutes({
+      utaService: utaPortfolioService,
+      auth: authService,
+    })
+  );
+
   const server = http.createServer(app);
   wsServer = new WebSocketServer({ noServer: true });
 
@@ -317,6 +335,7 @@ async function startServer(): Promise<void> {
 
   const gracefulShutdown = (signal: string): void => {
     accountManager.logToDefault('INFO', 'Server', `Received ${signal}, shutting down gracefully...`);
+    utaPortfolioService.shutdown();
     accountManager.shutdown();
     marketData.shutdown();
     wsServer.close();
