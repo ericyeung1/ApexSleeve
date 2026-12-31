@@ -113,6 +113,8 @@ export interface BybitWalletBalance {
   accountImRatePct?: number | null;
   accountMmRatePct?: number | null;
   totalMaintenanceMarginUsdt?: number | null;
+  /** True when emitted from Private WS delta updates (coins array may omit unchanged assets). */
+  isPartial?: boolean;
   timestamp: number;
 }
 
@@ -313,8 +315,13 @@ const TRADFI_BASE_PATTERNS = [
   /^COPPER/,
   /^(EUR|GBP|JPY|AUD|CAD|CHF|NZD|CNH|HKD|SGD|TRY|MXN|ZAR)$/,
   /^(SPX|NDX|DJI|US30|US100|US500|DE40|UK100|JP225|HK50|VIX|DXY)/,
-  /^(AAPL|TSLA|NVDA|MSFT|AMZN|GOOG|GOOGL|META|NFLX|AMD|INTC|COIN|MSTR|SPY|QQQ|IWM|GLD|SLV)$/,
+  /^(AAPL|TSLA|NVDA|MSFT|AMZN|GOOG|GOOGL|META|NFLX|AMD|INTC|COIN|MSTR|SPY|QQQ|IWM|GLD|SLV|SOXL|SOXS|SKHYNIX|MU|SNDK|SNXX|SPCX)$/,
 ];
+
+export function isTradFiSymbolType(symbolType?: string): boolean {
+  const t = String(symbolType ?? '').trim().toLowerCase();
+  return t.length > 0 && t !== 'innovation';
+}
 
 export function isTradFiOrNonCryptoSymbol(symbol: string): boolean {
   const upper = symbol.toUpperCase();
@@ -632,6 +639,7 @@ export class BybitV5Client {
       symbol: string;
       status?: string;
       contractType?: string;
+      symbolType?: string;
       quoteCoin?: string;
       launchTime?: string;
       deliveryTime?: string;
@@ -656,7 +664,7 @@ export class BybitV5Client {
         if (item.status && item.status !== 'Trading') continue;
         if (item.contractType && item.contractType !== 'LinearPerpetual') continue;
         if (item.quoteCoin && item.quoteCoin !== 'USDT') continue;
-        if (excludeTradFi && isTradFiOrNonCryptoSymbol(sym)) continue;
+        if (excludeTradFi && (isTradFiSymbolType(item.symbolType) || isTradFiOrNonCryptoSymbol(sym))) continue;
         const qtyStep = Number(item.lotSizeFilter?.qtyStep);
         const minOrderQty = Number(item.lotSizeFilter?.minOrderQty);
         const tickSize = Number(item.priceFilter?.tickSize);
@@ -1950,13 +1958,15 @@ export class BybitV5Client {
             }));
             const usdtCoin = coins.find((c) => c.coin === 'USDT');
             const btcCoin = coins.find((c) => c.coin === 'BTC');
-            const usdtWalletBalance = usdtCoin?.walletBalance ?? 0;
-            const usdtBorrowBalance = Math.max(
-              usdtCoin?.borrowAmount ?? 0,
-              usdtWalletBalance < 0 ? Math.abs(usdtWalletBalance) : 0
-            );
-            const btcSpotQty = Math.max(0, btcCoin?.walletBalance ?? 0);
-            const btcSpotValueUsdt = Math.max(0, btcCoin?.usdValue ?? 0);
+            const usdtWalletBalance = usdtCoin ? usdtCoin.walletBalance : undefined;
+            const usdtBorrowBalance = usdtCoin
+              ? Math.max(
+                  usdtCoin.borrowAmount ?? 0,
+                  usdtCoin.walletBalance < 0 ? Math.abs(usdtCoin.walletBalance) : 0
+                )
+              : undefined;
+            const btcSpotQty = btcCoin ? Math.max(0, btcCoin.walletBalance ?? 0) : undefined;
+            const btcSpotValueUsdt = btcCoin ? Math.max(0, btcCoin.usdValue ?? 0) : undefined;
             const rawImRate = acct.accountIMRate !== undefined && acct.accountIMRate !== '' ? Number(acct.accountIMRate) : NaN;
             const rawMmRate = acct.accountMMRate !== undefined && acct.accountMMRate !== '' ? Number(acct.accountMMRate) : NaN;
             const rawMaintMargin =
@@ -1969,15 +1979,19 @@ export class BybitV5Client {
                 availableBalanceUsdt: Number(availableBalance.toFixed(2)),
                 totalMarginBalanceUsdt: Number(marginBalance.toFixed(2)),
                 coins,
-                btcSpotQty: Number(btcSpotQty.toFixed(6)),
-                btcSpotValueUsdt: Number(btcSpotValueUsdt.toFixed(2)),
-                usdtWalletBalance: Number(usdtWalletBalance.toFixed(2)),
-                usdtBorrowBalance: Number(usdtBorrowBalance.toFixed(2)),
+                btcSpotQty: btcSpotQty !== undefined ? Number(btcSpotQty.toFixed(6)) : undefined,
+                btcSpotValueUsdt:
+                  btcSpotValueUsdt !== undefined ? Number(btcSpotValueUsdt.toFixed(2)) : undefined,
+                usdtWalletBalance:
+                  usdtWalletBalance !== undefined ? Number(usdtWalletBalance.toFixed(2)) : undefined,
+                usdtBorrowBalance:
+                  usdtBorrowBalance !== undefined ? Number(usdtBorrowBalance.toFixed(2)) : undefined,
                 accountImRatePct: Number.isFinite(rawImRate) ? Number((Math.max(0, rawImRate) * 100).toFixed(2)) : undefined,
                 accountMmRatePct: Number.isFinite(rawMmRate) ? Number((Math.max(0, rawMmRate) * 100).toFixed(2)) : undefined,
                 totalMaintenanceMarginUsdt: Number.isFinite(rawMaintMargin)
                   ? Number(Math.max(0, rawMaintMargin).toFixed(2))
                   : undefined,
+                isPartial: true,
                 timestamp: now,
               });
             }

@@ -18,6 +18,7 @@ import {
 import type { AuthService } from '../../middleware/auth';
 import { CONSOLIDATED_ACCOUNT_ID, type AccountManager } from '../accounts/accountManager';
 import type { MarketDataService } from '../market-data/marketDataService';
+import { isAccountBoundToUta } from '../uta-portfolio/utaPortfolioService';
 
 const PasscodeSchema = z.object({
   passcode: z.string().min(6, 'Passcode must be at least 6 characters').max(128),
@@ -288,12 +289,12 @@ export function createPortfolioRoutes(deps: {
       const reqAcct = readAccountId(req);
       const targets =
         reqAcct === CONSOLIDATED_ACCOUNT_ID
-          ? accountManager.getAllRuntimes()
+          ? accountManager.getAllRuntimes().filter((rt) => !isAccountBoundToUta(rt.record.id))
           : [accountManager.getRuntime(reqAcct)];
       let latestConfig = targets[0]?.portfolioService.getConfig();
       for (const rt of targets) {
-        rt.execRepo.setAllSleevesEnabled(true);
         latestConfig = rt.portfolioService.updateConfig({ botPaused: false });
+        rt.execRepo.setAllSleevesEnabled(true);
       }
       const viewScope = readViewScope(req);
       res.json({ config: latestConfig, state: accountManager.getDashboardState(viewScope) });

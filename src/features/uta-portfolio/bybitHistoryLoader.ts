@@ -1,6 +1,7 @@
 import type { InstrumentInfo, TradingSymbol } from '../../../shared/schemas/trading';
 import {
   isTradFiOrNonCryptoSymbol,
+  isTradFiSymbolType,
   type BybitV5Client,
 } from '../market-data/bybitClient';
 import type { MarketDataService } from '../market-data/marketDataService';
@@ -289,14 +290,52 @@ export async function fetchDailyFundingSumsBybit(opts: {
 }
 
 /**
+ * Fetches Bybit V5 linear instruments and returns the set of USDT symbols
+ * classified as non-crypto/TradFi via `symbolType` (e.g. stock, etf, commodity, forex).
+ * Non-fatal: returns an empty set if the metadata call fails.
+ */
+export async function fetchBybitTradFiSymbolSet(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<Set<string>> {
+  const tradFi = new Set<string>();
+  try {
+    let cursor = '';
+    for (let page = 0; page < 10; page += 1) {
+      const params = new URLSearchParams({ category: 'linear', limit: '1000' });
+      if (cursor) params.set('cursor', cursor);
+      const url = `${baseUrl}/v5/market/instruments-info?${params.toString()}`;
+      const result = await fetchJsonWithBackoff<{
+        list?: Array<{ symbol?: string; symbolType?: string }>;
+        nextPageCursor?: string;
+      }>(url, fetchImpl, 2);
+      for (const item of result.list ?? []) {
+        const sym = String(item.symbol ?? '').trim().toUpperCase();
+        if (!sym) continue;
+        if (isTradFiSymbolType(item.symbolType)) tradFi.add(sym);
+      }
+      cursor = String(result.nextPageCursor ?? '').trim();
+      if (!cursor) break;
+    }
+  } catch {
+    // Non-fatal: fall back to regex-based isTradFiOrNonCryptoSymbol filtering
+  }
+  return tradFi;
+}
+
+/**
  * Fetches current Bybit V5 linear tickers to derive real L1 spreads (bps) and rank
  * pure-crypto symbols by 24h USDT turnover.
  */
 async function fetchBybitLinearTickerMeta(
   baseUrl: string,
   fetchImpl: typeof fetch
-): Promise<Map<string, { spreadBps: number; turnover24h: number; fundingRate: number }>> {
+): Promise<{
+  tickers: Map<string, { spreadBps: number; turnover24h: number; fundingRate: number }>;
+  tradFiSymbols: Set<string>;
+}> {
   const out = new Map<string, { spreadBps: number; turnover24h: number; fundingRate: number }>();
+  const tradFiSymbols = await fetchBybitTradFiSymbolSet(baseUrl, fetchImpl);
   try {
     const url = `${baseUrl}/v5/market/tickers?category=linear`;
     const result = await fetchJsonWithBackoff<{
@@ -312,7 +351,7 @@ async function fetchBybitLinearTickerMeta(
 
     for (const t of result.list ?? []) {
       const sym = String(t.symbol ?? '').trim().toUpperCase();
-      if (!sym || isTradFiOrNonCryptoSymbol(sym)) continue;
+      if (!sym || tradFiSymbols.has(sym) || isTradFiOrNonCryptoSymbol(sym)) continue;
       const last = Number(t.lastPrice ?? 0);
       const bid = Number(t.bid1Price ?? last);
       const ask = Number(t.ask1Price ?? last);
@@ -330,7 +369,7 @@ async function fetchBybitLinearTickerMeta(
   } catch {
     // Non-fatal: fall back to default universe & default spreads if ticker snapshot fails
   }
-  return out;
+  return { tickers: out, tradFiSymbols };
 }
 
 /**
@@ -353,12 +392,17 @@ export async function loadRealBybitUtaDataset(
   const total4hBarsNeeded = totalDaysNeeded * 6;
 
   // 1. Resolve symbol universe (pure crypto USDT perpetuals only, always starting with BTCUSDT)
-  const tickerMeta = await fetchBybitLinearTickerMeta(baseUrl, fetchImpl);
+  const { tickers: tickerMeta, tradFiSymbols } = await fetchBybitLinearTickerMeta(baseUrl, fetchImpl);
   let targetSymbols: string[];
   if (opts.symbols && opts.symbols.length > 0) {
     const cleaned = opts.symbols
       .map((s) => s.trim().toUpperCase())
-      .filter((s) => /^[A-Z0-9]{2,20}USDT$/.test(s) && !isTradFiOrNonCryptoSymbol(s));
+      .filter(
+        (s) =>
+          /^[A-Z0-9]{2,20}USDT$/.test(s) &&
+          !tradFiSymbols.has(s) &&
+          !isTradFiOrNonCryptoSymbol(s)
+      );
     targetSymbols = Array.from(new Set(['BTCUSDT', ...cleaned]));
   } else {
     const topFromTickers = Array.from(tickerMeta.entries())

@@ -63,6 +63,39 @@ export function formatDateTime(ts: number): string {
   });
 }
 
+export function formatUtcAndEtTime(ts: number): string {
+  const d = new Date(ts);
+  const utc = d.toISOString().slice(11, 19);
+  const etParts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    timeZoneName: 'short',
+  }).formatToParts(d);
+  const get = (type: string) => etParts.find((p) => p.type === type)?.value ?? '';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  const tz = get('timeZoneName') || 'ET';
+  return `${utc} UTC / ${hh}:${get('minute')}:${get('second')} ${tz}`;
+}
+
+export function formatDailyRebalanceWindow(): string {
+  const now = new Date();
+  const midnightUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0);
+  const etParts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  }).formatToParts(new Date(midnightUtc));
+  const get = (type: string) => etParts.find((p) => p.type === type)?.value ?? '';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  const tz = get('timeZoneName') || 'ET';
+  return `Daily 00:00 UTC (${hh}:${get('minute')} ${tz}) rebalance`;
+}
+
 export function readCssToken(varName: string): string {
   if (typeof window === 'undefined') return '';
   return getComputedStyle(document.documentElement).getPropertyValue(varName).trim();

@@ -4191,6 +4191,92 @@ test('Lab runner priceAtDayOpen falls back to prevClose when open is 0 on a miss
   assert.ok(run.metrics.finalEquityUsdt > 1000, 'Final equity should remain valid after zero-open bar fallback');
 });
 
+test('DEMO mode runs execution cycle with DEMO client and records [DEMO] cycle summary', async () => {
+  const db = openDatabase(':memory:');
+  let seenMode: string | undefined;
+
+  const service = new UtaPortfolioService(
+    db,
+    createTestAccountManager(true),
+    createBasicMockMarketData(),
+    { getPublicRestBaseUrl: () => 'https://api.bybit.com' },
+    {
+      ACCOUNT_ENCRYPTION_KEY: 'demo-test-encryption-secret-32bytes',
+      APP_AUTH_SECRET: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      DISCORD_WEBHOOK_URL: '',
+    },
+    {
+      schedulerIntervalMs: 60_000,
+      liveClientFactory: (creds) => {
+        seenMode = creds.mode;
+        return {
+          ensureMarginModeAndLeverage: async () => {},
+          setPositionModeOneWay: async () => ({ ok: true, message: 'OK' }),
+          setCollateralSwitch: async () => ({ ok: true, message: 'OK' }),
+          placeOrder: async (params) => ({ orderId: 'demo-ord-1', orderLinkId: params.orderLinkId }),
+          placeSpotMarketOrder: async (params) => ({ orderId: 'demo-spot-1', orderLinkId: params.orderLinkId }),
+          setTradingStop: async () => {},
+          cancelAllOrders: async () => {},
+          fetchOpenPositions: async () => [],
+          fetchWalletBalance: async () => ({
+            totalEquityUsdt: 100_000,
+            availableBalanceUsdt: 100_000,
+            totalMarginBalanceUsdt: 100_000,
+            btcSpotQty: 0,
+            btcSpotValueUsdt: 0,
+            timestamp: Date.now(),
+          }),
+          fetchFundingHistory: async () => [],
+          disconnect: () => {},
+        };
+      },
+    }
+  );
+
+  try {
+    service.bindDedicatedSubaccount({
+      dedicatedSubaccountId: 'bybit-sub-uta-demo-01',
+      subaccountLabel: 'UTA Demo Sub',
+      bybitUid: '88776655',
+      linkedApexAccountId: null,
+      apiKey: 'DEMOKEY123456',
+      apiSecret: 'DEMOSECRET123456',
+      recvWindow: 5000,
+    });
+
+    const demoState = service.updateConfig({
+      mode: 'DEMO',
+      enabled: true,
+    });
+    assert.equal(demoState.runtime.schedulerRunning, true);
+    assert.equal(seenMode, 'DEMO');
+
+    const start4h = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const btc4h = make4hBars('BTCUSDT', 40, (i) => {
+      const p = 70_000 + i * 100;
+      return { o: p - 30, h: p + 60, l: p - 60, c: p, qv: 200_000_000 };
+    });
+    const res = await service.runLiveExecutionCycle({
+      snapshot: {
+        nowMs: start4h + 40 * 4 * 3_600_000 + 60_000,
+        bars4hBySymbol: { BTCUSDT: btc4h },
+        bars1dBySymbol: {},
+        prem4hBySymbol: {},
+      },
+      force4h: true,
+    });
+    assert.equal(res.ran4h, true);
+    assert.equal(res.errors.length, 0);
+
+    const actions = service.getActionHistory({ limit: 5 });
+    assert.ok(actions.items.some((a) => a.summary.startsWith('[DEMO] Cycle complete')));
+  } finally {
+    service.shutdown();
+  }
+});
+
 
 
 

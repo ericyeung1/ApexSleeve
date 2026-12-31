@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Edit3,
@@ -23,6 +23,7 @@ import type {
   PortfolioRefreshResponse,
   UpdateBybitAccountInput,
 } from '../../shared/schemas/trading';
+import type { UtaPortfolioStateResponse } from '../../shared/schemas/utaPortfolioSpec';
 import type { MutationResult } from '../hooks/useTradingSocket';
 import { formatPct, formatUsdt } from '../utils/format';
 import { getModeBadgeClass } from '../utils/modeStyles';
@@ -67,6 +68,7 @@ interface AccountsViewProps {
   ) => Promise<MutationResult<PortfolioRefreshResponse>>;
   onTogglePause: (accountId: string, paused: boolean) => Promise<MutationResult>;
   onResetPaper: (accountId: string) => Promise<MutationResult>;
+  onAuthorizedGet?: <T>(url: string) => Promise<MutationResult<T>>;
 }
 
 export const AccountsView: React.FC<AccountsViewProps> = ({
@@ -80,7 +82,52 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   onRefreshPortfolio,
   onTogglePause,
   onResetPaper,
+  onAuthorizedGet,
 }) => {
+  const [utaState, setUtaState] = useState<UtaPortfolioStateResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      if (onAuthorizedGet) {
+        const res = await onAuthorizedGet<UtaPortfolioStateResponse>('/api/uta-portfolio/state');
+        if (!cancelled && res.ok && res.data) {
+          setUtaState(res.data);
+        }
+        return;
+      }
+      try {
+        const res = await fetch('/api/uta-portfolio/state');
+        if (!res.ok) return;
+        const data = (await res.json()) as UtaPortfolioStateResponse;
+        if (!cancelled) setUtaState(data);
+      } catch {
+        // Ignore when UTA state endpoint is unavailable or auth-gated
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [onAuthorizedGet]);
+
+  const getUtaBindingForAccount = (accountId: string) => {
+    if (!utaState) return null;
+    const normalized = accountId.trim().toLowerCase();
+    const sub = utaState.spec.subaccount;
+    const matchesLinked =
+      sub.linkedApexAccountId && sub.linkedApexAccountId.trim().toLowerCase() === normalized;
+    const matchesDedicated =
+      sub.dedicatedSubaccountId && sub.dedicatedSubaccountId.trim().toLowerCase() === normalized;
+    if (!matchesLinked && !matchesDedicated) return null;
+    const enabledCount = Object.values(utaState.spec.sleeves).filter((s) => s.enabled).length;
+    return {
+      slug: utaState.spec.strategySlug,
+      mode: utaState.spec.mode,
+      active: utaState.runtime.active,
+      enabledCount,
+    };
+  };
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -463,11 +510,46 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     </td>
 
                     <td className="py-3.5 px-3 align-top">
-                      <div className="font-mono text-text-primary whitespace-nowrap">{acct.preset}</div>
-                      <div className="mt-1 text-[11px] text-text-muted font-mono whitespace-nowrap">
-                        {acct.riskProfile} · {formatAlgoLabel(acct.orderMode)} ·{' '}
-                        {acct.enabledSleeveCount}/{acct.totalSleeveCount}
-                      </div>
+                      {(() => {
+                        const uta = getUtaBindingForAccount(acct.id);
+                        if (uta) {
+                          return (
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                                <span className="font-mono text-text-primary">{uta.slug}</span>
+                                <span
+                                  className={`rounded px-1 py-0.5 font-mono text-[9px] font-semibold ${
+                                    uta.active
+                                      ? 'bg-semantic-green-muted/40 text-semantic-green'
+                                      : 'bg-surface text-text-muted'
+                                  }`}
+                                >
+                                  {uta.active ? 'ACTIVE' : 'BOUND'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-text-muted font-mono whitespace-nowrap">
+                                portfolio.v1 · {uta.mode} · {uta.enabledCount}/7
+                              </div>
+                              {!acct.botPaused && (
+                                <div className="text-[10px] text-semantic-amber font-mono whitespace-nowrap">
+                                  + {acct.preset} active
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        return (
+                          <>
+                            <div className="font-mono text-text-primary whitespace-nowrap">
+                              {acct.preset}
+                            </div>
+                            <div className="mt-1 text-[11px] text-text-muted font-mono whitespace-nowrap">
+                              {acct.riskProfile} · {formatAlgoLabel(acct.orderMode)} ·{' '}
+                              {acct.enabledSleeveCount}/{acct.totalSleeveCount}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </td>
 
                     <td className="py-3.5 px-3 align-top text-right font-mono tabular-nums whitespace-nowrap">
@@ -545,25 +627,36 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                           </button>
                         </div>
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleTogglePause(acct)}
-                            aria-label={acct.botPaused ? `Resume ${acct.name}` : `Pause ${acct.name}`}
-                            className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap"
-                          >
-                            {acct.botPaused ? (
-                              <>
-                                <Play className="h-3 w-3 text-semantic-green" aria-hidden="true" />
-                                <span>Resume</span>
-                              </>
-                            ) : (
-                              <>
-                                <Pause className="h-3 w-3 text-semantic-amber" aria-hidden="true" />
-                                <span>Pause</span>
-                              </>
-                            )}
-                          </button>
+                          {(() => {
+                            const utaBinding = getUtaBindingForAccount(acct.id);
+                            const resumeBlockedByUta = Boolean(utaBinding && acct.botPaused);
+                            return (
+                              <button
+                                type="button"
+                                disabled={isBusy || resumeBlockedByUta}
+                                title={
+                                  resumeBlockedByUta
+                                    ? 'Bound to UTA portfolio — unbind to resume preset bot'
+                                    : undefined
+                                }
+                                onClick={() => handleTogglePause(acct)}
+                                aria-label={acct.botPaused ? `Resume ${acct.name}` : `Pause ${acct.name}`}
+                                className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2 py-1.5 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap"
+                              >
+                                {acct.botPaused ? (
+                                  <>
+                                    <Play className="h-3 w-3 text-semantic-green" aria-hidden="true" />
+                                    <span>Resume</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Pause className="h-3 w-3 text-semantic-amber" aria-hidden="true" />
+                                    <span>Pause</span>
+                                  </>
+                                )}
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             disabled={isBusy}
@@ -684,7 +777,13 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] font-mono text-text-muted mt-0.5">
-                    {acct.preset} · {acct.riskProfile} · {formatSyncTime(acct.lastSyncedAt)}
+                    {(() => {
+                      const uta = getUtaBindingForAccount(acct.id);
+                      if (uta) {
+                        return `${uta.slug} (${uta.active ? 'ACTIVE' : 'BOUND'} · ${uta.mode} · ${uta.enabledCount}/7)${!acct.botPaused ? ` + ${acct.preset}` : ''} · ${formatSyncTime(acct.lastSyncedAt)}`;
+                      }
+                      return `${acct.preset} · ${acct.riskProfile} · ${formatSyncTime(acct.lastSyncedAt)}`;
+                    })()}
                   </p>
                 </div>
                 <span
@@ -782,14 +881,25 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 >
                   Strategy
                 </button>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => handleTogglePause(acct)}
-                  className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary min-h-[44px] whitespace-nowrap"
-                >
-                  {acct.botPaused ? 'Resume' : 'Pause'}
-                </button>
+                {(() => {
+                  const utaBinding = getUtaBindingForAccount(acct.id);
+                  const resumeBlockedByUta = Boolean(utaBinding && acct.botPaused);
+                  return (
+                    <button
+                      type="button"
+                      disabled={isBusy || resumeBlockedByUta}
+                      title={
+                        resumeBlockedByUta
+                          ? 'Bound to UTA portfolio — unbind to resume preset bot'
+                          : undefined
+                      }
+                      onClick={() => handleTogglePause(acct)}
+                      className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary disabled:opacity-50 min-h-[44px] whitespace-nowrap"
+                    >
+                      {acct.botPaused ? 'Resume' : 'Pause'}
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   disabled={isBusy}

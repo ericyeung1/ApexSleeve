@@ -83,7 +83,7 @@ export function createUtaPortfolioRoutes({
 }: UtaPortfolioRoutesDeps): Router {
   const router = Router();
 
-  router.get('/state', auth.requireAuth, (_req, res) => {
+  router.get('/state', (_req, res) => {
     try {
       res.status(200).json(utaService.getState());
     } catch (err) {
@@ -91,7 +91,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/actions', auth.requireAuth, (req, res) => {
+  router.get('/actions', (req, res) => {
     try {
       const allowedCategories = new Set([
         'SCAN',
@@ -181,7 +181,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/export', auth.requireAuth, (_req, res) => {
+  router.get('/export', (_req, res) => {
     try {
       const portable = buildPortableUtaPortfolioExport(utaService.getState().spec);
       const filename = sanitizeFilename(formatUtaExportFilename(portable));
@@ -297,7 +297,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs', auth.requireAuth, (_req, res) => {
+  router.get('/runs', (_req, res) => {
     try {
       res.status(200).json({ runs: utaService.listLabRuns(20) });
     } catch (err) {
@@ -305,7 +305,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs/:id', auth.requireAuth, (req, res) => {
+  router.get('/runs/:id', (req, res) => {
     try {
       const resolved = resolveLabRunParam(req, res, utaService);
       if (resolved) res.status(200).json(resolved.run);
@@ -314,7 +314,7 @@ export function createUtaPortfolioRoutes({
     }
   });
 
-  router.get('/runs/:id/export-spec', auth.requireAuth, (req, res) => {
+  router.get('/runs/:id/export-spec', (req, res) => {
     try {
       const resolved = resolveLabRunParam(req, res, utaService);
       if (!resolved) return;
@@ -407,8 +407,8 @@ export function createUtaPortfolioRoutes({
     }
   };
 
-  router.get('/runs/:id/export-trades.csv', auth.requireAuth, handleExportTradesCsv);
-  router.get('/runs/:id/trades.csv', auth.requireAuth, handleExportTradesCsv);
+  router.get('/runs/:id/export-trades.csv', handleExportTradesCsv);
+  router.get('/runs/:id/trades.csv', handleExportTradesCsv);
 
   router.post('/lab/run', auth.requireAuth, async (req, res) => {
     const parsed = UtaLabRunRequestSchema.safeParse(req.body ?? {});

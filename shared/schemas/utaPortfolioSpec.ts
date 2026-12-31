@@ -7,7 +7,7 @@ export const UTA_DEFAULT_STRATEGY_NAME =
 export const UTA_DEFAULT_RUN_ID = '20261229_BYBIT_UTA_FULL7_DAILY_SAVED' as const;
 export const PROTECTED_LIVE_RUN_ID = '20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED' as const;
 
-export const UtaPortfolioModeSchema = z.enum(['BACKTEST_ONLY', 'PAPER', 'LIVE']);
+export const UtaPortfolioModeSchema = z.enum(['BACKTEST_ONLY', 'PAPER', 'TESTNET', 'DEMO', 'LIVE']);
 export type UtaPortfolioMode = z.infer<typeof UtaPortfolioModeSchema>;
 
 export const UtaLabDataSourceModeSchema = z.enum(['BYBIT_REAL', 'SYNTHETIC_DEMO']);
@@ -550,6 +550,13 @@ export interface UtaPortfolioStateResponse {
     premCacheSymbols: number;
     premCacheBars: number;
     premServiceIdle: boolean;
+    lastTickAt?: number | null;
+    lastSuccessTickAt?: number | null;
+    lastTickStatus?: 'OK' | 'ERROR' | 'SKIPPED' | null;
+    lastTickError?: string | null;
+    consecutiveTickErrors?: number;
+    recentErrorCount1h?: number;
+    hasUsableCredentials?: boolean;
   };
   safetyWarnings: Array<{
     severity: 'WARNING' | 'CRITICAL';

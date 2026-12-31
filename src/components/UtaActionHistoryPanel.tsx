@@ -10,6 +10,7 @@ import {
 import type {
   UtaActionCategory,
   UtaActionHistoryResponse,
+  UtaActionOutcome,
   UtaActionRecord,
   UtaScannedCoinItem,
   UtaSleeveId,
@@ -46,6 +47,16 @@ const CATEGORY_FILTERS: Array<{ id: UtaActionCategory | 'ALL'; label: string }> 
   { id: 'SKIPPED', label: 'Skipped' },
   { id: 'REBALANCE', label: 'Rebalances' },
   { id: 'RISK', label: 'Risk' },
+];
+
+const OUTCOME_FILTERS: Array<{ id: UtaActionOutcome | 'ALL'; label: string }> = [
+  { id: 'ALL', label: 'All Outcomes' },
+  { id: 'EXECUTED', label: 'Executed' },
+  { id: 'SCANNED', label: 'Scanned' },
+  { id: 'SKIPPED', label: 'Skipped' },
+  { id: 'HOLD', label: 'Hold' },
+  { id: 'BLOCKED', label: 'Blocked' },
+  { id: 'FAILED', label: 'Failed' },
 ];
 
 function formatUtc(ts: number): string {
@@ -251,6 +262,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [sleeveFilter, setSleeveFilter] = useState<UtaSleeveId | 'PORTFOLIO' | 'ALL'>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<UtaActionCategory | 'ALL'>('ALL');
+  const [outcomeFilter, setOutcomeFilter] = useState<UtaActionOutcome | 'ALL'>('ALL');
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [expandedId, setExpandedId] = useState<number | null>(null);
@@ -296,6 +308,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
       params.set('offset', String(nextOffset));
       if (sleeveFilter !== 'ALL') params.set('sleeveId', sleeveFilter);
       if (categoryFilter !== 'ALL') params.set('category', categoryFilter);
+      if (outcomeFilter !== 'ALL') params.set('outcome', outcomeFilter);
       if (appliedSearch) params.set('search', appliedSearch);
 
       const url = `/api/uta-portfolio/actions?${params.toString()}`;
@@ -349,7 +362,7 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
         }
       }
     },
-    [sleeveFilter, categoryFilter, appliedSearch, onAuthorizedGet]
+    [sleeveFilter, categoryFilter, outcomeFilter, appliedSearch, onAuthorizedGet]
   );
 
   useEffect(() => {
@@ -540,6 +553,19 @@ export const UtaActionHistoryPanel: React.FC<UtaActionHistoryPanelProps> = ({
           </div>
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 xl:ml-auto">
+            <select
+              aria-label="Filter by outcome"
+              value={outcomeFilter}
+              onChange={(e) => setOutcomeFilter(e.target.value as UtaActionOutcome | 'ALL')}
+              className="rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs text-text-primary min-h-[36px]"
+            >
+              {OUTCOME_FILTERS.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+
             <select
               aria-label="Filter by UTA sleeve"
               value={sleeveFilter}

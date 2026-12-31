@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { BellRing, X } from 'lucide-react';
 import type {
   CreateAlertRuleInput,
@@ -10,6 +10,7 @@ import type {
   UpdateBybitAccountInput,
   UpdatePositionStopsInput,
 } from '../shared/schemas/trading';
+import type { UtaPortfolioStateResponse } from '../shared/schemas/utaPortfolioSpec';
 import { AccountsView } from './components/AccountsView';
 import { AiDeskView } from './components/AiDeskView';
 import { AuthModal } from './components/AuthModal';
@@ -22,6 +23,14 @@ import { SleevesStrategyView } from './components/SleevesStrategyView';
 import { DashboardSkeleton, ErrorRetryBanner } from './components/StateViews';
 import { TradesAnalyticsView } from './components/TradesAnalyticsView';
 import { useTradingSocket, type MutationResult } from './hooks/useTradingSocket';
+import {
+  evaluateSingleStrategyHealth,
+  evaluateUtaPortfolioHealth,
+  getHealthDotClass,
+  getHealthShortLabel,
+  getHealthTextClass,
+  type BotHealthLevel,
+} from './utils/botHealth';
 
 const UtaPortfolioView = lazy(() =>
   import('./components/UtaPortfolioView').then((mod) => ({ default: mod.UtaPortfolioView }))
@@ -34,6 +43,8 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [killModalOpen, setKillModalOpen] = useState(false);
   const [refreshingPortfolio, setRefreshingPortfolio] = useState(false);
+  const [utaHealthLevel, setUtaHealthLevel] = useState<BotHealthLevel | null>(null);
+  const [singleHealthOverride, setSingleHealthOverride] = useState<BotHealthLevel | null>(null);
 
   const socket = useTradingSocket();
 
@@ -252,6 +263,36 @@ export default function App() {
     [socket.authorizedRequest]
   );
 
+  const handleResumeBot = useCallback(
+    () => guardWrite(() => socket.resumeBot()),
+    [guardWrite, socket]
+  );
+
+  const computedSingleHealthLevel = useMemo(
+    () => (socket.state ? evaluateSingleStrategyHealth(socket.state).level : null),
+    [socket.state]
+  );
+  const singleHealthLevel = singleHealthOverride ?? computedSingleHealthLevel;
+
+  // Fetch UTA health dot lightly when the Sleeves workspace opens (even while on Single-Strategy)
+  useEffect(() => {
+    if (activeTab !== 'sleeves') return;
+    let cancelled = false;
+    void handleUtaAuthorizedGet<UtaPortfolioStateResponse>('/api/uta-portfolio/state').then(
+      (res) => {
+        if (cancelled) return;
+        if (res.ok && res.data) {
+          setUtaHealthLevel(evaluateUtaPortfolioHealth(res.data, false).level);
+        } else if (res.needsAuth) {
+          setUtaHealthLevel(null);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, socket.authStatus.authenticated, handleUtaAuthorizedGet]);
+
   const handleSendDigest = useCallback(
     (accountId?: string) =>
       guardWrite(() =>
@@ -362,12 +403,13 @@ export default function App() {
               onRefreshPortfolio={handleRefreshPortfolio}
               onTogglePause={handleToggleAccountPause}
               onResetPaper={handleResetPaperAccount}
+              onAuthorizedGet={handleUtaAuthorizedGet}
             />
           )}
 
           {activeTab === 'sleeves' && (
             <div className="space-y-4">
-              {/* Unified Engine-Family Switcher (keeps strategy.v1 and portfolio.v1 strictly isolated underneath) */}
+              {/* Unified Engine-Family Switcher with Live Health Indicators */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 border-b border-border-subtle pb-3">
                 <div
                   role="tablist"
@@ -386,10 +428,29 @@ export default function App() {
                         : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
                     }`}
                   >
+                    {singleHealthLevel && (
+                      <span
+                        title={`Single-Strategy: ${getHealthShortLabel(singleHealthLevel)}`}
+                        aria-label={`Single-Strategy status: ${getHealthShortLabel(singleHealthLevel)}`}
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          strategyEngineTab === 'single' && singleHealthLevel === 'HEALTHY'
+                            ? 'bg-white'
+                            : getHealthDotClass(singleHealthLevel)
+                        }`}
+                      />
+                    )}
                     <span>Single-Strategy</span>
-                    <span className="hidden md:inline font-mono text-[10px] opacity-80">
-                      strategy.v1
-                    </span>
+                    {singleHealthLevel && (
+                      <span
+                        className={`hidden md:inline font-mono text-[10px] ${
+                          strategyEngineTab === 'single'
+                            ? 'text-white/85'
+                            : getHealthTextClass(singleHealthLevel)
+                        }`}
+                      >
+                        {getHealthShortLabel(singleHealthLevel)}
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -403,18 +464,37 @@ export default function App() {
                         : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
                     }`}
                   >
+                    {utaHealthLevel && (
+                      <span
+                        title={`Multi-Sleeve: ${getHealthShortLabel(utaHealthLevel)}`}
+                        aria-label={`Multi-Sleeve status: ${getHealthShortLabel(utaHealthLevel)}`}
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          strategyEngineTab === 'portfolio' && utaHealthLevel === 'HEALTHY'
+                            ? 'bg-white'
+                            : getHealthDotClass(utaHealthLevel)
+                        }`}
+                      />
+                    )}
                     <span className="sm:hidden">Multi-Sleeve</span>
                     <span className="hidden sm:inline">Multi-Sleeve Portfolios</span>
-                    <span className="hidden md:inline font-mono text-[10px] opacity-80">
-                      portfolio.v1
-                    </span>
+                    {utaHealthLevel && (
+                      <span
+                        className={`hidden md:inline font-mono text-[10px] ${
+                          strategyEngineTab === 'portfolio'
+                            ? 'text-white/85'
+                            : getHealthTextClass(utaHealthLevel)
+                        }`}
+                      >
+                        {getHealthShortLabel(utaHealthLevel)}
+                      </span>
+                    )}
                   </button>
                 </div>
 
                 <p className="text-[11px] text-text-muted font-mono truncate">
                   {strategyEngineTab === 'single'
-                    ? 'Active single-strategy engine & Lab'
-                    : 'Isolated UTA 7-Engine L+S portfolio (BY_FULL_INV_D)'}
+                    ? 'strategy.v1 · Monitor · Setup · Activity · Lab'
+                    : 'portfolio.v1 · Isolated UTA 7-Engine (BY_FULL_INV_D)'}
                 </p>
               </div>
 
@@ -435,7 +515,11 @@ export default function App() {
                   onLabWriteRequest={handleLabWriteRequest}
                   latestStrategyAction={socket.latestStrategyAction}
                   onTriggerScanSnapshot={handleTriggerScanSnapshot}
-                  initialWorkspaceTab={openHistoryOnSleeves ? 'action-history' : 'live-sleeves'}
+                  onResumeBot={handleResumeBot}
+                  onSync={handleSync}
+                  onNavigateTab={handleSelectNavTab}
+                  onHealthChange={setSingleHealthOverride}
+                  initialWorkspaceTab={openHistoryOnSleeves ? 'activity' : 'monitor'}
                 />
               ) : (
                 <Suspense fallback={<DashboardSkeleton />}>
@@ -444,7 +528,10 @@ export default function App() {
                     onAuthorizedGet={handleUtaAuthorizedGet}
                     authStatus={socket.authStatus}
                     onOpenAuth={() => setAuthModalOpen(true)}
-                    initialSubTab={openHistoryOnSleeves ? 'history' : 'sleeves'}
+                    initialSubTab={openHistoryOnSleeves ? 'activity' : 'monitor'}
+                    onHealthChange={setUtaHealthLevel}
+                    customStrategies={socket.state.customStrategies ?? []}
+                    onSwitchToSingleStrategy={() => setStrategyEngineTab('single')}
                   />
                 </Suspense>
               )}

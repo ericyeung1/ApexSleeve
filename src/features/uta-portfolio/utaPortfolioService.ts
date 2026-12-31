@@ -42,6 +42,7 @@ import type { MarketDataService } from '../market-data/marketDataService';
 import { floorToQtyStep, roundToTickSize } from '../risk/riskMath';
 import {
   DEFAULT_UTA_BYBIT_UNIVERSE,
+  fetchBybitTradFiSymbolSet,
   fetchPaginatedBybitLinearKlines,
   loadRealBybitUtaDataset,
   ONE_DAY_MS,
@@ -207,12 +208,25 @@ export function isAccountBoundToUta(accountId: string): boolean {
   return false;
 }
 
+export type UtaBybitClientMode = 'TESTNET' | 'DEMO' | 'MAINNET';
+
+function isRemoteBybitMode(mode: UtaPortfolioMode): boolean {
+  return mode === 'TESTNET' || mode === 'DEMO' || mode === 'LIVE';
+}
+
+function toBybitClientMode(mode: UtaPortfolioMode): UtaBybitClientMode {
+  if (mode === 'DEMO') return 'DEMO';
+  if (mode === 'TESTNET') return 'TESTNET';
+  return 'MAINNET';
+}
+
 export interface UtaPortfolioServiceOptions {
   fetchImpl?: typeof fetch;
   liveClientFactory?: (creds: {
     apiKey: string;
     apiSecret: string;
     recvWindow: number;
+    mode?: UtaBybitClientMode;
   }) => UtaLiveBybitClient;
   schedulerIntervalMs?: number;
 }
@@ -395,15 +409,27 @@ export class UtaPortfolioService {
     apiKey: string;
     apiSecret: string;
     recvWindow: number;
+    mode?: UtaBybitClientMode;
   }) => UtaLiveBybitClient;
   private readonly schedulerIntervalMs: number;
   private dedicatedBybitClient: UtaLiveBybitClient | null = null;
+  private dedicatedBybitClientMode: UtaBybitClientMode | null = null;
+  private borrowedBybitClient = false;
   private liveOneWayInitialized = false;
   private schedulerTimer: NodeJS.Timeout | null = null;
   private isSchedulerTickRunning = false;
+  private lastTickAt: number | null = null;
+  private lastSuccessTickAt: number | null = null;
+  private lastTickStatus: 'OK' | 'ERROR' | 'SKIPPED' | null = null;
+  private lastTickError: string | null = null;
+  private consecutiveTickErrors = 0;
   private readonly live4hBarCache = new Map<string, { current4hOpenMs: number; bars: UtaBar[] }>();
   private readonly live1dBarCache = new Map<string, { current1dOpenMs: number; bars: UtaBar[] }>();
+  private readonly live4hBackfillRetryAfter = new Map<string, number>();
+  private readonly live1dBackfillRetryAfter = new Map<string, number>();
+  private lastPremAutoRefresh4hOpenMs: number | null = null;
   private readonly liveWarmupWarned4hOpen = new Map<string, number>();
+  private liveTradFiSymbols: { fetchedAtMs: number; symbols: Set<string> } | null = null;
 
   constructor(
     db: Database.Database,
@@ -449,27 +475,33 @@ export class UtaPortfolioService {
     this.liveClientFactory =
       options?.liveClientFactory ??
       ((creds) =>
-        new BybitV5Client('MAINNET', creds.apiKey, creds.apiSecret, creds.recvWindow, {
-          onTicker: () => {},
-          onKline: () => {},
-          onWsHealthChange: () => {},
-          onLog: (level, component, message) => {
-            this.repo.appendLog(level, `LiveClient:${component}`, message);
-          },
-        }));
+        new BybitV5Client(
+          creds.mode ?? 'MAINNET',
+          creds.apiKey,
+          creds.apiSecret,
+          creds.recvWindow,
+          {
+            onTicker: () => {},
+            onKline: () => {},
+            onWsHealthChange: () => {},
+            onLog: (level, component, message) => {
+              this.repo.appendLog(level, `LiveClient:${component}`, message);
+            },
+          }
+        ));
 
     activeUtaPortfolioServices.add(this);
 
     // Startup safety: resume LIVE scheduler only when all credential, key, and protection checks pass;
     // otherwise fail-safe reset enabled: false with a RISK log.
     const stored = this.repo.getOrCreateConfig();
-    if (stored.spec.enabled && stored.spec.mode === 'LIVE') {
+    if (stored.spec.enabled && isRemoteBybitMode(stored.spec.mode)) {
+      const hasStoredReady = Boolean(stored.credentialsEnc && this.encryptionKey);
+      const hasLinkedReady = this.hasLinkedAccountCredentials(stored.spec);
       let liveReady =
-        this.hasValidDedicatedSubaccount(stored.spec) &&
-        Boolean(stored.credentialsEnc) &&
-        Boolean(this.encryptionKey);
+        this.hasValidDedicatedSubaccount(stored.spec) && (hasStoredReady || hasLinkedReady);
       let failReason =
-        'dedicated subaccount credentials or encryption key are unavailable';
+        'dedicated subaccount credentials or linked account API keys are unavailable';
       if (liveReady) {
         try {
           this.assertSubaccountNotProtected({
@@ -490,20 +522,20 @@ export class UtaPortfolioService {
         this.repo.appendLog(
           'RISK',
           'StartupSafety',
-          `Disabled UTA LIVE portfolio at startup (${failReason}).`
+          `Disabled UTA ${stored.spec.mode} portfolio at startup (${failReason}).`
         );
       }
     } else if (
-      stored.spec.mode === 'LIVE' &&
+      isRemoteBybitMode(stored.spec.mode) &&
       (!this.hasValidDedicatedSubaccount(stored.spec) ||
-        !stored.credentialsEnc ||
-        !this.encryptionKey)
+        (!(stored.credentialsEnc && this.encryptionKey) &&
+          !this.hasLinkedAccountCredentials(stored.spec)))
     ) {
       this.repo.saveConfig({ ...stored.spec, enabled: false });
       this.repo.appendLog(
         'RISK',
         'StartupSafety',
-        'Kept UTA LIVE portfolio disabled at startup because dedicated subaccount credentials or encryption key are unavailable.'
+        `Kept UTA ${stored.spec.mode} portfolio disabled at startup because dedicated subaccount credentials or encryption key are unavailable.`
       );
     } else if (stored.spec.enabled && stored.spec.mode === 'PAPER') {
       this.syncSchedulerLifecycle(stored.spec);
@@ -586,6 +618,14 @@ export class UtaPortfolioService {
     }
   }
 
+  private hasLinkedAccountCredentials(spec: UtaPortfolioSpec): boolean {
+    const linkedId = spec.subaccount.linkedApexAccountId?.trim();
+    if (!linkedId || !this.accountManager.hasAccount(linkedId)) return false;
+    const rt = this.accountManager.getRuntime(linkedId);
+    if (checkAccountProtectedFromUta(rt).blocked) return false;
+    return rt.bybitClient.hasCredentials();
+  }
+
   private ensureDedicatedBybitClient(): UtaLiveBybitClient {
     const stored = this.repo.getOrCreateConfig();
     const spec = stored.spec;
@@ -601,12 +641,41 @@ export class UtaPortfolioService {
         'No dedicated Bybit subaccount is bound for bybit_uta_full7. Bind a dedicated subaccount first.'
       );
     }
+
+    const clientMode = toBybitClientMode(spec.mode);
+    if (this.dedicatedBybitClient && this.dedicatedBybitClientMode === clientMode) {
+      return this.dedicatedBybitClient;
+    }
+    if (this.dedicatedBybitClient) {
+      this.stopLiveClient();
+    }
+
+    // Prefer dedicated stored encrypted credentials when present; otherwise reuse the linked
+    // eligible ApexSleeve account's already-configured Bybit client (no key re-entry required).
     if (!stored.credentialsEnc) {
+      const linkedId = spec.subaccount.linkedApexAccountId?.trim();
+      if (linkedId && this.accountManager.hasAccount(linkedId)) {
+        const rt = this.accountManager.getRuntime(linkedId);
+        if (!rt.bybitClient.hasCredentials()) {
+          throw new Error(
+            `Linked account "${rt.record.name}" has no Bybit API credentials configured. Add them on the Accounts page or enter dedicated API keys here.`
+          );
+        }
+        if (rt.record.mode !== clientMode) {
+          throw new Error(
+            `Linked account "${rt.record.name}" is in ${rt.record.mode} mode, which does not match Engine Mode ${spec.mode} (${clientMode}). Align Engine Mode to match the account.`
+          );
+        }
+        this.dedicatedBybitClient = rt.bybitClient as unknown as UtaLiveBybitClient;
+        this.dedicatedBybitClientMode = clientMode;
+        this.borrowedBybitClient = true;
+        this.liveOneWayInitialized = false;
+        return this.dedicatedBybitClient;
+      }
       throw new Error(
-        'No encrypted API credentials stored for the dedicated UTA subaccount. Bind dedicated API key & secret first.'
+        'No encrypted API credentials stored for the dedicated UTA subaccount. Link an existing eligible account with Bybit API keys or bind dedicated API key & secret first.'
       );
     }
-    if (this.dedicatedBybitClient) return this.dedicatedBybitClient;
 
     const creds = decryptCredentials(stored.credentialsEnc, this.requireEncryptionKey());
     if (!creds.apiKey || !creds.apiSecret) {
@@ -617,7 +686,10 @@ export class UtaPortfolioService {
       apiKey: creds.apiKey,
       apiSecret: creds.apiSecret,
       recvWindow: spec.subaccount.recvWindow || 5000,
+      mode: clientMode,
     });
+    this.dedicatedBybitClientMode = clientMode;
+    this.borrowedBybitClient = false;
     this.liveOneWayInitialized = false;
     return this.dedicatedBybitClient;
   }
@@ -639,7 +711,7 @@ export class UtaPortfolioService {
       this.stopLiveClient();
       return;
     }
-    if (spec.mode === 'LIVE') {
+    if (isRemoteBybitMode(spec.mode)) {
       this.ensureDedicatedBybitClient();
     } else {
       this.stopLiveClient();
@@ -662,19 +734,42 @@ export class UtaPortfolioService {
   private async runScheduledTick(): Promise<void> {
     if (this.isSchedulerTickRunning) return;
     this.isSchedulerTickRunning = true;
+    const tickStartedAt = Date.now();
     try {
       const stored = this.repo.getOrCreateConfig();
       if (!stored.spec.enabled || stored.spec.mode === 'BACKTEST_ONLY') {
         this.clearSchedulerTimer();
+        this.lastTickAt = tickStartedAt;
+        this.lastTickStatus = 'SKIPPED';
         return;
       }
       if (stored.spec.mode === 'PAPER') {
         this.runPaperEvaluationSnapshot();
-      } else if (stored.spec.mode === 'LIVE') {
-        await this.runLiveExecutionCycle();
+        this.lastTickAt = tickStartedAt;
+        this.lastSuccessTickAt = Date.now();
+        this.lastTickStatus = 'OK';
+        this.lastTickError = null;
+        this.consecutiveTickErrors = 0;
+      } else if (isRemoteBybitMode(stored.spec.mode)) {
+        const result = await this.runLiveExecutionCycle();
+        this.lastTickAt = tickStartedAt;
+        if (result.errors.length > 0) {
+          this.lastTickStatus = 'ERROR';
+          this.lastTickError = result.errors[0] ?? 'Unknown live execution error';
+          this.consecutiveTickErrors += 1;
+        } else {
+          this.lastSuccessTickAt = Date.now();
+          this.lastTickStatus = 'OK';
+          this.lastTickError = null;
+          this.consecutiveTickErrors = 0;
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      this.lastTickAt = tickStartedAt;
+      this.lastTickStatus = 'ERROR';
+      this.lastTickError = msg;
+      this.consecutiveTickErrors += 1;
       this.repo.appendLog('ERROR', 'Scheduler', `UTA scheduler tick failed: ${msg}`);
       void this.alertService.sendAlert('RISK', 'UTA Scheduler Tick Error', msg);
     } finally {
@@ -686,6 +781,22 @@ export class UtaPortfolioService {
     const stored = this.repo.getOrCreateConfig();
     const spec = stored.spec;
     const premStats = this.premData.getCacheStats();
+    const recentLogs = this.repo.listLogs(40);
+    const oneHourAgo = Date.now() - 3_600_000;
+    const recentErrorLogs1h = recentLogs.filter(
+      (entry) => (entry.level === 'ERROR' || entry.level === 'RISK') && entry.timestamp >= oneHourAgo
+    );
+    const fallbackErrorLog = recentLogs.find(
+      (entry) =>
+        entry.level === 'ERROR' &&
+        entry.timestamp >= oneHourAgo &&
+        (entry.component === 'Scheduler' ||
+          entry.component === 'LiveSync' ||
+          entry.component === 'LiveExec')
+    );
+    const effectiveLastTickError = this.lastTickError ?? fallbackErrorLog?.message ?? null;
+    const effectiveLastTickStatus =
+      this.lastTickStatus ?? (fallbackErrorLog ? 'ERROR' : null);
     const availableSubaccounts = this.accountManager.getAllRuntimes().map((rt) => {
       const check = checkAccountProtectedFromUta(rt);
       return {
@@ -717,11 +828,20 @@ export class UtaPortfolioService {
         premCacheSymbols: premStats.symbols,
         premCacheBars: premStats.bars,
         premServiceIdle: this.premData.getIsIdle(),
+        lastTickAt: this.lastTickAt,
+        lastSuccessTickAt: this.lastSuccessTickAt,
+        lastTickStatus: effectiveLastTickStatus,
+        lastTickError: effectiveLastTickError,
+        consecutiveTickErrors: this.consecutiveTickErrors,
+        recentErrorCount1h: recentErrorLogs1h.length,
+        hasUsableCredentials: Boolean(
+          (stored.credentialsEnc && this.encryptionKey) || this.hasLinkedAccountCredentials(spec)
+        ),
       },
       safetyWarnings: buildUtaSafetyWarnings(spec),
       positions: this.repo.listPositions(),
       recentRuns: this.repo.listLabRuns(15),
-      recentLogs: this.repo.listLogs(40),
+      recentLogs,
       actionCount: this.repo.getActionStats().totalEvents,
       availableSubaccounts,
     };
@@ -785,6 +905,17 @@ export class UtaPortfolioService {
 
     this.stopLiveClient();
     this.repo.saveConfig(nextSpec, { credentialsEnc });
+    if (input.linkedApexAccountId && this.accountManager.hasAccount(input.linkedApexAccountId)) {
+      const linkedRt = this.accountManager.getRuntime(input.linkedApexAccountId);
+      if (!linkedRt.portfolioService.getConfig().botPaused) {
+        linkedRt.portfolioService.setPaused(true);
+        this.repo.appendLog(
+          'WARN',
+          'Subaccount',
+          `Auto-paused preset bot on linked account "${input.linkedApexAccountId}" to prevent concurrent strategy execution.`
+        );
+      }
+    }
     this.repo.appendLog(
       'INFO',
       'Subaccount',
@@ -797,8 +928,8 @@ export class UtaPortfolioService {
     const stored = this.repo.getOrCreateConfig();
     const nextSpec: UtaPortfolioSpec = {
       ...stored.spec,
-      mode: stored.spec.mode === 'LIVE' ? 'PAPER' : stored.spec.mode,
-      enabled: stored.spec.mode === 'LIVE' ? false : stored.spec.enabled,
+      mode: isRemoteBybitMode(stored.spec.mode) ? 'PAPER' : stored.spec.mode,
+      enabled: isRemoteBybitMode(stored.spec.mode) ? false : stored.spec.enabled,
       subaccount: {
         dedicatedSubaccountId: '',
         subaccountLabel: '',
@@ -812,11 +943,16 @@ export class UtaPortfolioService {
     };
     this.clearSchedulerTimer();
     this.stopLiveClient();
+    this.lastTickStatus = null;
+    this.lastTickError = null;
+    this.consecutiveTickErrors = 0;
     this.repo.saveConfig(nextSpec, { credentialsEnc: null });
     this.repo.appendLog(
       'WARN',
       'Subaccount',
-      'Unbound dedicated subaccount and reverted mode out of LIVE.'
+      isRemoteBybitMode(stored.spec.mode)
+        ? `Unbound dedicated subaccount and reverted mode from ${stored.spec.mode} to PAPER.`
+        : 'Unbound dedicated subaccount.'
     );
     return this.getState();
   }
@@ -828,7 +964,7 @@ export class UtaPortfolioService {
     const nextMode = patch.mode ?? curr.mode;
     const nextEnabled = patch.enabled ?? curr.enabled;
 
-    if (nextMode === 'LIVE') {
+    if (isRemoteBybitMode(nextMode)) {
       this.assertSubaccountNotProtected({
         dedicatedSubaccountId: curr.subaccount.dedicatedSubaccountId,
         bybitUid: curr.subaccount.bybitUid,
@@ -836,16 +972,30 @@ export class UtaPortfolioService {
       });
       if (!this.hasValidDedicatedSubaccount(curr)) {
         throw new Error(
-          'LIVE mode blocked: bind a dedicated Bybit subaccount ID and API key (separate from 20261226_IDLS_V2_BTC_NEUTRAL_Q_SAVED) before enabling LIVE mode.'
+          `${nextMode} mode blocked: bind a dedicated Bybit subaccount or link an eligible ApexSleeve account (separate from ${PROTECTED_LIVE_RUN_ID}) before enabling ${nextMode} mode.`
         );
       }
-      if (!stored.credentialsEnc) {
+      if (stored.credentialsEnc) {
+        this.requireEncryptionKey();
+      } else if (!this.hasLinkedAccountCredentials(curr)) {
         throw new Error(
-          'LIVE mode blocked: bind encrypted API key & secret on the dedicated subaccount before enabling LIVE mode.'
+          `${nextMode} mode blocked: link an eligible account with Bybit API keys configured on the Accounts page, or bind dedicated encrypted API key & secret.`
         );
+      } else {
+        const linkedId = curr.subaccount.linkedApexAccountId!;
+        const linkedRt = this.accountManager.getRuntime(linkedId);
+        const clientMode = toBybitClientMode(nextMode);
+        if (linkedRt.record.mode !== clientMode) {
+          throw new Error(
+            `${nextMode} mode blocked: linked account "${linkedRt.record.name}" is in ${linkedRt.record.mode} mode (expected ${clientMode}).`
+          );
+        }
       }
-      this.requireEncryptionKey();
-      if (curr.mode !== 'LIVE' && patch.confirmationText !== UTA_LIVE_CONFIRMATION_PHRASE) {
+      if (
+        nextMode === 'LIVE' &&
+        curr.mode !== 'LIVE' &&
+        patch.confirmationText !== UTA_LIVE_CONFIRMATION_PHRASE
+      ) {
         throw new Error(
           `LIVE mode confirmation required: send confirmationText "${UTA_LIVE_CONFIRMATION_PHRASE}".`
         );
@@ -901,6 +1051,11 @@ export class UtaPortfolioService {
       `Updated UTA portfolio: mode=${nextSpec.mode}, enabled=${String(nextSpec.enabled)}, grossTarget=${nextSpec.grossTargetLeverage.toFixed(2)}x`
     );
 
+    if (!nextSpec.enabled || nextSpec.mode === 'BACKTEST_ONLY') {
+      this.lastTickStatus = null;
+      this.lastTickError = null;
+      this.consecutiveTickErrors = 0;
+    }
     this.syncSchedulerLifecycle(nextSpec);
 
     if (nextSpec.mode === 'LIVE' && nextSpec.enabled) {
@@ -962,7 +1117,9 @@ export class UtaPortfolioService {
 
     for (const rawSym of universeSet) {
       const sym = rawSym.trim().toUpperCase();
-      if (!sym || isTradFiOrNonCryptoSymbol(sym)) continue;
+      if (!sym || this.liveTradFiSymbols?.symbols.has(sym) || isTradFiOrNonCryptoSymbol(sym)) {
+        continue;
+      }
 
       let inst: InstrumentInfo | null = null;
       try {
@@ -1094,6 +1251,26 @@ export class UtaPortfolioService {
       skipUnhydratedMarketData: true,
     });
     const baseUrl = this.publicBybitClient.getPublicRestBaseUrl();
+    const tradFiCacheTtlMs = 60 * 60_000;
+    if (
+      !this.liveTradFiSymbols ||
+      nowMs - this.liveTradFiSymbols.fetchedAtMs >= tradFiCacheTtlMs
+    ) {
+      const fetchedTradFi = await fetchBybitTradFiSymbolSet(baseUrl, this.fetchImpl);
+      if (fetchedTradFi.size > 0 || !this.liveTradFiSymbols) {
+        this.liveTradFiSymbols = { fetchedAtMs: nowMs, symbols: fetchedTradFi };
+      }
+    }
+    if (this.liveTradFiSymbols && this.liveTradFiSymbols.symbols.size > 0) {
+      for (const tradFiSym of this.liveTradFiSymbols.symbols) {
+        delete snapshot.bars4hBySymbol[tradFiSym];
+        delete snapshot.bars1dBySymbol[tradFiSym];
+        delete snapshot.prem4hBySymbol[tradFiSym];
+        delete snapshot.funding24hBySymbol[tradFiSym];
+        delete snapshot.spreadBpsBySymbol[tradFiSym];
+        delete snapshot.instrumentsBySymbol[tradFiSym];
+      }
+    }
     const { current4hOpenMs, needs4hBackfill, current1dOpenMs, needs1dBackfill } = gateOpts;
     const tickers = this.marketData.getTickers() as Record<string, { turnover24h?: number }>;
     const candidateSet = new Set<string>([
@@ -1107,7 +1284,12 @@ export class UtaPortfolioService {
     }
     const symbols = Array.from(candidateSet)
       .map((s) => s.trim().toUpperCase())
-      .filter((s) => s.length > 0 && !isTradFiOrNonCryptoSymbol(s));
+      .filter(
+        (s) =>
+          s.length > 0 &&
+          !this.liveTradFiSymbols?.symbols.has(s) &&
+          !isTradFiOrNonCryptoSymbol(s)
+      );
 
     for (const sym of symbols) {
       // 4H verified cache / backfill
@@ -1125,7 +1307,8 @@ export class UtaPortfolioService {
         const cachedLen = snapshot.bars4hBySymbol[sym]?.length ?? 0;
 
         if (!hasReal4h || cachedLen < 600) {
-          if (!needs4hBackfill) {
+          const retryAfter = this.live4hBackfillRetryAfter.get(sym) ?? 0;
+          if (!needs4hBackfill || nowMs < retryAfter) {
             if (!hasReal4h) {
               delete snapshot.bars4hBySymbol[sym];
             }
@@ -1142,9 +1325,11 @@ export class UtaPortfolioService {
                 nowMs,
               });
               if (real4h.length > 0) {
+                this.live4hBackfillRetryAfter.delete(sym);
                 this.live4hBarCache.set(sym, { current4hOpenMs, bars: real4h });
                 snapshot.bars4hBySymbol[sym] = real4h;
               } else if (!hasReal4h) {
+                this.live4hBackfillRetryAfter.set(sym, nowMs + 5 * 60_000);
                 delete snapshot.bars4hBySymbol[sym];
                 this.repo.appendLog(
                   'WARN',
@@ -1153,12 +1338,19 @@ export class UtaPortfolioService {
                 );
               }
             } catch (err) {
+              this.live4hBackfillRetryAfter.set(sym, nowMs + 5 * 60_000);
               if (!hasReal4h) {
                 delete snapshot.bars4hBySymbol[sym];
                 this.repo.appendLog(
                   'WARN',
                   'LiveWarmup',
                   `Skipped ${sym} in LIVE 4H evaluation: failed to fetch verified Bybit 4H bars (${err instanceof Error ? err.message : String(err)}).`
+                );
+              } else {
+                this.repo.appendLog(
+                  'WARN',
+                  'LiveWarmup',
+                  `${sym} 4H backfill to 600 bars failed (${err instanceof Error ? err.message : String(err)}); keeping ${cachedLen} cached bars.`
                 );
               }
             }
@@ -1196,7 +1388,8 @@ export class UtaPortfolioService {
         const cached1dLen = snapshot.bars1dBySymbol[sym]?.length ?? 0;
 
         if (!hasReal1d || cached1dLen < 90) {
-          if (!needs1dBackfill) {
+          const retryAfter = this.live1dBackfillRetryAfter.get(sym) ?? 0;
+          if (!needs1dBackfill || nowMs < retryAfter) {
             if (!hasReal1d) {
               delete snapshot.bars1dBySymbol[sym];
             }
@@ -1224,9 +1417,11 @@ export class UtaPortfolioService {
                 funding24h,
               }));
               if (real1d.length > 0) {
+                this.live1dBackfillRetryAfter.delete(sym);
                 this.live1dBarCache.set(sym, { current1dOpenMs, bars: real1d });
                 snapshot.bars1dBySymbol[sym] = real1d;
               } else if (!hasReal1d) {
+                this.live1dBackfillRetryAfter.set(sym, nowMs + 5 * 60_000);
                 delete snapshot.bars1dBySymbol[sym];
                 this.repo.appendLog(
                   'WARN',
@@ -1235,6 +1430,7 @@ export class UtaPortfolioService {
                 );
               }
             } catch (err) {
+              this.live1dBackfillRetryAfter.set(sym, nowMs + 5 * 60_000);
               if (!hasReal1d) {
                 delete snapshot.bars1dBySymbol[sym];
                 this.repo.appendLog(
@@ -1246,6 +1442,32 @@ export class UtaPortfolioService {
             }
           }
         }
+      }
+    }
+
+    if (
+      needs4hBackfill &&
+      (spec.sleeves.FLSH_R2.enabled || spec.sleeves.FLSH_Z25.enabled) &&
+      this.lastPremAutoRefresh4hOpenMs !== current4hOpenMs
+    ) {
+      this.lastPremAutoRefresh4hOpenMs = current4hOpenMs;
+      const premSymbols = symbols.slice(0, 20);
+      try {
+        await this.premData.fetchPrem4hBatch(premSymbols, { limit: 600 });
+        for (const sym of premSymbols) {
+          snapshot.prem4hBySymbol[sym] = this.premData.getCachedPrem4h(sym, 700);
+        }
+        this.repo.appendLog(
+          'INFO',
+          'PremData',
+          `Auto-refreshed 4H premium index cache for ${premSymbols.length} symbol(s) on 4H window.`
+        );
+      } catch (err) {
+        this.repo.appendLog(
+          'WARN',
+          'PremData',
+          `Auto prem_4h refresh failed (FLSH_R2/FLSH_Z25 will use cached bars): ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     }
 
@@ -1589,6 +1811,11 @@ export class UtaPortfolioService {
   public runPaperEvaluationSnapshot(opts?: UtaPaperEvaluationOptions): UtaPortfolioStateResponse {
     const stored = this.repo.getOrCreateConfig();
     const spec = stored.spec;
+    if (isRemoteBybitMode(spec.mode)) {
+      throw new Error(
+        `Paper evaluation refused while Engine Mode is ${spec.mode}: running paper simulation would overwrite tracked positions and bar cursors.`
+      );
+    }
     const now = opts?.nowMs ?? opts?.snapshot?.nowMs ?? Date.now();
     const dateUtc = new Date(now).toISOString().slice(0, 10);
     const snapshot = opts?.snapshot ?? this.buildClosedBarSnapshotFromMarketData(now);
@@ -2305,8 +2532,8 @@ export class UtaPortfolioService {
   public async runLiveExecutionCycle(opts?: UtaPaperEvaluationOptions): Promise<UtaLiveCycleResult> {
     const stored = this.repo.getOrCreateConfig();
     const spec = stored.spec;
-    if (spec.mode !== 'LIVE' || !spec.enabled) {
-      throw new Error('UTA LIVE execution cycle refused: engine is not enabled in LIVE mode.');
+    if (!isRemoteBybitMode(spec.mode) || !spec.enabled) {
+      throw new Error('UTA execution cycle refused: engine is not enabled in DEMO, TESTNET, or LIVE mode.');
     }
 
     const client = this.ensureDedicatedBybitClient();
@@ -2347,12 +2574,32 @@ export class UtaPortfolioService {
       this.liveOneWayInitialized = true;
     }
 
-    const wallet = await client.fetchWalletBalance();
+    let wallet: BybitWalletBalance;
+    let exchangeOpenPositions: BybitPositionSnapshot[];
+    try {
+      wallet = await client.fetchWalletBalance();
+      exchangeOpenPositions = await client.fetchOpenPositions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.repo.appendLog('ERROR', 'LiveSync', `Failed to fetch wallet/positions: ${msg}`);
+      this.repo.recordAction({
+        timestamp: now,
+        mode: spec.mode,
+        sleeveId: 'PORTFOLIO',
+        category: 'RISK',
+        actionType: 'EXCHANGE_SYNC_FAILED',
+        outcome: 'FAILED',
+        summary: `[${spec.mode}] Exchange sync failed (wallet/positions): ${msg}`,
+        details: { error: msg },
+      });
+      await this.alertService.sendAlert('RISK', `UTA ${spec.mode} Sync Failure`, msg);
+      return { ran4h: false, ran1d: false, reconciledCount: 0, ordersPlaced: 0, errors: [msg] };
+    }
     const totalEquity = Math.max(1, wallet.totalEquityUsdt);
     let effectiveSpotBtcQty = Math.max(0, wallet.btcSpotQty ?? 0);
     const initialSpotBtcValueUsdt = Math.max(0, wallet.btcSpotValueUsdt ?? 0);
     const exchangeBySymbol = new Map<string, BybitPositionSnapshot>();
-    for (const ep of await client.fetchOpenPositions()) {
+    for (const ep of exchangeOpenPositions) {
       exchangeBySymbol.set(ep.symbol.toUpperCase(), ep);
     }
 
@@ -2439,6 +2686,18 @@ export class UtaPortfolioService {
           'LiveExit',
           `${pos.sleeveId} closed ${pos.side} ${pos.symbol} qty=${closeQty} reason=${reason}`
         );
+        this.repo.recordAction({
+          timestamp: now,
+          mode: spec.mode,
+          sleeveId: pos.sleeveId,
+          category: 'EXIT',
+          actionType: 'CLOSE_POSITION',
+          outcome: 'EXECUTED',
+          symbol: pos.symbol,
+          side: pos.side,
+          summary: `[${spec.mode}] ${pos.sleeveId} closed ${pos.side} ${pos.symbol} qty=${closeQty} (${reason})`,
+          details: { qty: closeQty, reason },
+        });
         return true;
       } catch (err) {
         await recordOrderFailure(`Close ${pos.sleeveId} ${pos.symbol} (${reason})`, err);
@@ -2573,6 +2832,7 @@ export class UtaPortfolioService {
           if (!sizing.rejectedReason && sizing.qty > 0) {
             try {
               const targetMarginMode = pos.sleeveId === 'TREND_L' ? 'ISOLATED' : 'CROSS';
+              const nextSl = Math.max(pos.stopLoss ?? 0, sizing.stopLoss);
               await client.ensureMarginModeAndLeverage(
                 pos.symbol as TradingSymbol,
                 Math.max(1, Math.floor(sizing.positionLeverage)),
@@ -2583,12 +2843,14 @@ export class UtaPortfolioService {
                 side: 'Buy',
                 orderType: 'Market',
                 qty: sizing.qty,
+                stopLoss: nextSl > 0 ? nextSl : undefined,
+                tpslMode: nextSl > 0 ? 'Partial' : undefined,
+                slTriggerBy: nextSl > 0 ? 'MarkPrice' : undefined,
                 orderLinkId: `uta-add-${pos.sleeveId.toLowerCase()}-u${nextUnit}-${createUtaRunNonce()}`,
               });
               // Update local tracked position immediately after exchange order succeeds so
               // a subsequent setTradingStop error never causes state drift.
               ordersPlaced += 1;
-              const nextSl = Math.max(pos.stopLoss ?? 0, sizing.stopLoss);
               const totalQty = pos.qty + sizing.qty;
               pos.entryPrice =
                 (pos.entryPrice * pos.qty + info.latestBar.close * sizing.qty) / totalQty;
@@ -2610,6 +2872,19 @@ export class UtaPortfolioService {
                 );
               }
               pos.orderId = orderRes.orderId;
+              this.repo.recordAction({
+                timestamp: now,
+                mode: spec.mode,
+                sleeveId: pos.sleeveId,
+                timeframe: '4H',
+                category: 'PYRAMID_ADD',
+                actionType: 'PYRAMID_ADD',
+                outcome: 'EXECUTED',
+                symbol: pos.symbol,
+                side: 'LONG',
+                summary: `[${spec.mode}] ${pos.sleeveId} added unit ${nextUnit} ${pos.symbol} qty=${sizing.qty}`,
+                details: { unit: nextUnit, qty: sizing.qty, orderId: orderRes.orderId, stopLoss: nextSl },
+              });
 
               const sleeveCount = positions.filter(
                 (p) =>
@@ -2719,6 +2994,19 @@ export class UtaPortfolioService {
             );
             openSyms.add(c.symbol);
             opened += 1;
+            this.repo.recordAction({
+              timestamp: now,
+              mode: spec.mode,
+              sleeveId,
+              timeframe: '4H',
+              category: 'ENTRY',
+              actionType: 'OPEN_POSITION',
+              outcome: 'EXECUTED',
+              symbol: c.symbol,
+              side: 'LONG',
+              summary: `[${spec.mode}] ${sleeveId} opened LONG ${c.symbol} qty=${sizing.qty} (${marginMode})`,
+              details: { qty: sizing.qty, marginMode, orderId: orderRes.orderId, stopLoss: sizing.stopLoss },
+            });
           } catch (err) {
             await recordOrderFailure(`Open ${sleeveId} ${c.symbol}`, err);
           }
@@ -2873,6 +3161,19 @@ export class UtaPortfolioService {
             );
             openSyms.add(c.symbol);
             opened += 1;
+            this.repo.recordAction({
+              timestamp: now,
+              mode: spec.mode,
+              sleeveId,
+              timeframe: '1D',
+              category: 'ENTRY',
+              actionType: 'OPEN_POSITION',
+              outcome: 'EXECUTED',
+              symbol: c.symbol,
+              side: 'SHORT',
+              summary: `[${spec.mode}] ${sleeveId} opened SHORT ${c.symbol} qty=${qty} (CROSS)`,
+              details: { qty, marginMode: 'CROSS', orderId: orderRes.orderId, stopLoss: sl, takeProfit: tp },
+            });
           } catch (err) {
             await recordOrderFailure(`Open ${sleeveId} ${c.symbol}`, err);
           }
@@ -2935,6 +3236,19 @@ export class UtaPortfolioService {
                   orderId: orderRes.orderId,
                 })
               );
+              this.repo.recordAction({
+                timestamp: now,
+                mode: spec.mode,
+                sleeveId: 'XS_14D',
+                timeframe: '1D',
+                category: 'ENTRY',
+                actionType: 'OPEN_POSITION',
+                outcome: 'EXECUTED',
+                symbol: leg.symbol,
+                side,
+                summary: `[${spec.mode}] XS_14D opened ${side} ${leg.symbol} qty=${qty} (CROSS)`,
+                details: { qty, marginMode: 'CROSS', orderId: orderRes.orderId, stopLoss: null, takeProfit: null },
+              });
             } catch (err) {
               await recordOrderFailure(`Open XS_14D ${side} ${leg.symbol}`, err);
             }
@@ -3017,7 +3331,7 @@ export class UtaPortfolioService {
         category: errors.length > 0 ? 'RISK' : 'SCAN',
         actionType: 'LIVE_CYCLE_SUMMARY',
         outcome: errors.length > 0 ? 'FAILED' : ordersPlaced > 0 ? 'EXECUTED' : 'SCANNED',
-        summary: `[LIVE] Cycle complete (4H=${String(run4h)}, 1D=${String(run1d)}): scanned ${scannedSyms.length} coin(s), placed ${ordersPlaced} order(s), reconciled ${reconciledCount}, errors ${errors.length}`,
+        summary: `[${spec.mode}] Cycle complete (4H=${String(run4h)}, 1D=${String(run1d)}): scanned ${scannedSyms.length} coin(s), placed ${ordersPlaced} order(s), reconciled ${reconciledCount}, errors ${errors.length}`,
         scannedCount: scannedSyms.length,
         passedCount: ordersPlaced,
         symbolsScanned: scannedSyms,
@@ -3300,18 +3614,28 @@ export class UtaPortfolioService {
 
   private stopLiveClient(): void {
     if (this.dedicatedBybitClient) {
-      this.dedicatedBybitClient.disconnect();
+      if (!this.borrowedBybitClient) {
+        this.dedicatedBybitClient.disconnect();
+      }
       this.dedicatedBybitClient = null;
     }
+    this.borrowedBybitClient = false;
+    this.dedicatedBybitClientMode = null;
     this.liveOneWayInitialized = false;
     this.live4hBarCache.clear();
     this.live1dBarCache.clear();
+    this.live4hBackfillRetryAfter.clear();
+    this.live1dBackfillRetryAfter.clear();
+    this.lastPremAutoRefresh4hOpenMs = null;
     this.liveWarmupWarned4hOpen.clear();
   }
 
   public shutdown(): void {
     this.clearSchedulerTimer();
     this.stopLiveClient();
+    this.lastTickStatus = null;
+    this.lastTickError = null;
+    this.consecutiveTickErrors = 0;
     activeUtaPortfolioServices.delete(this);
   }
 }

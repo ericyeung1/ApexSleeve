@@ -32,6 +32,7 @@ import { OverviewStrategyActivityPanel } from './OverviewStrategyActivityPanel';
 import { PartialCloseModal } from './PartialCloseModal';
 import { RebalancePreviewPanel } from './RebalancePreviewPanel';
 import { EmptyPanelState } from './StateViews';
+import type { UtaPortfolioStateResponse } from '../../shared/schemas/utaPortfolioSpec';
 import type { NavTabId } from './LayoutShell';
 
 interface OverviewViewProps {
@@ -141,6 +142,56 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [manualOrderOpen, setManualOrderOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  const [utaState, setUtaState] = useState<UtaPortfolioStateResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      if (onAuthorizedGet) {
+        const res = await onAuthorizedGet<UtaPortfolioStateResponse>('/api/uta-portfolio/state');
+        if (!cancelled && res.ok && res.data) {
+          setUtaState(res.data);
+        }
+        return;
+      }
+      try {
+        const res = await fetch('/api/uta-portfolio/state');
+        if (!res.ok) return;
+        const data = (await res.json()) as UtaPortfolioStateResponse;
+        if (!cancelled) setUtaState(data);
+      } catch {
+        // Ignore when UTA state endpoint is unavailable or auth-gated
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [onAuthorizedGet]);
+
+  const getUtaBindingForAccount = (accountId: string) => {
+    if (!utaState) return null;
+    const normalized = accountId.trim().toLowerCase();
+    const sub = utaState.spec.subaccount;
+    const matchesLinked =
+      sub.linkedApexAccountId && sub.linkedApexAccountId.trim().toLowerCase() === normalized;
+    const matchesDedicated =
+      sub.dedicatedSubaccountId && sub.dedicatedSubaccountId.trim().toLowerCase() === normalized;
+    if (!matchesLinked && !matchesDedicated) return null;
+    const enabledCount = Object.values(utaState.spec.sleeves).filter((s) => s.enabled).length;
+    return {
+      slug: utaState.spec.strategySlug,
+      mode: utaState.spec.mode,
+      active: utaState.runtime.active,
+      enabledCount,
+      grossTarget: utaState.computedGrossTarget,
+    };
+  };
+
+  const boundUtaSummary = useMemo(
+    () => (isConsolidated ? null : getUtaBindingForAccount(selectedAccountId)),
+    [utaState, isConsolidated, selectedAccountId]
+  );
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -570,12 +621,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </section>
       )}
 
-      {/* Pre-Close 00:00 UTC Rebalance Dry-Run Preview */}
-      <RebalancePreviewPanel
-        accountId={state.selectedAccountId}
-        isConsolidated={isConsolidated}
-        nowMs={nowMs}
-      />
+      {/* Pre-Close 00:00 UTC Rebalance Dry-Run Preview (Single-Strategy / Custom Spec accounts only) */}
+      {!boundUtaSummary && (
+        <RebalancePreviewPanel
+          accountId={state.selectedAccountId}
+          isConsolidated={isConsolidated}
+          nowMs={nowMs}
+        />
+      )}
 
       {/* Equity Curve */}
       <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4">
@@ -588,6 +641,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               {isConsolidated ? (
                 <>
                   Consolidated across {accounts.length} accounts · Max DD:{' '}
+                  <span className="font-mono tabular-nums text-text-secondary">-{kpis.maxDrawdownPct.toFixed(2)}%</span>
+                </>
+              ) : boundUtaSummary ? (
+                <>
+                  Strategy: <span className="font-mono text-text-primary">{boundUtaSummary.slug}</span> (portfolio.v1 · {boundUtaSummary.mode} · {boundUtaSummary.enabledCount}/7 · {boundUtaSummary.grossTarget.toFixed(2)}x ·{' '}
+                  <span className={boundUtaSummary.active ? 'text-semantic-green' : 'text-text-muted'}>
+                    {boundUtaSummary.active ? 'ACTIVE' : 'BOUND'}
+                  </span>
+                  ) · Max DD:{' '}
                   <span className="font-mono tabular-nums text-text-secondary">-{kpis.maxDrawdownPct.toFixed(2)}%</span>
                 </>
               ) : (
@@ -668,10 +730,41 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       </div>
                     </td>
                     <td className="py-2.5 px-2 truncate">
-                      <div className="font-mono text-text-primary truncate">{acct.preset}</div>
-                      <div className="text-[11px] text-text-muted truncate">
-                        {acct.riskProfile} · {acct.orderMode.replace(/_/g, ' ')}
-                      </div>
+                      {(() => {
+                        const uta = getUtaBindingForAccount(acct.id);
+                        if (uta) {
+                          return (
+                            <>
+                              <div className="flex items-center gap-1.5 truncate">
+                                <span className="font-mono text-text-primary truncate">{uta.slug}</span>
+                                <span
+                                  className={`rounded px-1 py-0.5 font-mono text-[9px] font-semibold shrink-0 ${
+                                    uta.active
+                                      ? 'bg-semantic-green-muted/40 text-semantic-green'
+                                      : 'bg-surface text-text-muted'
+                                  }`}
+                                >
+                                  {uta.active ? 'ACTIVE' : 'BOUND'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-text-muted font-mono truncate">
+                                portfolio.v1 · {uta.mode} · {uta.enabledCount}/7
+                                {!acct.botPaused ? (
+                                  <span className="text-semantic-amber"> · + {acct.preset}</span>
+                                ) : null}
+                              </div>
+                            </>
+                          );
+                        }
+                        return (
+                          <>
+                            <div className="font-mono text-text-primary truncate">{acct.preset}</div>
+                            <div className="text-[11px] text-text-muted truncate">
+                              {acct.riskProfile} · {acct.orderMode.replace(/_/g, ' ')}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </td>
                     <td className="py-2.5 px-2 text-right font-mono tabular-nums truncate">
                       <div className="font-semibold text-text-primary">{formatUsdt(acct.totalEquity)}</div>
@@ -723,7 +816,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <div className="min-w-0">
                     <div className="font-semibold text-text-primary truncate">{acct.name}</div>
                     <div className="text-[11px] font-mono text-text-muted">
-                      <span className={getModeTextClass(acct.mode)}>{acct.mode}</span> · {acct.preset} · {acct.botPaused ? 'Paused' : 'Active'}
+                      <span className={getModeTextClass(acct.mode)}>{acct.mode}</span> ·{' '}
+                      {(() => {
+                        const uta = getUtaBindingForAccount(acct.id);
+                        if (uta) {
+                          return `${uta.slug} (${uta.active ? 'ACTIVE' : 'BOUND'})${!acct.botPaused ? ` + ${acct.preset}` : ''}`;
+                        }
+                        return `${acct.preset} · ${acct.botPaused ? 'Paused' : 'Active'}`;
+                      })()}
                     </div>
                   </div>
                   <div className="text-right font-mono tabular-nums shrink-0">

@@ -2453,8 +2453,11 @@ export class ExecutionService {
       .filter((p) => p.symbol === symbol);
     const tpOrderType = this.defaultTpOrderTypeResolver();
     for (const pos of remaining) {
+      const activeStop = pos.trailingStopPrice ?? pos.stopLoss;
+      if (!Number.isFinite(activeStop) || activeStop <= 0) {
+        continue;
+      }
       try {
-        const activeStop = pos.trailingStopPrice ?? pos.stopLoss;
         await this.bybit.setTradingStop(symbol, activeStop, pos.takeProfit, {
           tpslMode: 'Partial',
           size: pos.qty,
@@ -2802,8 +2805,24 @@ export class ExecutionService {
   public handlePrivateWallet(wallet: BybitWalletBalance): void {
     const prev = this.execRepo.getWalletSnapshot();
     const normalizedCoins = normalizeWalletCoinHoldings(wallet.coins);
-    const resolvedCoins =
-      normalizedCoins.length > 0 ? normalizedCoins : prev?.coins;
+    let resolvedCoins = prev?.coins;
+    if (wallet.isPartial && normalizedCoins.length > 0 && prev?.coins && prev.coins.length > 0) {
+      const merged = new Map(prev.coins.map((c) => [c.coin.toUpperCase(), c]));
+      for (const coin of normalizedCoins) {
+        merged.set(coin.coin.toUpperCase(), coin);
+      }
+      resolvedCoins = normalizeWalletCoinHoldings(Array.from(merged.values()));
+    } else if (normalizedCoins.length > 0) {
+      resolvedCoins = normalizedCoins;
+    }
+    const resolvedBtcSpotQty =
+      wallet.btcSpotQty !== undefined ? wallet.btcSpotQty : prev?.btcSpotQty;
+    const resolvedBtcSpotValueUsdt =
+      wallet.btcSpotValueUsdt !== undefined ? wallet.btcSpotValueUsdt : prev?.btcSpotValueUsdt;
+    const resolvedUsdtWalletBalance =
+      wallet.usdtWalletBalance !== undefined ? wallet.usdtWalletBalance : prev?.usdtWalletBalance;
+    const resolvedUsdtBorrowBalance =
+      wallet.usdtBorrowBalance !== undefined ? wallet.usdtBorrowBalance : prev?.usdtBorrowBalance;
     const resolvedCollateralRatio =
       wallet.collateralValueRatio !== undefined && wallet.collateralValueRatio !== null
         ? wallet.collateralValueRatio
@@ -2831,11 +2850,11 @@ export class ExecutionService {
       totalMarginBalanceUsdt: wallet.totalMarginBalanceUsdt,
       cumulativeFundingUsdt: this.execRepo.getCumulativeFundingUsdt(),
       coins: resolvedCoins,
-      btcSpotQty: wallet.btcSpotQty,
-      btcSpotValueUsdt: wallet.btcSpotValueUsdt,
+      btcSpotQty: resolvedBtcSpotQty,
+      btcSpotValueUsdt: resolvedBtcSpotValueUsdt,
       collateralValueRatio: resolvedCollateralRatio,
-      usdtWalletBalance: wallet.usdtWalletBalance,
-      usdtBorrowBalance: wallet.usdtBorrowBalance,
+      usdtWalletBalance: resolvedUsdtWalletBalance,
+      usdtBorrowBalance: resolvedUsdtBorrowBalance,
       estimatedBorrowAprPct: resolvedBorrowApr,
       accountImRatePct: resolvedImRate,
       accountMmRatePct: resolvedMmRate,
@@ -3332,9 +3351,13 @@ export class ExecutionService {
           const tpOrderType = this.defaultTpOrderTypeResolver();
           if (matchingLocals.length > 0) {
             for (const local of matchingLocals) {
+              const activeStop = local.trailingStopPrice ?? local.stopLoss;
+              if (!Number.isFinite(activeStop) || activeStop <= 0) {
+                continue;
+              }
               await this.bybit.setTradingStop(
                 remote.symbol,
-                local.trailingStopPrice ?? local.stopLoss,
+                activeStop,
                 local.takeProfit,
                 {
                   tpslMode: 'Partial',

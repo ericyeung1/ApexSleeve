@@ -469,7 +469,7 @@ export const StrategyUploadPanel: React.FC<StrategyUploadPanelProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap xl:flex-nowrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => void handleDownloadExample('idls-v2-q')}

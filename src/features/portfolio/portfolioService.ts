@@ -54,6 +54,7 @@ import { collectPhase2Notices } from '../strategy-engine/strategyRoutes';
 import {
   shouldSyncLiveEquityBaseline,
 } from '../accounts/portfolioSyncMath';
+import { isAccountBoundToUta } from '../uta-portfolio/utaPortfolioService';
 import type { PortfolioRepository, RecordStrategyActionInput } from './portfolioRepository';
 
 function getUtcDateString(ts: number): string {
@@ -264,7 +265,7 @@ export class PortfolioService {
         delistingGuardHours: 48,
         maxEntrySpreadBps: 50,
         dailyDigestEnabled: false,
-        botPaused: false,
+        botPaused: true,
         dailyDrawdownTripped: false,
         lastRebalanceAt: now,
         discordWebhookUrl: initialEnv.discordWebhookUrl,
@@ -625,7 +626,33 @@ export class PortfolioService {
     // Strictly cap eligible entry candidates to topN (e.g. Top 10 worst 24h losers)
     const topNCandidates = candidates.slice(0, topN);
     const topNSymbols = topNCandidates.map((c) => c.symbol);
-    if (topNSymbols.length === 0) return this.config.tradingSymbols;
+    if (topNSymbols.length === 0) {
+      this.log(
+        'WARN',
+        'DynamicScanner',
+        `Scanned Bybit linear perps -> 0 eligible candidates passed filters (rankBy=${spec.universe.rankBy}); keeping ${this.config.tradingSymbols.length} existing tracked symbol(s)`
+      );
+      this.recordStrategyAction({
+        strategyId: spec.id,
+        strategyName: spec.name,
+        timeframe: spec.universe.timeframe,
+        category: 'SCAN',
+        actionType: 'DYNAMIC_UNIVERSE_SCAN',
+        outcome: 'SKIPPED',
+        summary: `Scanned Bybit linear perps -> 0 passed filters (rankBy=${spec.universe.rankBy}); kept existing ${this.config.tradingSymbols.length} tracked symbol(s)`,
+        scannedCount: candidates.length,
+        passedCount: 0,
+        symbolsScanned: [],
+        details: {
+          rankBy: spec.universe.rankBy,
+          topN,
+          minDailyQuoteVolumeUsdt: spec.universe.minDailyQuoteVolumeUsdt ?? 10_000_000,
+          minListingAgeDays: spec.universe.minListingAgeDays ?? 5,
+          maxSpreadBps: spec.universe.maxSpreadBps ?? 10,
+        },
+      });
+      return this.config.tradingSymbols;
+    }
 
     this.dynamicTopCandidateOrder = topNSymbols;
     this.dynamicCandidateIntervalMap.clear();
@@ -781,7 +808,18 @@ export class PortfolioService {
     }
   }
 
+  private assertNotBoundToUtaForResume(): void {
+    if (isAccountBoundToUta(this.accountId)) {
+      throw new Error(
+        `Account "${this.accountName}" is bound to the isolated UTA 7-Engine Portfolio. Unbind it before resuming the preset strategy (${this.config.preset}).`
+      );
+    }
+  }
+
   public setPaused(paused: boolean): BotConfig {
+    if (!paused) {
+      this.assertNotBoundToUtaForResume();
+    }
     this.config = { ...this.config, botPaused: paused };
     this.persistConfig();
     this.log(
@@ -795,6 +833,23 @@ export class PortfolioService {
       outcome: 'EXECUTED',
       summary: `${paused ? 'Paused' : 'Resumed'} automated strategy execution`,
     });
+    if (!paused && this.activeCompiledSpec?.spec.universe.symbolMode === 'DYNAMIC_TOP_N') {
+      const dynamicSpec = this.activeCompiledSpec.spec;
+      void this.refreshDynamicScannerUniverse(dynamicSpec).catch((err) => {
+        const msg = err instanceof Error ? err.message : 'unknown';
+        this.log('WARN', 'DynamicScanner', `Scanner refresh on resume failed: ${msg}`);
+        this.recordStrategyAction({
+          strategyId: dynamicSpec.id,
+          strategyName: dynamicSpec.name,
+          timeframe: dynamicSpec.universe.timeframe,
+          category: 'SCAN',
+          actionType: 'DYNAMIC_UNIVERSE_SCAN',
+          outcome: 'FAILED',
+          summary: `Dynamic scanner on resume failed: ${msg}`,
+          details: { rankBy: dynamicSpec.universe.rankBy, topN: dynamicSpec.universe.topN ?? 10 },
+        });
+      });
+    }
     this.onStateChanged?.();
     return this.getConfig();
   }
@@ -1113,51 +1168,75 @@ export class PortfolioService {
     this.recordEquitySnapshot();
     this.startMonthlyRebalanceMonitor();
 
-    // Seed an initial scan snapshot if this account has zero recorded strategy actions yet
-    try {
-      const existingStats = this.portfolioRepo.getStrategyActionStats();
-      if (existingStats.totalEvents === 0) {
-        const currentSleeves = this.execRepo.getSleeves();
-        const uniqueSyms = Array.from(new Set(currentSleeves.map((s) => s.symbol)));
-        const scannedCoins: ScannedCoinItem[] = uniqueSyms.map((sym, idx) => {
-          const t = this.marketData.getTickers()[sym];
-          const ob = this.marketData.getOrderbook(sym);
-          const sleeveForSym = currentSleeves.find((s) => s.symbol === sym);
-          const posForSym = this.execRepo
-            .getPositions((s) => this.marketData.getPrice(s))
-            .find((p) => p.symbol === sym);
-          return {
-            symbol: sym,
-            rank: idx + 1,
-            price: t?.price ?? this.marketData.getPrice(sym),
-            ret24hPct: t ? Number(t.change24hPct.toFixed(2)) : null,
-            spreadBps: Number((ob?.spreadBps ?? 0).toFixed(2)),
-            signal:
-              sleeveForSym && sleeveForSym.rawSignal > 0
-                ? 'LONG'
-                : sleeveForSym && sleeveForSym.rawSignal < 0
-                  ? 'SHORT'
-                  : 'FLAT',
-            decision: posForSym ? 'OPEN_POSITION' : 'MONITORING',
-            reason: posForSym
-              ? `Active ${posForSym.side} position @ ${posForSym.entryPrice}`
-              : 'Synced & monitoring for next confirmed bar close',
-          };
-        });
-        this.recordStrategyAction({
-          category: 'SCAN',
-          actionType: 'INITIAL_UNIVERSE_SYNC',
-          outcome: 'SCANNED',
-          summary: `Initialized ${this.activeCompiledSpec?.spec.name ?? this.config.preset} tracking ${uniqueSyms.length} coin(s): ${uniqueSyms.slice(0, 6).join(', ')}${uniqueSyms.length > 6 ? ` +${uniqueSyms.length - 6} more` : ''}`,
-          scannedCount: uniqueSyms.length,
-          passedCount: uniqueSyms.length,
-          symbolsScanned: uniqueSyms,
-          scannedCoins,
-          details: { mode: this.config.mode, sleeveCount: currentSleeves.length },
-        });
+    // Only run startup scans / seed initial activity when this account's strategy bot is enabled.
+    if (!this.config.botPaused) {
+      try {
+        let ranDynamicScan = false;
+        if (this.activeCompiledSpec?.spec.universe.symbolMode === 'DYNAMIC_TOP_N') {
+          const dynamicSpec = this.activeCompiledSpec.spec;
+          try {
+            await this.refreshDynamicScannerUniverse(dynamicSpec);
+            ranDynamicScan = true;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'unknown';
+            this.log('WARN', 'DynamicScanner', `Startup scanner refresh failed: ${msg}`);
+            this.recordStrategyAction({
+              strategyId: dynamicSpec.id,
+              strategyName: dynamicSpec.name,
+              timeframe: dynamicSpec.universe.timeframe,
+              category: 'SCAN',
+              actionType: 'DYNAMIC_UNIVERSE_SCAN',
+              outcome: 'FAILED',
+              summary: `Startup dynamic scanner failed: ${msg}`,
+              details: { rankBy: dynamicSpec.universe.rankBy, topN: dynamicSpec.universe.topN ?? 10 },
+            });
+          }
+        }
+
+        const existingStats = this.portfolioRepo.getStrategyActionStats();
+        if (!ranDynamicScan && existingStats.totalEvents === 0) {
+          const currentSleeves = this.execRepo.getSleeves();
+          const uniqueSyms = Array.from(new Set(currentSleeves.map((s) => s.symbol)));
+          const scannedCoins: ScannedCoinItem[] = uniqueSyms.map((sym, idx) => {
+            const t = this.marketData.getTickers()[sym];
+            const ob = this.marketData.getOrderbook(sym);
+            const sleeveForSym = currentSleeves.find((s) => s.symbol === sym);
+            const posForSym = this.execRepo
+              .getPositions((s) => this.marketData.getPrice(s))
+              .find((p) => p.symbol === sym);
+            return {
+              symbol: sym,
+              rank: idx + 1,
+              price: t?.price ?? this.marketData.getPrice(sym),
+              ret24hPct: t ? Number(t.change24hPct.toFixed(2)) : null,
+              spreadBps: Number((ob?.spreadBps ?? 0).toFixed(2)),
+              signal:
+                sleeveForSym && sleeveForSym.rawSignal > 0
+                  ? 'LONG'
+                  : sleeveForSym && sleeveForSym.rawSignal < 0
+                    ? 'SHORT'
+                    : 'FLAT',
+              decision: posForSym ? 'OPEN_POSITION' : 'MONITORING',
+              reason: posForSym
+                ? `Active ${posForSym.side} position @ ${posForSym.entryPrice}`
+                : 'Synced & monitoring for next confirmed bar close',
+            };
+          });
+          this.recordStrategyAction({
+            category: 'SCAN',
+            actionType: 'INITIAL_UNIVERSE_SYNC',
+            outcome: 'SCANNED',
+            summary: `Initialized ${this.activeCompiledSpec?.spec.name ?? this.config.preset} tracking ${uniqueSyms.length} coin(s): ${uniqueSyms.slice(0, 6).join(', ')}${uniqueSyms.length > 6 ? ` +${uniqueSyms.length - 6} more` : ''}`,
+            scannedCount: uniqueSyms.length,
+            passedCount: uniqueSyms.length,
+            symbolsScanned: uniqueSyms,
+            scannedCoins,
+            details: { mode: this.config.mode, sleeveCount: currentSleeves.length },
+          });
+        }
+      } catch {
+        // Non-fatal during bootstrap
       }
-    } catch {
-      // Non-fatal during bootstrap
     }
   }
 
@@ -1432,7 +1511,7 @@ export class PortfolioService {
     topCandidates: TradingSymbol[];
   }> {
     const compiled = this.activeCompiledSpec;
-    if (!compiled || compiled.spec.universe.symbolMode !== 'DYNAMIC_TOP_N') {
+    if (!compiled || compiled.spec.universe.symbolMode !== 'DYNAMIC_TOP_N' || this.config.botPaused) {
       return { exitsExecuted: 0, entriesExecuted: 0, topCandidates: [] };
     }
     if (this.lastDynamicBatchCloseTime === benchmarkCandle.closeTime) {
@@ -1453,11 +1532,22 @@ export class PortfolioService {
     try {
       await this.refreshDynamicScannerUniverse(spec);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unknown';
       this.log(
         'WARN',
         'DynamicScanner',
-        `Scheduled scanner refresh failed on ${benchmarkCandle.symbol} close: ${err instanceof Error ? err.message : 'unknown'}`
+        `Scheduled scanner refresh failed on ${benchmarkCandle.symbol} close: ${msg}`
       );
+      this.recordStrategyAction({
+        strategyId: spec.id,
+        strategyName: spec.name,
+        timeframe: tf,
+        category: 'SCAN',
+        actionType: 'DYNAMIC_UNIVERSE_SCAN',
+        outcome: 'FAILED',
+        summary: `Scheduled scanner refresh failed on ${benchmarkCandle.symbol} ${tf} close: ${msg}`,
+        barCloseTime: benchmarkCandle.closeTime,
+      });
     }
 
     // 1b. Run UTA MMR / Borrow / Delisting guardrails ahead of the batch cycle
@@ -1625,12 +1715,35 @@ export class PortfolioService {
           benchmarkCandle.closeTime,
           spec.spotCollateralOverlay
         );
+        this.recordStrategyAction({
+          strategyId: spec.id,
+          strategyName: spec.name,
+          timeframe: tf,
+          category: 'REBALANCE',
+          actionType: 'SPOT_COLLATERAL_REBALANCE',
+          outcome: 'EXECUTED',
+          symbol: spec.spotCollateralOverlay.symbol,
+          summary: `Scheduled Spot collateral rebalance executed for ${spec.spotCollateralOverlay.symbol} (${spec.spotCollateralOverlay.rebalanceFreq}, target ${(spec.spotCollateralOverlay.targetWeight * 100).toFixed(0)}%)`,
+          barCloseTime: benchmarkCandle.closeTime,
+        });
       } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unknown';
         this.log(
           'WARN',
           'SpotCollateral',
-          `Scheduled Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
+          `Scheduled Spot BTC rebalance failed: ${msg}`
         );
+        this.recordStrategyAction({
+          strategyId: spec.id,
+          strategyName: spec.name,
+          timeframe: tf,
+          category: 'REBALANCE',
+          actionType: 'SPOT_COLLATERAL_REBALANCE',
+          outcome: 'FAILED',
+          symbol: spec.spotCollateralOverlay.symbol,
+          summary: `Scheduled Spot collateral rebalance failed for ${spec.spotCollateralOverlay.symbol}: ${msg}`,
+          barCloseTime: benchmarkCandle.closeTime,
+        });
       }
     }
 
@@ -1845,6 +1958,19 @@ export class PortfolioService {
               decision: 'BLOCKED_EXECUTION',
               reason: 'Entry rejected by execution risk/spread/sizing guard',
             });
+            this.recordStrategyAction({
+              strategyId: spec.id,
+              strategyName: spec.name,
+              timeframe: tf,
+              category: 'SKIPPED',
+              actionType: 'ENTRY_BLOCKED_EXECUTION',
+              outcome: 'BLOCKED',
+              symbol: candidateSym,
+              side,
+              summary: `Blocked ${side} ${candidateSym} (rank #${rank}) — rejected by execution risk/spread/sizing guard`,
+              barCloseTime: benchmarkCandle.closeTime,
+              details: { rank, price: execPrice, spreadBps: Number(spreadBps.toFixed(2)) },
+            });
           }
         }
       } else {
@@ -2019,29 +2145,31 @@ export class PortfolioService {
         });
 
         if (!sleeve.enabled || this.config.botPaused) {
-          this.recordStrategyAction({
-            strategyId: spec.id,
-            strategyName: spec.name,
-            timeframe: candle.timeframe,
-            category: 'SKIPPED',
-            actionType: 'CANDLE_EVAL_PAUSED',
-            outcome: 'SKIPPED',
-            symbol: candle.symbol,
-            summary: `Evaluated ${candle.symbol} (${candle.timeframe} close ${candle.close}) — skipped (${this.config.botPaused ? 'bot paused' : 'sleeve disabled'})`,
-            scannedCount: 1,
-            passedCount: 0,
-            symbolsScanned: [candle.symbol],
-            scannedCoins: [
-              {
-                symbol: candle.symbol,
-                price: candle.close,
-                signal: evalRes.action,
-                decision: 'SKIPPED_PAUSED',
-                reason: this.config.botPaused ? 'Bot paused' : 'Sleeve disabled',
-              },
-            ],
-            barCloseTime: candle.closeTime,
-          });
+          if (!this.config.botPaused) {
+            this.recordStrategyAction({
+              strategyId: spec.id,
+              strategyName: spec.name,
+              timeframe: candle.timeframe,
+              category: 'SKIPPED',
+              actionType: 'CANDLE_EVAL_PAUSED',
+              outcome: 'SKIPPED',
+              symbol: candle.symbol,
+              summary: `Evaluated ${candle.symbol} (${candle.timeframe} close ${candle.close}) — skipped (sleeve disabled)`,
+              scannedCount: 1,
+              passedCount: 0,
+              symbolsScanned: [candle.symbol],
+              scannedCoins: [
+                {
+                  symbol: candle.symbol,
+                  price: candle.close,
+                  signal: evalRes.action,
+                  decision: 'SKIPPED_PAUSED',
+                  reason: 'Sleeve disabled',
+                },
+              ],
+              barCloseTime: candle.closeTime,
+            });
+          }
           continue;
         }
 
@@ -2351,6 +2479,9 @@ export class PortfolioService {
   }
 
   public checkAndUpdateDrawdownBreaker(): void {
+    if (this.config.botPaused) {
+      return;
+    }
     const today = getUtcDateString(Date.now());
     const totalEquity = this.getTotalEquity();
     if (today !== this.dayStartDate) {
@@ -2373,6 +2504,13 @@ export class PortfolioService {
           'RiskBreaker',
           `Daily drawdown threshold reached (-${check.drawdownPct}% >= -${this.config.maxDailyDrawdownPct}%), but auto-flatten/entry-halt is disabled for Spot-collateral strategy.`
         );
+        this.recordStrategyAction({
+          category: 'RISK',
+          actionType: 'DRAWDOWN_THRESHOLD_BYPASSED',
+          outcome: 'HOLD',
+          summary: `Daily drawdown threshold reached (-${check.drawdownPct}% >= -${this.config.maxDailyDrawdownPct}%) — auto-flatten disabled for Spot-collateral strategy`,
+          details: { drawdownPct: check.drawdownPct, limitPct: this.config.maxDailyDrawdownPct },
+        });
         return;
       }
       this.config.dailyDrawdownTripped = true;
@@ -2420,6 +2558,9 @@ export class PortfolioService {
   }
 
   public updateConfig(patch: UpdateBotConfigInput): BotConfig {
+    if (patch.botPaused === false) {
+      this.assertNotBoundToUtaForResume();
+    }
     if (patch.discordWebhookUrl !== undefined) {
       const check = validateWebhookUrl(patch.discordWebhookUrl);
       if (!check.valid) {
@@ -2592,16 +2733,29 @@ export class PortfolioService {
   }
 
   public resetDrawdownBreaker(): BotConfig {
-    this.config = { ...this.config, dailyDrawdownTripped: false, botPaused: false };
+    const boundToUta = isAccountBoundToUta(this.accountId);
+    this.config = {
+      ...this.config,
+      dailyDrawdownTripped: false,
+      botPaused: boundToUta ? true : false,
+    };
     this.dayStartEquity = this.getTotalEquity();
     this.dayStartDate = getUtcDateString(Date.now());
     this.persistConfig();
-    this.log('RISK', 'RiskBreaker', 'Daily drawdown breaker manually reset and bot resumed');
+    this.log(
+      'RISK',
+      'RiskBreaker',
+      boundToUta
+        ? 'Daily drawdown breaker manually reset (preset bot kept paused because account is bound to UTA portfolio)'
+        : 'Daily drawdown breaker manually reset and bot resumed'
+    );
     this.recordStrategyAction({
       category: 'RISK',
       actionType: 'DRAWDOWN_BREAKER_RESET',
       outcome: 'EXECUTED',
-      summary: 'Daily drawdown breaker reset and automated entries resumed',
+      summary: boundToUta
+        ? 'Daily drawdown breaker reset (preset bot kept paused — bound to UTA portfolio)'
+        : 'Daily drawdown breaker reset and automated entries resumed',
     });
     this.onStateChanged?.();
     return this.getConfig();
@@ -2671,13 +2825,32 @@ export class PortfolioService {
       ) {
         this.lastSpotRebalanceAt = nowMs;
         this.executionService.recordSpotRebalanceTimestamp(nowMs, overlay);
-        void this.executionService.rebalanceSpotCollateral(overlay).catch((err) => {
-          this.log(
-            'WARN',
-            'SpotCollateral',
-            `Timer Spot BTC rebalance failed: ${err instanceof Error ? err.message : 'unknown'}`
-          );
-        });
+        void this.executionService
+          .rebalanceSpotCollateral(overlay)
+          .then(() => {
+            this.recordStrategyAction({
+              category: 'REBALANCE',
+              actionType: 'SPOT_COLLATERAL_REBALANCE',
+              outcome: 'EXECUTED',
+              symbol: overlay.symbol,
+              summary: `Timer Spot collateral rebalance executed for ${overlay.symbol} (${overlay.rebalanceFreq}, target ${(overlay.targetWeight * 100).toFixed(0)}%)`,
+            });
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'unknown';
+            this.log(
+              'WARN',
+              'SpotCollateral',
+              `Timer Spot BTC rebalance failed: ${msg}`
+            );
+            this.recordStrategyAction({
+              category: 'REBALANCE',
+              actionType: 'SPOT_COLLATERAL_REBALANCE',
+              outcome: 'FAILED',
+              symbol: overlay.symbol,
+              summary: `Timer Spot collateral rebalance failed for ${overlay.symbol}: ${msg}`,
+            });
+          });
       }
 
       // Enforce live UTA MMR, USDT borrow cap, and Bybit delisting guardrails

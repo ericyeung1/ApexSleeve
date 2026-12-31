@@ -157,7 +157,7 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
   const [scanning, setScanning] = useState(false);
 
   const fetchSeqRef = useRef(0);
-  const canFetchProtectedUta = !(authStatus?.configured && !authStatus.authenticated);
+  const canFetchProtectedUta = true;
 
   const fetchActivity = useCallback(async () => {
     const seq = ++fetchSeqRef.current;

@@ -8,7 +8,7 @@ import { ExecutionRepository } from '../execution/executionRepository';
 import { ExecutionService } from '../execution/executionService';
 import type { PortfolioRepository } from '../portfolio/portfolioRepository';
 import { getNextCandleCloseMs, PortfolioService } from '../portfolio/portfolioService';
-import { BybitV5Client, type BybitClientCallbacks, type BybitWalletBalance } from './bybitClient';
+import { BybitV5Client, isTradFiOrNonCryptoSymbol, isTradFiSymbolType, type BybitClientCallbacks, type BybitWalletBalance } from './bybitClient';
 import { resolveFeedSourceForMode, type MarketDataService } from './marketDataService';
 
 function createNoopCallbacks(): BybitClientCallbacks {
@@ -882,6 +882,144 @@ describe('Bybit Demo/Live V5 execution parity for IDLS-v2 Quarterly + 1xL BTC Sp
       assert.equal(linear[0]!.deliveryTime, futureDelistMs);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('excludes TradFi equities and leveraged ETFs like SOXLUSDT, SOXSUSDT, SKHYNIXUSDT, MUUSDT, SNDKUSDT, SNXXUSDT, and SPCXUSDT', () => {
+    assert.equal(isTradFiOrNonCryptoSymbol('SOXLUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('SOXSUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('SKHYNIXUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('MUUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('SNDKUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('SNXXUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('SPCXUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('AAPLUSDT'), true);
+    assert.equal(isTradFiOrNonCryptoSymbol('MUBARAKUSDT'), false);
+    assert.equal(isTradFiOrNonCryptoSymbol('BTCUSDT'), false);
+    assert.equal(isTradFiOrNonCryptoSymbol('DOGEUSDT'), false);
+    assert.equal(isTradFiOrNonCryptoSymbol('TAOUSDT'), false);
+    assert.equal(isTradFiSymbolType('stock'), true);
+    assert.equal(isTradFiSymbolType('etf'), true);
+    assert.equal(isTradFiSymbolType('commodity'), true);
+    assert.equal(isTradFiSymbolType(''), false);
+    assert.equal(isTradFiSymbolType(undefined), false);
+    assert.equal(isTradFiSymbolType('innovation'), false);
+  });
+
+  it('filters out non-crypto symbolType instruments in fetchAllLinearInstruments when excludeTradFi is true', async () => {
+    const client = new BybitV5Client('DEMO', 'demo_k', 'demo_s', 5000, createNoopCallbacks());
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        makeMockResponse(200, {
+          retCode: 0,
+          result: {
+            list: [
+              {
+                symbol: 'ACMEUSDT',
+                status: 'Trading',
+                contractType: 'LinearPerpetual',
+                symbolType: 'stock',
+                quoteCoin: 'USDT',
+                lotSizeFilter: { qtyStep: '1', minOrderQty: '1' },
+                priceFilter: { tickSize: '0.01' },
+                leverageFilter: { maxLeverage: '10' },
+              },
+              {
+                symbol: 'INNOVUSDT',
+                status: 'Trading',
+                contractType: 'LinearPerpetual',
+                symbolType: 'innovation',
+                quoteCoin: 'USDT',
+                lotSizeFilter: { qtyStep: '1', minOrderQty: '1' },
+                priceFilter: { tickSize: '0.01' },
+                leverageFilter: { maxLeverage: '10' },
+              },
+              {
+                symbol: 'BTCUSDT',
+                status: 'Trading',
+                contractType: 'LinearPerpetual',
+                symbolType: '',
+                quoteCoin: 'USDT',
+                lotSizeFilter: { qtyStep: '0.001', minOrderQty: '0.001' },
+                priceFilter: { tickSize: '0.1' },
+                leverageFilter: { maxLeverage: '100' },
+              },
+            ],
+            nextPageCursor: '',
+          },
+        })) as typeof fetch;
+
+      const filtered = await client.fetchAllLinearInstruments({ excludeTradFi: true });
+      assert.deepEqual(
+        filtered.map((i) => i.symbol),
+        ['INNOVUSDT', 'BTCUSDT']
+      );
+
+      const unfiltered = await client.fetchAllLinearInstruments({ excludeTradFi: false });
+      assert.deepEqual(
+        unfiltered.map((i) => i.symbol),
+        ['ACMEUSDT', 'INNOVUSDT', 'BTCUSDT']
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('preserves untouched BTC collateral during partial Private WS wallet delta updates', () => {
+    const db = openDatabase(':memory:');
+    try {
+      const execRepo = new ExecutionRepository(db);
+      const exec = new ExecutionService(
+        execRepo,
+        {} as MarketDataService,
+        new BybitV5Client('DEMO', 'k', 's', 5000, createNoopCallbacks()),
+        { notify: async () => undefined } as unknown as never,
+        () => ({ mode: 'DEMO' } as never),
+        () => 1927.66,
+        () => undefined
+      );
+
+      // Initial authoritative REST snapshot with BTC + USDT
+      exec.handlePrivateWallet({
+        totalEquityUsdt: 1989.47,
+        availableBalanceUsdt: 887.22,
+        totalMarginBalanceUsdt: 1927.66,
+        coins: [
+          { coin: 'BTC', walletBalance: 0.040826, equity: 0.040826, borrowAmount: 0, usdValue: 2078.1 },
+          { coin: 'USDT', walletBalance: 6.64, equity: -141.98, borrowAmount: 141.98, usdValue: -141.84 },
+        ],
+        btcSpotQty: 0.040826,
+        btcSpotValueUsdt: 2078.1,
+        usdtWalletBalance: 6.64,
+        usdtBorrowBalance: 141.98,
+        timestamp: 1000,
+      });
+
+      // Partial WS delta containing only USDT (after DOGEUSDT stop-out)
+      exec.handlePrivateWallet({
+        totalEquityUsdt: 1920.21,
+        availableBalanceUsdt: 1859.48,
+        totalMarginBalanceUsdt: 1920.21,
+        coins: [
+          { coin: 'USDT', walletBalance: -186.3, equity: -186.3, borrowAmount: 186.3, usdValue: -186.1 },
+        ],
+        usdtWalletBalance: -186.3,
+        usdtBorrowBalance: 186.3,
+        isPartial: true,
+        timestamp: 2000,
+      });
+
+      const snap = exec.getWalletSnapshot();
+      assert.equal(snap.btcSpotQty, 0.040826);
+      assert.equal(snap.btcSpotValueUsdt, 2078.1);
+      assert.equal(snap.usdtWalletBalance, -186.3);
+      assert.equal(snap.usdtBorrowBalance, 186.3);
+      assert.equal(snap.coins?.length, 2);
+      assert.ok(snap.coins?.some((c) => c.coin === 'BTC'));
+      assert.ok(snap.coins?.some((c) => c.coin === 'USDT'));
+    } finally {
+      db.close();
     }
   });
 });
