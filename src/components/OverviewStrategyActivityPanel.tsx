@@ -17,6 +17,14 @@ import {
   type OverviewEngineFilter,
   type UnifiedOverviewActivityItem,
 } from '../utils/overviewActivity';
+import {
+  formatActionDetailValue as formatDetailVal,
+  formatActionUtcTimestamp as formatUtcTimestamp,
+  formatSmartCoinPrice as formatCoinPrice,
+  getActionCategoryClass as getCategoryClass,
+  getActionDecisionClass as getDecisionClass,
+  getActionOutcomeClass as getOutcomeClass,
+} from '../utils/activityFormat';
 
 interface OverviewStrategyActivityPanelProps {
   selectedAccountId: string;
@@ -29,7 +37,16 @@ interface OverviewStrategyActivityPanelProps {
   ) => Promise<{ ok: boolean; error?: string; needsAuth?: boolean; data?: T }>;
   onTriggerScanSnapshot?: (
     accountId?: string
-  ) => Promise<{ ok: boolean; error?: string; data?: { ok: boolean; action: StrategyActionRecord } }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: {
+      ok: boolean;
+      count?: number;
+      actions?: StrategyActionRecord[];
+      action: StrategyActionRecord | null;
+    };
+  }>;
   onOpenFullHistory: (engine: 'single' | 'portfolio') => void;
 }
 
@@ -47,94 +64,7 @@ const CATEGORY_FILTERS: Array<{ id: OverviewCategoryFilter; label: string }> = [
   { id: 'RISK_SKIP', label: 'Skipped & Risk' },
 ];
 
-function formatUtcTimestamp(ts: number): string {
-  const d = new Date(ts);
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const min = String(d.getUTCMinutes()).padStart(2, '0');
-  const sec = String(d.getUTCSeconds()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${min}:${sec}`;
-}
 
-function formatCoinPrice(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return '—';
-  if (value >= 1000) return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
-  if (value >= 1) return `$${value.toFixed(4)}`;
-  return `$${value.toFixed(6)}`;
-}
-
-function getCategoryClass(category: string): string {
-  switch (category) {
-    case 'ENTRY':
-    case 'PYRAMID_ADD':
-      return 'text-semantic-green';
-    case 'EXIT':
-      return 'text-semantic-amber';
-    case 'RISK':
-      return 'text-semantic-red';
-    case 'SCAN':
-    case 'EVALUATION':
-    case 'REBALANCE':
-      return 'text-accent-primary';
-    default:
-      return 'text-text-secondary';
-  }
-}
-
-function getOutcomeClass(outcome: string): string {
-  switch (outcome) {
-    case 'EXECUTED':
-      return 'text-semantic-green';
-    case 'SCANNED':
-      return 'text-accent-primary';
-    case 'BLOCKED':
-      return 'text-semantic-amber';
-    case 'FAILED':
-      return 'text-semantic-red';
-    default:
-      return 'text-text-secondary';
-  }
-}
-
-function getDecisionClass(decision: string): string {
-  const upper = decision.toUpperCase();
-  if (
-    upper.includes('ENTER') ||
-    upper.includes('SELECTED') ||
-    upper.includes('ADD') ||
-    upper.includes('BUY') ||
-    upper.includes('LONG') ||
-    upper.includes('SHORT')
-  ) {
-    return 'text-semantic-green';
-  }
-  if (upper.includes('EXIT') || upper.includes('CLOSE') || upper.includes('REBAL')) {
-    return 'text-semantic-amber';
-  }
-  if (
-    upper.includes('SKIP') ||
-    upper.includes('REJECT') ||
-    upper.includes('BLOCK') ||
-    upper.includes('FAIL')
-  ) {
-    return 'text-semantic-red';
-  }
-  return 'text-text-secondary';
-}
-
-function formatDetailVal(val: unknown): string {
-  if (val === null || val === undefined) return '—';
-  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
-  if (typeof val === 'number') return Number.isInteger(val) ? String(val) : val.toFixed(4);
-  if (typeof val === 'string') return val;
-  if (Array.isArray(val)) return val.map((v) => String(v)).join(', ');
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return String(val);
-  }
-}
 
 export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPanelProps> = ({
   selectedAccountId,
@@ -302,8 +232,11 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
     setScanning(true);
     try {
       const res = await onTriggerScanSnapshot(targetAccountId);
-      if (res.ok && res.data?.action) {
-        setExpandedKey(`single:${res.data.action.id}`);
+      if (res.ok) {
+        const firstAction = res.data?.action ?? res.data?.actions?.[0] ?? null;
+        if (firstAction) {
+          setExpandedKey(`single:${firstAction.id}`);
+        }
         void fetchActivity();
       }
     } finally {
@@ -563,8 +496,8 @@ export const OverviewStrategyActivityPanel: React.FC<OverviewStrategyActivityPan
       ) : (
         <>
           {/* Desktop Table: Time · Account · Strategy · Action Performed · Outcome */}
-          <div className="hidden md:block">
-            <table className="w-full table-fixed text-left border-collapse">
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full min-w-[780px] lg:min-w-0 table-fixed text-left border-collapse">
               <thead>
                 <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                   <th className="py-2 pr-1 w-[3%]" aria-label="Expand" />

@@ -9,7 +9,18 @@ import { ExecutionService } from '../execution/executionService';
 import type { PortfolioRepository } from '../portfolio/portfolioRepository';
 import { getNextCandleCloseMs, PortfolioService } from '../portfolio/portfolioService';
 import { BybitV5Client, isTradFiOrNonCryptoSymbol, isTradFiSymbolType, type BybitClientCallbacks, type BybitWalletBalance } from './bybitClient';
-import { resolveFeedSourceForMode, type MarketDataService } from './marketDataService';
+import { MarketDataRepository } from './marketDataRepository';
+import { MarketDataService, resolveFeedSourceForMode } from './marketDataService';
+import {
+  isBybitGeoBlockedError,
+  OkxPublicFallbackClient,
+  okxSwapInstIdToSymbol,
+  parseOkxCandles,
+  parseOkxSwapInstruments,
+  parseOkxSwapTickers,
+  symbolToOkxSwapInstId,
+  timeframeToOkxBar,
+} from './okxPublicFallback';
 
 function createNoopCallbacks(): BybitClientCallbacks {
   return {
@@ -986,8 +997,8 @@ describe('Bybit Demo/Live V5 execution parity for IDLS-v2 Quarterly + 1xL BTC Sp
         availableBalanceUsdt: 887.22,
         totalMarginBalanceUsdt: 1927.66,
         coins: [
-          { coin: 'BTC', walletBalance: 0.040826, equity: 0.040826, borrowAmount: 0, usdValue: 2078.1 },
-          { coin: 'USDT', walletBalance: 6.64, equity: -141.98, borrowAmount: 141.98, usdValue: -141.84 },
+          { coin: 'BTC', walletBalance: 0.040826, equity: 0.040826, borrowAmount: 0, availableToWithdraw: 0.040826, usdValue: 2078.1 },
+          { coin: 'USDT', walletBalance: 6.64, equity: -141.98, borrowAmount: 141.98, availableToWithdraw: 0, usdValue: -141.84 },
         ],
         btcSpotQty: 0.040826,
         btcSpotValueUsdt: 2078.1,
@@ -1002,7 +1013,7 @@ describe('Bybit Demo/Live V5 execution parity for IDLS-v2 Quarterly + 1xL BTC Sp
         availableBalanceUsdt: 1859.48,
         totalMarginBalanceUsdt: 1920.21,
         coins: [
-          { coin: 'USDT', walletBalance: -186.3, equity: -186.3, borrowAmount: 186.3, usdValue: -186.1 },
+          { coin: 'USDT', walletBalance: -186.3, equity: -186.3, borrowAmount: 186.3, availableToWithdraw: 0, usdValue: -186.1 },
         ],
         usdtWalletBalance: -186.3,
         usdtBorrowBalance: 186.3,
@@ -1023,5 +1034,363 @@ describe('Bybit Demo/Live V5 execution parity for IDLS-v2 Quarterly + 1xL BTC Sp
     }
   });
 });
+
+describe('OKX public market data fallback & Bybit geo-block recovery', () => {
+  it('maps symbols, timeframes, and geo-block errors accurately', () => {
+    assert.equal(symbolToOkxSwapInstId('BTCUSDT'), 'BTC-USDT-SWAP');
+    assert.equal(symbolToOkxSwapInstId('SOLUSDT'), 'SOL-USDT-SWAP');
+    assert.equal(okxSwapInstIdToSymbol('BTC-USDT-SWAP'), 'BTCUSDT');
+    assert.equal(okxSwapInstIdToSymbol('ETH-USD-SWAP'), null);
+    assert.equal(okxSwapInstIdToSymbol('BTC-USDT'), null);
+
+    assert.equal(timeframeToOkxBar('1H'), '1H');
+    assert.equal(timeframeToOkxBar('4H'), '4H');
+    assert.equal(timeframeToOkxBar('12H'), '12H');
+    assert.equal(timeframeToOkxBar('1D'), '1Dutc');
+
+    assert.equal(
+      isBybitGeoBlockedError(
+        new Error(
+          'Bybit HTTP 403 on /v5/market/time: { error:The Amazon CloudFront distribution is configured to block access from your country }'
+        )
+      ),
+      true
+    );
+    assert.equal(isBybitGeoBlockedError(new Error('ETIMEDOUT')), false);
+  });
+
+  it('parses OKX candles chronologically and filters linear USDT SWAP instruments & tickers', () => {
+    const baseOpen = 1_700_000_000_000;
+    const candles = parseOkxCandles('BTCUSDT', '4H', [
+      // Unconfirmed latest bar first (OKX returns newest-first)
+      [String(baseOpen + 4 * 3600 * 1000), '95100', '95400', '94900', '95250', '100', '12.5', '1190000', '0'],
+      // Confirmed prior bar
+      [String(baseOpen), '94800', '95200', '94600', '95100', '200', '25.0', '2375000', '1'],
+    ]);
+
+    assert.equal(candles.length, 2);
+    assert.equal(candles[0].openTime, baseOpen);
+    assert.equal(candles[0].confirmed, true);
+    assert.equal(candles[0].volume, 25);
+    assert.equal(candles[1].openTime, baseOpen + 4 * 3600 * 1000);
+    assert.equal(candles[1].confirmed, false);
+    assert.equal(candles[1].close, 95250);
+
+    const instruments = parseOkxSwapInstruments([
+      { instId: 'BTC-USDT-SWAP', state: 'live', ctType: 'linear', settleCcy: 'USDT', tickSz: '0.1', lotSz: '0.01', minSz: '0.01', ctVal: '0.01', lever: '100', listTime: '1600000000000' },
+      { instId: 'XAU-USDT-SWAP', state: 'live', ctType: 'linear', settleCcy: 'USDT', tickSz: '0.1', lotSz: '1', minSz: '1', ctVal: '0.001', lever: '50', listTime: '1600000000000' },
+      { instId: 'ETH-USD-SWAP', state: 'live', ctType: 'inverse', settleCcy: 'ETH', tickSz: '0.01', lotSz: '1', minSz: '1', ctVal: '10', lever: '50', listTime: '1600000000000' },
+      { instId: 'SOL-USDT-SWAP', state: 'suspend', ctType: 'linear', settleCcy: 'USDT', tickSz: '0.01', lotSz: '1', minSz: '1', ctVal: '1', lever: '50', listTime: '1600000000000' },
+    ]);
+    assert.deepEqual(
+      instruments.map((i) => i.symbol),
+      ['BTCUSDT']
+    );
+    assert.equal(instruments[0].tickSize, 0.1);
+    assert.equal(instruments[0].qtyStep, 0.0001);
+
+    const tickers = parseOkxSwapTickers([
+      {
+        instId: 'BTC-USDT-SWAP',
+        last: '95000',
+        open24h: '94000',
+        bidPx: '94995',
+        bidSz: '15',
+        askPx: '95005',
+        askSz: '12',
+        volCcy24h: '10000',
+        ts: '1700000001000',
+      },
+      {
+        instId: 'BTC-USD-SWAP',
+        last: '95000',
+        open24h: '94000',
+      },
+    ]);
+    assert.equal(tickers.length, 1);
+    assert.equal(tickers[0].symbol, 'BTCUSDT');
+    assert.equal(tickers[0].lastPrice, 95000);
+    assert.equal(tickers[0].turnover24h, 950_000_000);
+    assert.ok(tickers[0].spreadBps > 0 && tickers[0].spreadBps < 2);
+    assert.equal(tickers[0].price24hPct, 1.06);
+  });
+
+  it('promotes MarketDataService to OKX_PUBLIC_FALLBACK without WARN/ERROR when Bybit returns HTTP 403', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new MarketDataRepository(db);
+    const logs: Array<{ level: 'INFO' | 'WARN' | 'ERROR'; component: string; message: string }> = [];
+
+    const mockBybit = {
+      syncServerTime: async () => {
+        throw new Error(
+          'Bybit HTTP 403 on /v5/market/time: { error:The Amazon CloudFront distribution is configured to block access from your country }'
+        );
+      },
+      connectPublicWs: () => undefined,
+      disconnectPublicWs: () => undefined,
+      disconnect: () => undefined,
+      setMode: () => undefined,
+      setPublicWsSymbols: () => undefined,
+    } as unknown as BybitV5Client;
+
+    const now = Date.now();
+    const makeCandles = (symbol: 'BTCUSDT' | 'ETHUSDT' | 'SOLUSDT' | 'DOGEUSDT', timeframe: '4H' | '12H' | '1D', base: number) => {
+      const stepMs = timeframe === '1D' ? 86_400_000 : timeframe === '12H' ? 43_200_000 : 14_400_000;
+      const start = Math.floor(now / stepMs) * stepMs - 260 * stepMs;
+      return Array.from({ length: 260 }, (_, idx) => {
+        const openTime = start + idx * stepMs;
+        const p = base * (1 + idx * 0.0005);
+        return {
+          symbol,
+          timeframe,
+          openTime,
+          closeTime: openTime + stepMs - 1,
+          open: p,
+          high: p * 1.005,
+          low: p * 0.995,
+          close: p * 1.001,
+          volume: 100 + idx,
+          confirmed: true,
+        };
+      });
+    };
+
+    const mockOkx = {
+      syncServerTime: async () => ({ serverTime: now, clockSkewMs: 12, latencyMs: 44 }),
+      fetchInstrumentsInfo: async () => [
+        { symbol: 'BTCUSDT', qtyStep: 0.001, minOrderQty: 0.001, tickSize: 0.1, maxLeverage: 100 },
+        { symbol: 'ETHUSDT', qtyStep: 0.01, minOrderQty: 0.01, tickSize: 0.01, maxLeverage: 100 },
+        { symbol: 'SOLUSDT', qtyStep: 0.1, minOrderQty: 0.1, tickSize: 0.01, maxLeverage: 50 },
+        { symbol: 'DOGEUSDT', qtyStep: 1, minOrderQty: 1, tickSize: 0.00001, maxLeverage: 50 },
+      ],
+      fetchAllLinearTickers: async () => [
+        { symbol: 'BTCUSDT', lastPrice: 91234.5, ret24h: 0.012, price24hPct: 1.2, turnover24h: 2_000_000_000, spreadBps: 0.8, fundingRate: 0.0001, bidPrice: 91230, bidSize: 8, askPrice: 91238, askSize: 6, timestamp: now },
+        { symbol: 'ETHUSDT', lastPrice: 3120.5, ret24h: 0.021, price24hPct: 2.1, turnover24h: 1_200_000_000, spreadBps: 1.0, fundingRate: 0.0001, bidPrice: 3120, bidSize: 20, askPrice: 3121, askSize: 18, timestamp: now },
+        { symbol: 'SOLUSDT', lastPrice: 188.4, ret24h: 0.03, price24hPct: 3.0, turnover24h: 600_000_000, spreadBps: 1.5, fundingRate: 0.0001, bidPrice: 188.35, bidSize: 40, askPrice: 188.45, askSize: 35, timestamp: now },
+        { symbol: 'DOGEUSDT', lastPrice: 0.285, ret24h: -0.01, price24hPct: -1.0, turnover24h: 400_000_000, spreadBps: 2.1, fundingRate: 0.0001, bidPrice: 0.2849, bidSize: 1000, askPrice: 0.2851, askSize: 1000, timestamp: now },
+      ],
+      fetchKlines: async (symbol: 'BTCUSDT' | 'ETHUSDT' | 'SOLUSDT' | 'DOGEUSDT', timeframe: '4H' | '12H' | '1D') => {
+        const baseMap = { BTCUSDT: 90000, ETHUSDT: 3000, SOLUSDT: 180, DOGEUSDT: 0.28 };
+        return makeCandles(symbol, timeframe, baseMap[symbol]);
+      },
+      fetchFundingHistory: async (symbol: string) => [
+        { symbol, fundingRate: 0.0001, fundingRateTimestamp: now - 3600_000 },
+      ],
+    } as unknown as OkxPublicFallbackClient;
+
+    const service = new MarketDataService(
+      repo,
+      mockBybit,
+      {
+        onPriceTick: () => undefined,
+        onCandleClosed: () => undefined,
+        onLog: (level, component, message) => logs.push({ level, component, message }),
+      },
+      'PAPER',
+      mockOkx
+    );
+
+    try {
+      await service.bootstrap('PAPER');
+
+      const wsHealth = service.getWsHealth();
+      assert.equal(wsHealth.feedSource, 'OKX_PUBLIC_FALLBACK');
+      assert.equal(wsHealth.publicWsConnected, true);
+      assert.equal(service.getPrice('BTCUSDT'), 91234.5);
+      assert.equal(service.hasHydratedRealCandles('BTCUSDT', '4H'), true);
+      assert.equal(service.hasHydratedRealCandles('BTCUSDT', '1D'), true);
+      assert.equal(service.hasHydratedRealCandles('BTCUSDT', '12H'), true);
+
+      const badLogs = logs.filter((l) => l.level === 'WARN' || l.level === 'ERROR');
+      assert.equal(badLogs.length, 0, `Expected zero WARN/ERROR logs on OKX fallback, got: ${JSON.stringify(badLogs)}`);
+      assert.ok(logs.some((l) => l.level === 'INFO' && l.message.includes('OKX V5')));
+    } finally {
+      service.shutdown();
+      db.close();
+    }
+  });
+
+  it('promotes to OKX_PUBLIC_FALLBACK if Bybit Public WS drops at runtime and hands back on WS reconnect', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new MarketDataRepository(db);
+    const logs: Array<{ level: 'INFO' | 'WARN' | 'ERROR'; component: string; message: string }> = [];
+    const now = Date.now();
+
+    const mockBybit = {
+      disconnect: () => undefined,
+    } as unknown as BybitV5Client;
+
+    const mockOkx = {
+      syncServerTime: async () => ({ serverTimeMs: now, clockSkewMs: 8, latencyMs: 35 }),
+      fetchAllLinearTickers: async () => [
+        {
+          symbol: 'BTCUSDT',
+          lastPrice: 88100,
+          ret24h: 0.01,
+          price24hPct: 1.0,
+          turnover24h: 1_500_000_000,
+          bid1Price: 88095,
+          ask1Price: 88105,
+          spreadBps: 1.1,
+          fundingRate: 0.0001,
+          fundingIntervalHour: 8,
+          bidPrice: 88095,
+          bidSize: 5,
+          askPrice: 88105,
+          askSize: 5,
+          timestamp: now,
+        },
+      ],
+      fetchKlines: async () => [],
+    } as unknown as OkxPublicFallbackClient;
+
+    const service = new MarketDataService(
+      repo,
+      mockBybit,
+      {
+        onPriceTick: () => undefined,
+        onCandleClosed: () => undefined,
+        onLog: (level, component, message) => logs.push({ level, component, message }),
+      },
+      'PAPER',
+      mockOkx
+    );
+
+    try {
+      // Simulate Bybit WS dropping twice at runtime
+      service.updateWsHealth({ publicWsConnected: false, reconnectCount: 2 });
+      // Allow async OKX probe + initial snapshot poll to complete
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(service.getWsHealth().feedSource, 'OKX_PUBLIC_FALLBACK');
+      assert.equal(service.getWsHealth().publicWsConnected, true);
+      assert.equal(service.getPrice('BTCUSDT'), 88100);
+
+      // Background Bybit WS failure flap must not mark active OKX fallback disconnected
+      service.updateWsHealth({ publicWsConnected: false, reconnectCount: 3 });
+      assert.equal(service.getWsHealth().feedSource, 'OKX_PUBLIC_FALLBACK');
+      assert.equal(service.getWsHealth().publicWsConnected, true);
+
+      // Once Bybit WS reconnects, hand back to BYBIT_LIVE cleanly
+      service.updateWsHealth({ publicWsConnected: true });
+      assert.equal(service.getWsHealth().feedSource, 'BYBIT_LIVE');
+      assert.equal(service.getWsHealth().publicWsConnected, true);
+      assert.ok(logs.some((l) => l.message.includes('switched back from OKX fallback')));
+    } finally {
+      service.shutdown();
+      db.close();
+    }
+  });
+
+  it('persists preferredFeed (OKX / BYBIT / AUTO) in SQLite and respects strict Bybit pinning', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new MarketDataRepository(db);
+    let bybitSyncCalls = 0;
+    let bybitDisconnectPublicCalls = 0;
+    const now = Date.now();
+
+    const mockBybit = {
+      setMode: () => undefined,
+      syncServerTime: async () => {
+        bybitSyncCalls += 1;
+        throw new Error('Bybit HTTP 403 on /v5/market/time: CloudFront geo-block');
+      },
+      connectPublicWs: () => undefined,
+      disconnectPublicWs: () => {
+        bybitDisconnectPublicCalls += 1;
+      },
+      disconnect: () => undefined,
+      setPublicWsSymbols: () => undefined,
+    } as unknown as BybitV5Client;
+
+    const mockOkx = {
+      syncServerTime: async () => ({ serverTimeMs: now, clockSkewMs: 5, latencyMs: 30 }),
+      fetchInstrumentsInfo: async () => [],
+      fetchAllLinearTickers: async () => [
+        {
+          symbol: 'BTCUSDT',
+          lastPrice: 90123,
+          ret24h: 0.01,
+          price24hPct: 1.0,
+          turnover24h: 1_000_000_000,
+          bid1Price: 90120,
+          ask1Price: 90125,
+          spreadBps: 0.55,
+          fundingRate: 0.0001,
+          fundingIntervalHour: 8,
+          bidPrice: 90120,
+          bidSize: 5,
+          askPrice: 90125,
+          askSize: 5,
+          timestamp: now,
+        },
+      ],
+      fetchKlines: async () => [],
+      fetchFundingHistory: async () => [],
+    } as unknown as OkxPublicFallbackClient;
+
+    const service = new MarketDataService(
+      repo,
+      mockBybit,
+      {
+        onPriceTick: () => undefined,
+        onCandleClosed: () => undefined,
+        onLog: () => undefined,
+      },
+      'PAPER',
+      mockOkx
+    );
+
+    try {
+      // 1. Explicitly select OKX -> skips Bybit completely and disconnects Bybit public WS
+      const okxHealth = await service.setPreferredFeed('OKX');
+      assert.equal(bybitSyncCalls, 0);
+      assert.ok(bybitDisconnectPublicCalls >= 1);
+      assert.equal(okxHealth.preferredFeed, 'OKX');
+      assert.equal(okxHealth.feedSource, 'OKX_PUBLIC_FALLBACK');
+      assert.equal(okxHealth.publicWsConnected, true);
+      assert.equal(repo.getPreferredMarketFeed(), 'OKX');
+
+      // 2. Pin strictly to BYBIT -> calls Bybit and does NOT auto-switch to OKX when Bybit fails
+      const bybitHealth = await service.setPreferredFeed('BYBIT');
+      assert.equal(bybitSyncCalls, 1);
+      assert.equal(bybitHealth.preferredFeed, 'BYBIT');
+      assert.equal(bybitHealth.feedSource, 'BYBIT_LIVE');
+      assert.equal(bybitHealth.publicWsConnected, false);
+
+      // Even after runtime WS disconnects while pinned to BYBIT, must NOT auto-promote to OKX
+      service.updateWsHealth({ publicWsConnected: false, reconnectCount: 4 });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(service.getWsHealth().feedSource, 'BYBIT_LIVE');
+      assert.equal(service.getWsHealth().publicWsConnected, false);
+
+      // 3. Reconstruct MarketDataService -> loads persisted preference ('BYBIT') from SQLite
+      const restored = new MarketDataService(
+        repo,
+        mockBybit,
+        {
+          onPriceTick: () => undefined,
+          onCandleClosed: () => undefined,
+          onLog: () => undefined,
+        },
+        'PAPER',
+        mockOkx
+      );
+      assert.equal(restored.getPreferredFeed(), 'BYBIT');
+      assert.equal(restored.getWsHealth().preferredFeed, 'BYBIT');
+      restored.shutdown();
+
+      // 4. Switch back to AUTO -> falls back to live OKX when Bybit is geo-blocked
+      const autoHealth = await service.setPreferredFeed('AUTO');
+      assert.equal(autoHealth.preferredFeed, 'AUTO');
+      assert.equal(autoHealth.feedSource, 'OKX_PUBLIC_FALLBACK');
+      assert.equal(autoHealth.publicWsConnected, true);
+    } finally {
+      service.shutdown();
+      db.close();
+    }
+  });
+});
+
 
 

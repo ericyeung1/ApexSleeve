@@ -1,5 +1,121 @@
-import type { DashboardState, Timeframe } from '../../shared/schemas/trading';
+import type { DashboardState, WsHealth } from '../../shared/schemas/trading';
 import type { UtaPortfolioStateResponse } from '../../shared/schemas/utaPortfolioSpec';
+import { timeframeToMs } from '../../shared/utils/timeframes';
+
+export interface MarketFeedStatusDisplay {
+  label: string;
+  shortLabel: string;
+  detail: string;
+  title: string;
+  dotTone: 'green' | 'amber' | 'red';
+  textTone: 'muted' | 'amber' | 'red' | 'green';
+  isFallback: boolean;
+  isOkxFallback: boolean;
+  isSimulatedFallback: boolean;
+}
+
+export function getMarketFeedStatusDisplay(
+  wsHealth: WsHealth | null | undefined,
+  dashboardWsConnected: boolean
+): MarketFeedStatusDisplay {
+  const preferredFeed = wsHealth?.preferredFeed ?? 'AUTO';
+
+  if (!dashboardWsConnected || !wsHealth) {
+    return {
+      label: 'Stream: Reconnecting',
+      shortLabel: 'Offline',
+      detail: 'Dashboard stream reconnecting',
+      title: 'Dashboard WebSocket reconnecting...',
+      dotTone: 'red',
+      textTone: 'red',
+      isFallback: false,
+      isOkxFallback: false,
+      isSimulatedFallback: false,
+    };
+  }
+
+  if (wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK' && wsHealth.publicWsConnected) {
+    if (preferredFeed === 'OKX') {
+      return {
+        label: 'OKX Feed: Live',
+        shortLabel: 'OKX Live',
+        detail: 'Selected: OKX V5 USDT-Perp',
+        title: 'OKX V5 USDT-Perp public feed selected and streaming live prices & candles',
+        dotTone: 'green',
+        textTone: 'green',
+        isFallback: false,
+        isOkxFallback: true,
+        isSimulatedFallback: false,
+      };
+    }
+    return {
+      label: 'OKX Fallback: Live',
+      shortLabel: 'OKX Live',
+      detail: 'Auto fallback · Bybit WS unavailable',
+      title:
+        'Auto mode: Bybit WS unavailable — streaming live USDT-Perp prices, orderbooks, and candles via OKX V5 fallback',
+      dotTone: 'green',
+      textTone: 'amber',
+      isFallback: true,
+      isOkxFallback: true,
+      isSimulatedFallback: false,
+    };
+  }
+
+  if (wsHealth.feedSource === 'SIMULATED_FALLBACK') {
+    return {
+      label: 'Feed: Simulated',
+      shortLabel: 'Sim',
+      detail: 'Public feeds unreachable · Paper fallback',
+      title: 'Public market feeds unreachable — using deterministic paper feed',
+      dotTone: 'amber',
+      textTone: 'amber',
+      isFallback: true,
+      isOkxFallback: false,
+      isSimulatedFallback: true,
+    };
+  }
+
+  if (wsHealth.publicWsConnected) {
+    return {
+      label: 'Bybit WS: Live',
+      shortLabel: 'Live',
+      detail: wsHealth.feedSource,
+      title: `Bybit V5 public WebSocket connected (${wsHealth.feedSource})`,
+      dotTone: 'green',
+      textTone: 'muted',
+      isFallback: false,
+      isOkxFallback: false,
+      isSimulatedFallback: false,
+    };
+  }
+
+  if (preferredFeed === 'BYBIT') {
+    return {
+      label: 'Bybit WS: Offline',
+      shortLabel: 'Offline',
+      detail: 'Pinned to Bybit WS (unreachable)',
+      title: 'Feed is pinned to Bybit WS, which is currently unreachable. Switch to Auto or OKX Live.',
+      dotTone: 'red',
+      textTone: 'red',
+      isFallback: false,
+      isOkxFallback: false,
+      isSimulatedFallback: false,
+    };
+  }
+
+  return {
+    label: 'Bybit WS: Reconnecting',
+    shortLabel: 'Down',
+    detail: `Reconnects: ${wsHealth.reconnectCount}`,
+    title: `Bybit public WebSocket disconnected (reconnects: ${wsHealth.reconnectCount})`,
+    dotTone: 'red',
+    textTone: 'red',
+    isFallback: false,
+    isOkxFallback: false,
+    isSimulatedFallback: false,
+  };
+}
 
 export type BotHealthLevel = 'HEALTHY' | 'WARNING' | 'ERROR' | 'PAUSED' | 'IDLE';
 
@@ -49,21 +165,6 @@ export interface BotHealthSummary {
 
 const ONE_MINUTE_MS = 60_000;
 const ONE_HOUR_MS = 3_600_000;
-
-function timeframeToMs(tf: Timeframe): number {
-  switch (tf) {
-    case '1H':
-      return ONE_HOUR_MS;
-    case '2H':
-      return 2 * ONE_HOUR_MS;
-    case '4H':
-      return 4 * ONE_HOUR_MS;
-    case '12H':
-      return 12 * ONE_HOUR_MS;
-    case '1D':
-      return 24 * ONE_HOUR_MS;
-  }
-}
 
 export function formatRelativeAge(ts: number | null | undefined, nowMs = Date.now()): string {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return 'Never';
@@ -217,9 +318,18 @@ export function evaluateSingleStrategyHealth(
 
   // 2. Market WS / Feed Source
   const tickAgeMs = wsHealth.lastTickAt ? nowMs - wsHealth.lastTickAt : null;
+  const preferredFeed = wsHealth.preferredFeed ?? 'AUTO';
   let marketWsLevel: BotHealthLevel = 'HEALTHY';
-  let marketWsValue = `Live · ${formatRelativeAge(wsHealth.lastTickAt, nowMs)}`;
-  let marketWsDetail = `Feed: ${wsHealth.feedSource} · Latency ${wsHealth.latencyMs}ms · Skew ${Math.round(wsHealth.clockSkewMs)}ms`;
+  let marketWsValue =
+    wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK'
+      ? `${preferredFeed === 'OKX' ? 'OKX Live' : 'OKX Fallback'} · ${formatRelativeAge(wsHealth.lastTickAt, nowMs)}`
+      : wsHealth.feedSource === 'SIMULATED_FALLBACK'
+        ? 'Simulated Feed'
+        : `Live · ${formatRelativeAge(wsHealth.lastTickAt, nowMs)}`;
+  let marketWsDetail =
+    wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK'
+      ? `${preferredFeed === 'OKX' ? 'Selected OKX V5 USDT-Perp live feed' : 'Bybit WS unavailable — live OKX V5 USDT-Perp fallback'} · Latency ${wsHealth.latencyMs}ms · Skew ${Math.round(wsHealth.clockSkewMs)}ms`
+      : `Feed: ${wsHealth.feedSource} · Latency ${wsHealth.latencyMs}ms · Skew ${Math.round(wsHealth.clockSkewMs)}ms`;
 
   if (isRemote && wsHealth.feedSource === 'SIMULATED_FALLBACK') {
     marketWsLevel = 'ERROR';
@@ -228,6 +338,16 @@ export function evaluateSingleStrategyHealth(
       severity: 'ERROR',
       title: 'Using simulated market feed in non-PAPER mode',
       detail: `Account mode is ${config.mode}, but market data fell back to SIMULATED_FALLBACK.`,
+      actionId: 'open-risk',
+      actionLabel: 'Inspect Risk & Logs',
+    });
+  } else if (isRemote && wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK') {
+    marketWsLevel = 'WARNING';
+    marketWsValue = `OKX Fallback · ${formatRelativeAge(wsHealth.lastTickAt, nowMs)}`;
+    issues.push({
+      severity: 'WARNING',
+      title: 'Bybit public market feed unavailable — using live OKX fallback',
+      detail: `Account mode is ${config.mode}; live prices and candles are streamed from OKX V5 USDT-Perp while Bybit public endpoints are unavailable.`,
       actionId: 'open-risk',
       actionLabel: 'Inspect Risk & Logs',
     });
@@ -418,9 +538,21 @@ export function evaluateSingleStrategyHealth(
               ? `Healthy across ${accounts.length} account${accounts.length === 1 ? '' : 's'}`
               : `Active & healthy in ${config.mode}`;
 
+  const feedSubline = !wsHealth.publicWsConnected
+    ? preferredFeed === 'BYBIT'
+      ? 'Bybit WS offline (pinned)'
+      : 'Public WS down'
+    : wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK'
+      ? preferredFeed === 'OKX'
+        ? 'OKX V5 live feed'
+        : 'OKX live fallback (Bybit WS unavailable)'
+      : wsHealth.feedSource === 'SIMULATED_FALLBACK'
+        ? 'Simulated fallback feed'
+        : 'Bybit WS live';
+
   const subline = isConsolidated
-    ? `${enabledSleeves.length}/${sleeves.length} sleeves on · Public WS ${wsHealth.publicWsConnected ? 'live' : 'down'}`
-    : `${config.preset === 'CUSTOM_STRATEGY' && config.activeCustomStrategyId ? config.activeCustomStrategyId : config.preset} · ${enabledSleeves.length}/${sleeves.length} sleeves on · Last eval ${evalValue}`;
+    ? `${enabledSleeves.length}/${sleeves.length} sleeves on · ${feedSubline}`
+    : `${config.preset === 'CUSTOM_STRATEGY' && config.activeCustomStrategyId ? config.activeCustomStrategyId : config.preset} · ${enabledSleeves.length}/${sleeves.length} sleeves on · ${wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK' ? `${preferredFeed === 'OKX' ? 'OKX live feed' : 'OKX live fallback'} · ` : ''}Last eval ${evalValue}`;
 
   return {
     level,

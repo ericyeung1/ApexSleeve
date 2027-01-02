@@ -4,11 +4,15 @@ import type {
   CreateAlertRuleInput,
   CreateBybitAccountInput,
   ManualOrderInput,
+  MarketFeedPreference,
   TradingMode,
+  UpdateAiDeskScheduleInput,
   UpdateAlertRuleInput,
   UpdateBotConfigInput,
   UpdateBybitAccountInput,
+  UpdateNotificationSettingsInput,
   UpdatePositionStopsInput,
+  UpdateTradeJournalInput,
 } from '../shared/schemas/trading';
 import type { UtaPortfolioStateResponse } from '../shared/schemas/utaPortfolioSpec';
 import { AccountsView } from './components/AccountsView';
@@ -17,10 +21,12 @@ import { AuthModal } from './components/AuthModal';
 import { ChartsView } from './components/ChartsView';
 import { KillSwitchModal } from './components/KillSwitchModal';
 import { LayoutShell, type NavTabId } from './components/LayoutShell';
+import { NotificationDrawer } from './components/NotificationDrawer';
 import { OverviewView } from './components/OverviewView';
 import { RiskLogsView } from './components/RiskLogsView';
 import { SleevesStrategyView } from './components/SleevesStrategyView';
 import { DashboardSkeleton, ErrorRetryBanner } from './components/StateViews';
+import { StrategyFollowHub } from './components/StrategyFollowHub';
 import { TradesAnalyticsView } from './components/TradesAnalyticsView';
 import { useTradingSocket, type MutationResult } from './hooks/useTradingSocket';
 import {
@@ -36,13 +42,19 @@ const UtaPortfolioView = lazy(() =>
   import('./components/UtaPortfolioView').then((mod) => ({ default: mod.UtaPortfolioView }))
 );
 
+type StrategyWorkspaceMode = 'follow' | 'single' | 'portfolio';
+type StrategyWorkspaceSubTab = 'monitor' | 'setup' | 'activity';
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('overview');
-  const [strategyEngineTab, setStrategyEngineTab] = useState<'single' | 'portfolio'>('single');
-  const [openHistoryOnSleeves, setOpenHistoryOnSleeves] = useState(false);
+  const [strategyEngineTab, setStrategyEngineTab] = useState<StrategyWorkspaceMode>('follow');
+  const [sleevesInitialTab, setSleevesInitialTab] = useState<StrategyWorkspaceSubTab>('monitor');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [killModalOpen, setKillModalOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [refreshingPortfolio, setRefreshingPortfolio] = useState(false);
+  const [switchingMarketFeed, setSwitchingMarketFeed] = useState(false);
+  const [utaState, setUtaState] = useState<UtaPortfolioStateResponse | null>(null);
   const [utaHealthLevel, setUtaHealthLevel] = useState<BotHealthLevel | null>(null);
   const [singleHealthOverride, setSingleHealthOverride] = useState<BotHealthLevel | null>(null);
 
@@ -136,13 +148,65 @@ export default function App() {
     [guardWrite, socket]
   );
 
-  const handleKillSwitch = useCallback(async () => {
-    await guardWrite(() => socket.triggerKillSwitch());
-  }, [guardWrite, socket]);
+  const handleSelectMarketFeed = useCallback(
+    async (preferredFeed: MarketFeedPreference) => {
+      setSwitchingMarketFeed(true);
+      try {
+        return await guardWrite(() => socket.selectMarketFeed(preferredFeed));
+      } finally {
+        setSwitchingMarketFeed(false);
+      }
+    },
+    [guardWrite, socket]
+  );
+
+  const handleKillSwitch = useCallback(
+    () => guardWrite(() => socket.triggerKillSwitch()),
+    [guardWrite, socket]
+  );
 
   const handleRunAgentReview = useCallback(
-    (focusPrompt?: string, accountId?: string) =>
-      guardWrite(() => socket.runAgentReview(focusPrompt, accountId)),
+    (focusPrompt?: string, accountId?: string, includeUta = true) =>
+      guardWrite(() => socket.runAgentReview(focusPrompt, accountId, includeUta)),
+    [guardWrite, socket]
+  );
+
+  const handleUpdateAiDeskSchedule = useCallback(
+    (input: UpdateAiDeskScheduleInput, accountId?: string) =>
+      guardWrite(() => socket.updateAiDeskSchedule(input, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleDispatchAiDeskBriefing = useCallback(
+    (runId: string, accountId?: string) =>
+      guardWrite(() => socket.dispatchAiDeskBriefing(runId, accountId)),
+    [guardWrite, socket]
+  );
+
+  const handleUpdateNotificationSettings = useCallback(
+    (input: UpdateNotificationSettingsInput) =>
+      guardWrite(() => socket.updateNotificationSettings(input)),
+    [guardWrite, socket]
+  );
+
+  const handleMarkNotificationRead = useCallback(
+    (id: string) => guardWrite(() => socket.markNotificationRead(id)),
+    [guardWrite, socket]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(
+    () => guardWrite(() => socket.markAllNotificationsRead()),
+    [guardWrite, socket]
+  );
+
+  const handleClearNotifications = useCallback(
+    () => guardWrite(() => socket.clearNotifications()),
+    [guardWrite, socket]
+  );
+
+  const handleSaveTradeJournal = useCallback(
+    (tradeId: string, input: UpdateTradeJournalInput) =>
+      guardWrite(() => socket.saveTradeJournal(tradeId, input)),
     [guardWrite, socket]
   );
 
@@ -274,7 +338,7 @@ export default function App() {
   );
   const singleHealthLevel = singleHealthOverride ?? computedSingleHealthLevel;
 
-  // Fetch UTA health dot lightly when the Sleeves workspace opens (even while on Single-Strategy)
+  // Fetch UTA portfolio state & health dot when the Strategies workspace opens
   useEffect(() => {
     if (activeTab !== 'sleeves') return;
     let cancelled = false;
@@ -282,6 +346,7 @@ export default function App() {
       (res) => {
         if (cancelled) return;
         if (res.ok && res.data) {
+          setUtaState(res.data);
           setUtaHealthLevel(evaluateUtaPortfolioHealth(res.data, false).level);
         } else if (res.needsAuth) {
           setUtaHealthLevel(null);
@@ -292,6 +357,18 @@ export default function App() {
       cancelled = true;
     };
   }, [activeTab, socket.authStatus.authenticated, handleUtaAuthorizedGet]);
+
+  const handleUtaStateUpdated = useCallback((next: UtaPortfolioStateResponse) => {
+    setUtaState(next);
+    setUtaHealthLevel(evaluateUtaPortfolioHealth(next, false).level);
+  }, []);
+
+  // Keep App-level UTA state & health dot synchronized with live WebSocket broadcasts
+  useEffect(() => {
+    if (!socket.liveUtaState) return;
+    setUtaState(socket.liveUtaState);
+    setUtaHealthLevel(evaluateUtaPortfolioHealth(socket.liveUtaState, false).level);
+  }, [socket.liveUtaState]);
 
   const handleSendDigest = useCallback(
     (accountId?: string) =>
@@ -311,13 +388,31 @@ export default function App() {
   );
 
   const handleSelectNavTab = useCallback((tab: NavTabId) => {
-    setOpenHistoryOnSleeves(false);
+    setSleevesInitialTab('monitor');
     setActiveTab(tab);
   }, []);
 
+  const handleNavigateFromAccounts = useCallback(
+    (tab: NavTabId) => {
+      if (tab === 'sleeves') {
+        setStrategyEngineTab('follow');
+      }
+      handleSelectNavTab(tab);
+    },
+    [handleSelectNavTab]
+  );
+
+  const handleOpenStrategyWorkspace = useCallback(
+    (engine: 'single' | 'portfolio', tab: 'monitor' | 'setup' = 'monitor') => {
+      setSleevesInitialTab(tab);
+      setStrategyEngineTab(engine);
+    },
+    []
+  );
+
   const handleOpenFullHistory = useCallback((engine: 'single' | 'portfolio') => {
     setStrategyEngineTab(engine);
-    setOpenHistoryOnSleeves(true);
+    setSleevesInitialTab('activity');
     setActiveTab('sleeves');
   }, []);
 
@@ -332,6 +427,10 @@ export default function App() {
       authStatus={socket.authStatus}
       refreshingPortfolio={refreshingPortfolio}
       onRefreshPortfolio={() => handleRefreshPortfolio(socket.selectedAccountId)}
+      switchingMarketFeed={switchingMarketFeed}
+      onSelectMarketFeed={handleSelectMarketFeed}
+      unreadNotificationCount={socket.state?.unreadNotificationCount ?? 0}
+      onOpenNotifications={() => setNotificationsOpen(true)}
       onOpenAuth={() => setAuthModalOpen(true)}
       onOpenKillSwitch={() => setKillModalOpen(true)}
     >
@@ -395,7 +494,7 @@ export default function App() {
             <AccountsView
               state={socket.state}
               onSelectAccount={socket.selectAccount}
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleNavigateFromAccounts}
               onCreateAccount={handleCreateAccount}
               onUpdateAccount={handleUpdateAccount}
               onDeleteAccount={handleDeleteAccount}
@@ -409,20 +508,38 @@ export default function App() {
 
           {activeTab === 'sleeves' && (
             <div className="space-y-4">
-              {/* Unified Engine-Family Switcher with Live Health Indicators */}
+              {/* Unified Strategy Workspace Switcher */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 border-b border-border-subtle pb-3">
                 <div
                   role="tablist"
-                  aria-label="Strategy engine family"
-                  className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated p-1"
+                  aria-label="Strategy workspace mode"
+                  className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated p-1"
                 >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={strategyEngineTab === 'follow'}
+                    data-testid="engine-family-follow"
+                    onClick={() => setStrategyEngineTab('follow')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[38px] ${
+                      strategyEngineTab === 'follow'
+                        ? 'bg-accent-primary text-white'
+                        : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+                    }`}
+                  >
+                    <span className="sm:hidden">Follow</span>
+                    <span className="hidden sm:inline">Follow Strategy</span>
+                  </button>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={strategyEngineTab === 'single'}
                     data-testid="engine-family-single"
-                    onClick={() => setStrategyEngineTab('single')}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[38px] ${
+                    onClick={() => {
+                      setSleevesInitialTab('monitor');
+                      setStrategyEngineTab('single');
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[38px] ${
                       strategyEngineTab === 'single'
                         ? 'bg-accent-primary text-white'
                         : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
@@ -439,7 +556,8 @@ export default function App() {
                         }`}
                       />
                     )}
-                    <span>Single-Strategy</span>
+                    <span className="sm:hidden">Single</span>
+                    <span className="hidden sm:inline">Single-Strategy</span>
                     {singleHealthLevel && (
                       <span
                         className={`hidden md:inline font-mono text-[10px] ${
@@ -457,8 +575,11 @@ export default function App() {
                     role="tab"
                     aria-selected={strategyEngineTab === 'portfolio'}
                     data-testid="engine-family-portfolio"
-                    onClick={() => setStrategyEngineTab('portfolio')}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[38px] ${
+                    onClick={() => {
+                      setSleevesInitialTab('monitor');
+                      setStrategyEngineTab('portfolio');
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[38px] ${
                       strategyEngineTab === 'portfolio'
                         ? 'bg-accent-primary text-white'
                         : 'text-text-secondary hover:text-text-primary hover:bg-surface-hover'
@@ -475,8 +596,8 @@ export default function App() {
                         }`}
                       />
                     )}
-                    <span className="sm:hidden">Multi-Sleeve</span>
-                    <span className="hidden sm:inline">Multi-Sleeve Portfolios</span>
+                    <span className="sm:hidden">Portfolio</span>
+                    <span className="hidden sm:inline">Multi-Sleeve Portfolio</span>
                     {utaHealthLevel && (
                       <span
                         className={`hidden md:inline font-mono text-[10px] ${
@@ -491,14 +612,32 @@ export default function App() {
                   </button>
                 </div>
 
-                <p className="text-[11px] text-text-muted font-mono truncate">
-                  {strategyEngineTab === 'single'
-                    ? 'strategy.v1 · Monitor · Setup · Activity · Lab'
-                    : 'portfolio.v1 · Isolated UTA 7-Engine (BY_FULL_INV_D)'}
+                <p className="text-xs text-text-muted truncate">
+                  {strategyEngineTab === 'follow'
+                    ? 'Browse all strategies and follow in 2 steps'
+                    : strategyEngineTab === 'single'
+                      ? 'Advanced single-strategy monitor, parameters & lab'
+                      : 'Advanced 7-engine multi-sleeve portfolio workspace'}
                 </p>
               </div>
 
-              {strategyEngineTab === 'single' ? (
+              {strategyEngineTab === 'follow' ? (
+                <StrategyFollowHub
+                  state={socket.state}
+                  utaState={utaState}
+                  authStatus={socket.authStatus}
+                  onSelectAccount={socket.selectAccount}
+                  onUpdateConfig={handleUpdateConfig}
+                  onUploadStrategySpec={handleUploadStrategySpec}
+                  onUpdateStrategySpec={handleUpdateStrategySpec}
+                  onActivateStrategySpec={handleActivateStrategySpec}
+                  onDeactivateStrategySpec={handleDeactivateStrategySpec}
+                  onToggleAccountPause={handleToggleAccountPause}
+                  onUtaWriteRequest={handleLabWriteRequest}
+                  onUtaStateUpdated={handleUtaStateUpdated}
+                  onOpenWorkspace={handleOpenStrategyWorkspace}
+                />
+              ) : strategyEngineTab === 'single' ? (
                 <SleevesStrategyView
                   state={socket.state}
                   onSelectAccount={socket.selectAccount}
@@ -519,7 +658,7 @@ export default function App() {
                   onSync={handleSync}
                   onNavigateTab={handleSelectNavTab}
                   onHealthChange={setSingleHealthOverride}
-                  initialWorkspaceTab={openHistoryOnSleeves ? 'activity' : 'monitor'}
+                  initialWorkspaceTab={sleevesInitialTab}
                 />
               ) : (
                 <Suspense fallback={<DashboardSkeleton />}>
@@ -528,10 +667,12 @@ export default function App() {
                     onAuthorizedGet={handleUtaAuthorizedGet}
                     authStatus={socket.authStatus}
                     onOpenAuth={() => setAuthModalOpen(true)}
-                    initialSubTab={openHistoryOnSleeves ? 'activity' : 'monitor'}
+                    initialSubTab={sleevesInitialTab}
                     onHealthChange={setUtaHealthLevel}
                     customStrategies={socket.state.customStrategies ?? []}
                     onSwitchToSingleStrategy={() => setStrategyEngineTab('single')}
+                    liveUtaState={socket.liveUtaState}
+                    utaActionSeq={socket.utaActionSeq}
                   />
                 </Suspense>
               )}
@@ -544,6 +685,8 @@ export default function App() {
             <TradesAnalyticsView
               state={socket.state}
               onCancelOrder={handleCancelOrder}
+              onFetchFilteredTrades={socket.fetchFilteredTrades}
+              onSaveTradeJournal={handleSaveTradeJournal}
             />
           )}
 
@@ -554,6 +697,9 @@ export default function App() {
               onRunReview={handleRunAgentReview}
               onApproveProposal={handleApproveProposal}
               onRejectProposal={handleRejectProposal}
+              onFetchSchedule={socket.fetchAiDeskSchedule}
+              onUpdateSchedule={handleUpdateAiDeskSchedule}
+              onDispatchBriefing={handleDispatchAiDeskBriefing}
             />
           )}
 
@@ -567,12 +713,16 @@ export default function App() {
               onUpdateConfig={handleUpdateConfig}
               onTestAlert={handleTestAlert}
               onSendDigest={handleSendDigest}
+              onFetchNotificationSettings={socket.fetchNotificationSettings}
+              onUpdateNotificationSettings={handleUpdateNotificationSettings}
               onCreateAlertRule={handleCreateAlertRule}
               onUpdateAlertRule={handleUpdateAlertRule}
               onDeleteAlertRule={handleDeleteAlertRule}
               onSwitchMode={handleSwitchMode}
               onRebalance={() => guardWrite(() => socket.triggerRebalance())}
               onSync={handleSync}
+              onSelectMarketFeed={handleSelectMarketFeed}
+              switchingMarketFeed={switchingMarketFeed}
               onResetBreaker={() => guardWrite(() => socket.resetDrawdownBreaker())}
               onResumeBot={() => guardWrite(() => socket.resumeBot())}
               onTriggerKillSwitch={handleKillSwitch}
@@ -580,6 +730,17 @@ export default function App() {
           )}
         </>
       ) : null}
+
+      <NotificationDrawer
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        unreadCount={socket.state?.unreadNotificationCount ?? 0}
+        latestNotification={socket.latestNotification}
+        onFetchNotifications={socket.fetchNotifications}
+        onMarkRead={handleMarkNotificationRead}
+        onMarkAllRead={handleMarkAllNotificationsRead}
+        onClearHistory={handleClearNotifications}
+      />
 
       <AuthModal
         open={authModalOpen}

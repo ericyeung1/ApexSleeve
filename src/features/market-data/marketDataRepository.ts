@@ -1,9 +1,11 @@
 import type Database from 'better-sqlite3';
-import type {
-  Candle,
-  InstrumentInfo,
-  Timeframe,
-  TradingSymbol,
+import {
+  MarketFeedPreferenceSchema,
+  type Candle,
+  type InstrumentInfo,
+  type MarketFeedPreference,
+  type Timeframe,
+  type TradingSymbol,
 } from '../../../shared/schemas/trading';
 
 interface CandleRow {
@@ -44,6 +46,30 @@ export const DEFAULT_BYBIT_INSTRUMENTS: Record<TradingSymbol, InstrumentInfo> = 
 
 export class MarketDataRepository {
   constructor(private readonly db: Database.Database) {}
+
+  public getPreferredMarketFeed(): MarketFeedPreference {
+    try {
+      const row = this.db
+        .prepare('SELECT preferred_feed FROM market_data_prefs WHERE id = 1')
+        .get() as { preferred_feed?: string } | undefined;
+      const parsed = MarketFeedPreferenceSchema.safeParse(row?.preferred_feed);
+      return parsed.success ? parsed.data : 'AUTO';
+    } catch {
+      return 'AUTO';
+    }
+  }
+
+  public setPreferredMarketFeed(preferredFeed: MarketFeedPreference): void {
+    this.db
+      .prepare(
+        `INSERT INTO market_data_prefs (id, preferred_feed, updated_at)
+         VALUES (1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           preferred_feed = excluded.preferred_feed,
+           updated_at = excluded.updated_at`
+      )
+      .run(preferredFeed, Date.now());
+  }
 
   public upsertInstruments(instruments: readonly InstrumentInfo[]): void {
     const stmt = this.db.prepare(`

@@ -184,7 +184,12 @@ interface SleevesStrategyViewProps {
   ) => Promise<{
     ok: boolean;
     error?: string;
-    data?: { ok: boolean; action: StrategyActionRecord };
+    data?: {
+      ok: boolean;
+      count?: number;
+      actions?: StrategyActionRecord[];
+      action: StrategyActionRecord | null;
+    };
   }>;
   onResumeBot?: (accountId?: string) => Promise<{ ok: boolean; error?: string }>;
   onSync?: (accountId?: string) => Promise<{ ok: boolean; error?: string }>;
@@ -1035,8 +1040,8 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
             </div>
 
             {/* Desktop Table */}
-            <div className="hidden md:block">
-              <table className="w-full table-fixed text-left border-collapse">
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[920px] xl:min-w-0 table-fixed text-left border-collapse">
                 <thead>
                   <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                     <th className="py-2 pr-2 w-[17%]">Sleeve</th>
@@ -1269,7 +1274,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
             <div
               role="tablist"
               aria-label="Setup sections"
-              className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated p-1"
+              className="inline-flex max-w-full overflow-x-auto no-scrollbar items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated p-1"
             >
               <button
                 type="button"
@@ -1277,7 +1282,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 aria-selected={setupSubTab === 'config'}
                 data-testid="strategy-setup-subtab-config"
                 onClick={() => setSetupSubTab('config')}
-                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] ${
+                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[36px] ${
                   setupSubTab === 'config'
                     ? 'bg-surface-hover text-text-primary'
                     : 'text-text-muted hover:text-text-primary'
@@ -1291,7 +1296,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 aria-selected={setupSubTab === 'library'}
                 data-testid="strategy-tab-library"
                 onClick={() => setSetupSubTab('library')}
-                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] ${
+                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[36px] ${
                   setupSubTab === 'library'
                     ? 'bg-surface-hover text-text-primary'
                     : 'text-text-muted hover:text-text-primary'
@@ -1564,7 +1569,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
             <div
               role="tablist"
               aria-label="Lab tools"
-              className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated p-1"
+              className="inline-flex max-w-full overflow-x-auto no-scrollbar items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated p-1"
             >
               <button
                 type="button"
@@ -1572,7 +1577,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 aria-selected={labSubTab === 'strategy-lab'}
                 data-testid="strategy-tab-strategy-lab"
                 onClick={() => setLabSubTab('strategy-lab')}
-                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] ${
+                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[36px] ${
                   labSubTab === 'strategy-lab'
                     ? 'bg-surface-hover text-text-primary'
                     : 'text-text-muted hover:text-text-primary'
@@ -1586,7 +1591,7 @@ export const SleevesStrategyView: React.FC<SleevesStrategyViewProps> = ({
                 aria-selected={labSubTab === 'quick-backtest'}
                 data-testid="strategy-tab-quick-backtest"
                 onClick={() => setLabSubTab('quick-backtest')}
-                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] ${
+                className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[40px] sm:min-h-[36px] ${
                   labSubTab === 'quick-backtest'
                     ? 'bg-surface-hover text-text-primary'
                     : 'text-text-muted hover:text-text-primary'

@@ -2,28 +2,61 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AccountConnectionTestResult,
   AccountProvisionResult,
+  AiDeskSchedule,
   AuthStatus,
   CreateAlertRuleInput,
   CreateBybitAccountInput,
   DashboardState,
   ManualOrderInput,
+  MarketFeedPreference,
+  NotificationItem,
+  NotificationSettings,
   PortfolioRefreshResponse,
   StrategyActionRecord,
   SystemLog,
   TestAlertResult,
+  TradeJournal,
+  TradeRecord,
   TradingMode,
+  UpdateAiDeskScheduleInput,
   UpdateAlertRuleInput,
   UpdateBotConfigInput,
   UpdateBybitAccountInput,
+  UpdateNotificationSettingsInput,
   UpdatePositionStopsInput,
+  UpdateTradeJournalInput,
   WsBroadcastMessage,
 } from '../../shared/schemas/trading';
+import type {
+  UtaActionRecord,
+  UtaPortfolioStateResponse,
+} from '../../shared/schemas/utaPortfolioSpec';
 
 export interface MutationResult<T = unknown> {
   ok: boolean;
   data?: T;
   error?: string;
   needsAuth?: boolean;
+}
+
+export interface TradesQueryParams {
+  accountId?: string;
+  symbol?: string;
+  side?: string;
+  exitReason?: string;
+  startTs?: number;
+  endTs?: number;
+  tag?: string;
+  reviewed?: 'all' | 'reviewed' | 'unreviewed';
+  search?: string;
+  includeUta?: boolean;
+  limit?: number;
+}
+
+export interface FilteredTradesResponse {
+  trades: TradeRecord[];
+  journalTags: string[];
+  total: number;
 }
 
 export function useTradingSocket() {
@@ -43,6 +76,10 @@ export function useTradingSocket() {
   const [wsConnected, setWsConnected] = useState(false);
   const [alertBanner, setAlertBanner] = useState<SystemLog | null>(null);
   const [latestStrategyAction, setLatestStrategyAction] = useState<StrategyActionRecord | null>(null);
+  const [latestNotification, setLatestNotification] = useState<NotificationItem | null>(null);
+  const [liveUtaState, setLiveUtaState] = useState<UtaPortfolioStateResponse | null>(null);
+  const [latestUtaAction, setLatestUtaAction] = useState<UtaActionRecord | null>(null);
+  const [utaActionSeq, setUtaActionSeq] = useState(0);
 
   // Keep operator session token strictly in React memory (never localStorage/sessionStorage)
   const authTokenRef = useRef<string | null>(null);
@@ -81,6 +118,11 @@ export function useTradingSocket() {
       if (data.selectedAccountId !== selectedAccountRef.current) {
         selectedAccountRef.current = data.selectedAccountId;
         setSelectedAccountId(data.selectedAccountId);
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({ type: 'subscribe:account', accountId: data.selectedAccountId })
+          );
+        }
       }
       setLoading(false);
     } catch (err) {
@@ -180,6 +222,37 @@ export function useTradingSocket() {
             if (scope === 'ALL' || msg.payload.accountId === scope) {
               setLatestStrategyAction(msg.payload);
             }
+          } else if (msg.type === 'notification:append') {
+            const item = msg.payload;
+            setLatestNotification(item);
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    unreadNotificationCount: (prev.unreadNotificationCount ?? 0) + 1,
+                  }
+                : prev
+            );
+            if (
+              item.severity === 'CRITICAL' ||
+              item.severity === 'WARN' ||
+              item.source === 'ALERT_RULE'
+            ) {
+              setAlertBanner({
+                id: item.createdAt,
+                accountId: item.accountId ?? undefined,
+                accountName: item.accountName ?? undefined,
+                timestamp: item.createdAt,
+                level: item.severity === 'CRITICAL' ? 'RISK' : 'WARN',
+                component: item.source,
+                message: `${item.title}: ${item.message}`,
+              });
+            }
+          } else if (msg.type === 'uta:update') {
+            setLiveUtaState(msg.payload as unknown as UtaPortfolioStateResponse);
+          } else if (msg.type === 'uta:action') {
+            setLatestUtaAction(msg.payload as unknown as UtaActionRecord);
+            setUtaActionSeq((n) => n + 1);
           }
         } catch {
           // Ignore invalid WS frames
@@ -243,13 +316,26 @@ export function useTradingSocket() {
           headers,
           body: method !== 'GET' && body ? JSON.stringify(body) : undefined,
         });
-        const data = (await res.json()) as {
+        const rawText = await res.text();
+        let data = {} as {
           error?: string;
           code?: string;
           state?: DashboardState;
         } & T;
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as typeof data;
+          } catch {
+            // Non-JSON gateway or proxy error response
+          }
+        }
 
         if (res.status === 401) {
+          if (authTokenRef.current) {
+            authTokenRef.current = null;
+            setIsAuthenticated(false);
+            setAuthStatus((prev) => ({ ...prev, authenticated: false }));
+          }
           return {
             ok: false,
             error: data.error ?? 'Authentication required',
@@ -264,6 +350,14 @@ export function useTradingSocket() {
           if (data.state.selectedAccountId !== selectedAccountRef.current) {
             selectedAccountRef.current = data.state.selectedAccountId;
             setSelectedAccountId(data.state.selectedAccountId);
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+              wsRef.current.send(
+                JSON.stringify({
+                  type: 'subscribe:account',
+                  accountId: data.state.selectedAccountId,
+                })
+              );
+            }
           }
         }
         return { ok: true, data };
@@ -285,11 +379,19 @@ export function useTradingSocket() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ passcode }),
         });
-        const data = (await res.json()) as {
+        const rawText = await res.text();
+        let data: {
           token?: string;
           status?: AuthStatus;
           error?: string;
-        };
+        } = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as typeof data;
+          } catch {
+            // Non-JSON response
+          }
+        }
         if (!res.ok || !data.token) {
           return { ok: false, error: data.error ?? 'Authentication failed' };
         }
@@ -351,12 +453,22 @@ export function useTradingSocket() {
     [authorizedRequest, withScopeQuery]
   );
 
+  const selectMarketFeed = useCallback(
+    (preferredFeed: MarketFeedPreference) =>
+      authorizedRequest(withScopeQuery('/api/market-data/feed'), 'POST', {
+        preferredFeed,
+      }),
+    [authorizedRequest, withScopeQuery]
+  );
+
   const triggerStrategyScanSnapshot = useCallback(
     (targetAccountId?: string) =>
-      authorizedRequest<{ ok: boolean; action: StrategyActionRecord }>(
-        withScopeQuery('/api/strategy-actions/scan-now', targetAccountId),
-        'POST'
-      ),
+      authorizedRequest<{
+        ok: boolean;
+        count?: number;
+        actions?: StrategyActionRecord[];
+        action: StrategyActionRecord | null;
+      }>(withScopeQuery('/api/strategy-actions/scan-now', targetAccountId), 'POST'),
     [authorizedRequest, withScopeQuery]
   );
 
@@ -468,12 +580,190 @@ export function useTradingSocket() {
   );
 
   const runAgentReview = useCallback(
-    (focusPrompt?: string, targetAccountId?: string) =>
+    (focusPrompt?: string, targetAccountId?: string, includeUta = true) =>
       authorizedRequest(
         withScopeQuery('/api/agents/review', targetAccountId),
         'POST',
-        focusPrompt ? { focusPrompt } : {}
+        {
+          ...(focusPrompt ? { focusPrompt } : {}),
+          includeUta,
+        }
       ),
+    [authorizedRequest, withScopeQuery]
+  );
+
+  const fetchAiDeskSchedule = useCallback(
+    (targetAccountId?: string) =>
+      authorizedRequest<{ schedule: AiDeskSchedule }>(
+        withScopeQuery('/api/agents/schedule', targetAccountId),
+        'GET'
+      ),
+    [authorizedRequest, withScopeQuery]
+  );
+
+  const updateAiDeskSchedule = useCallback(
+    (input: UpdateAiDeskScheduleInput, targetAccountId?: string) =>
+      authorizedRequest<{ ok: boolean; schedule: AiDeskSchedule }>(
+        withScopeQuery('/api/agents/schedule', targetAccountId),
+        'PUT',
+        input as unknown as Record<string, unknown>
+      ),
+    [authorizedRequest, withScopeQuery]
+  );
+
+  const dispatchAiDeskBriefing = useCallback(
+    (runId: string, targetAccountId?: string) =>
+      authorizedRequest<{
+        ok: boolean;
+        sent?: boolean;
+        message: string;
+        channels?: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>;
+      }>(
+        withScopeQuery(`/api/agents/runs/${encodeURIComponent(runId)}/dispatch`, targetAccountId),
+        'POST'
+      ),
+    [authorizedRequest, withScopeQuery]
+  );
+
+  const fetchNotificationSettings = useCallback(
+    () =>
+      authorizedRequest<{ settings: NotificationSettings }>(
+        '/api/notifications/settings',
+        'GET'
+      ),
+    [authorizedRequest]
+  );
+
+  const updateNotificationSettings = useCallback(
+    (input: UpdateNotificationSettingsInput) =>
+      authorizedRequest<{ ok: boolean; settings: NotificationSettings }>(
+        '/api/notifications/settings',
+        'PUT',
+        input as unknown as Record<string, unknown>
+      ),
+    [authorizedRequest]
+  );
+
+  const fetchNotifications = useCallback(
+    (filters?: { source?: string; unreadOnly?: boolean; limit?: number }) => {
+      const params = new URLSearchParams();
+      if (filters?.source && filters.source !== 'ALL') params.set('source', filters.source);
+      if (filters?.unreadOnly) params.set('unreadOnly', 'true');
+      if (filters?.limit) params.set('limit', String(filters.limit));
+      const qs = params.toString();
+      return authorizedRequest<{ notifications: NotificationItem[]; unreadCount: number }>(
+        `/api/notifications${qs ? `?${qs}` : ''}`,
+        'GET'
+      ).then((res) => {
+        if (res.ok && res.data && typeof res.data.unreadCount === 'number') {
+          setState((prev) =>
+            prev ? { ...prev, unreadNotificationCount: res.data!.unreadCount } : prev
+          );
+        }
+        return res;
+      });
+    },
+    [authorizedRequest]
+  );
+
+  const markNotificationRead = useCallback(
+    (id: string) =>
+      authorizedRequest<{ ok: boolean; unreadCount: number }>(
+        `/api/notifications/${encodeURIComponent(id)}/read`,
+        'POST'
+      ).then((res) => {
+        if (res.ok && res.data && typeof res.data.unreadCount === 'number') {
+          setState((prev) =>
+            prev ? { ...prev, unreadNotificationCount: res.data!.unreadCount } : prev
+          );
+        }
+        return res;
+      }),
+    [authorizedRequest]
+  );
+
+  const markAllNotificationsRead = useCallback(
+    () =>
+      authorizedRequest<{ ok: boolean; unreadCount: number }>(
+        '/api/notifications/read-all',
+        'POST'
+      ).then((res) => {
+        if (res.ok && res.data && typeof res.data.unreadCount === 'number') {
+          setState((prev) =>
+            prev ? { ...prev, unreadNotificationCount: res.data!.unreadCount } : prev
+          );
+        }
+        return res;
+      }),
+    [authorizedRequest]
+  );
+
+  const clearNotifications = useCallback(
+    () =>
+      authorizedRequest<{ ok: boolean; unreadCount: number }>(
+        '/api/notifications',
+        'DELETE'
+      ).then((res) => {
+        if (res.ok) {
+          setState((prev) =>
+            prev ? { ...prev, unreadNotificationCount: 0 } : prev
+          );
+        }
+        return res;
+      }),
+    [authorizedRequest]
+  );
+
+  const fetchFilteredTrades = useCallback(
+    (query: TradesQueryParams) => {
+      const params = new URLSearchParams();
+      if (query.accountId) params.set('accountId', query.accountId);
+      if (query.symbol && query.symbol !== 'ALL') params.set('symbol', query.symbol);
+      if (query.side && query.side !== 'ALL') params.set('side', query.side);
+      if (query.exitReason && query.exitReason !== 'ALL') params.set('exitReason', query.exitReason);
+      if (query.startTs !== undefined) params.set('startTs', String(query.startTs));
+      if (query.endTs !== undefined) params.set('endTs', String(query.endTs));
+      if (query.tag && query.tag !== 'ALL') params.set('tag', query.tag);
+      if (query.reviewed && query.reviewed !== 'all') {
+        params.set('reviewed', query.reviewed.toUpperCase());
+      }
+      if (query.search && query.search.trim()) params.set('search', query.search.trim());
+      if (query.includeUta !== undefined) params.set('includeUta', String(query.includeUta));
+      if (query.limit !== undefined) params.set('limit', String(query.limit));
+      const qs = params.toString();
+      return authorizedRequest<FilteredTradesResponse>(
+        `/api/trades${qs ? `?${qs}` : ''}`,
+        'GET'
+      );
+    },
+    [authorizedRequest]
+  );
+
+  const saveTradeJournal = useCallback(
+    (tradeId: string, input: UpdateTradeJournalInput) =>
+      authorizedRequest<{ ok?: boolean; journal: TradeJournal }>(
+        withScopeQuery(`/api/trades/${encodeURIComponent(tradeId)}/journal`),
+        'PUT',
+        input as unknown as Record<string, unknown>
+      ).then((res) => {
+        if (res.ok && res.data?.journal) {
+          const savedJournal = res.data.journal;
+          const targetSource = input.tradeSource ?? 'ACCOUNT';
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  recentTrades: prev.recentTrades.map((t) =>
+                    t.id === tradeId && (t.tradeSource ?? 'ACCOUNT') === targetSource
+                      ? { ...t, journal: savedJournal }
+                      : t
+                  ),
+                }
+              : prev
+          );
+        }
+        return res;
+      }),
     [authorizedRequest, withScopeQuery]
   );
 
@@ -615,7 +905,7 @@ export function useTradingSocket() {
       options?: { executeInitialSpotRebalance?: boolean }
     ) =>
       authorizedRequest<{ notices?: string[]; provisioning?: AccountProvisionResult }>(
-        `/api/strategies/${encodeURIComponent(id)}/activate`,
+        withScopeQuery(`/api/strategies/${encodeURIComponent(id)}/activate`, targetAccountId),
         'POST',
         {
           ...(targetAccountId ? { accountId: targetAccountId } : {}),
@@ -624,17 +914,17 @@ export function useTradingSocket() {
             : {}),
         }
       ),
-    [authorizedRequest]
+    [authorizedRequest, withScopeQuery]
   );
 
   const deactivateStrategySpec = useCallback(
     (id: string, targetAccountId?: string) =>
       authorizedRequest(
-        `/api/strategies/${encodeURIComponent(id)}/deactivate`,
+        withScopeQuery(`/api/strategies/${encodeURIComponent(id)}/deactivate`, targetAccountId),
         'POST',
         targetAccountId ? { accountId: targetAccountId } : {}
       ),
-    [authorizedRequest]
+    [authorizedRequest, withScopeQuery]
   );
 
   const deleteStrategySpec = useCallback(
@@ -654,6 +944,10 @@ export function useTradingSocket() {
     wsConnected,
     alertBanner,
     latestStrategyAction,
+    latestNotification,
+    liveUtaState,
+    latestUtaAction,
+    utaActionSeq,
     dismissAlertBanner: () => setAlertBanner(null),
     retry: () => fetchState(),
     submitAuth,
@@ -663,6 +957,7 @@ export function useTradingSocket() {
     switchMode,
     triggerRebalance,
     triggerSync,
+    selectMarketFeed,
     triggerStrategyScanSnapshot,
     resetDrawdownBreaker,
     resumeBot,
@@ -677,6 +972,17 @@ export function useTradingSocket() {
     cancelOrder,
     triggerKillSwitch,
     runAgentReview,
+    fetchAiDeskSchedule,
+    updateAiDeskSchedule,
+    dispatchAiDeskBriefing,
+    fetchNotificationSettings,
+    updateNotificationSettings,
+    fetchNotifications,
+    markNotificationRead,
+    markAllNotificationsRead,
+    clearNotifications,
+    fetchFilteredTrades,
+    saveTradeJournal,
     approveAgentProposal,
     rejectAgentProposal,
     createAccount,

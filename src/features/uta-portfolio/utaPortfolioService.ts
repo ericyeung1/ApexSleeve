@@ -10,11 +10,13 @@ import {
   type BindUtaSubaccountInput,
   type UpdateUtaConfigPatch,
   type UtaActionHistoryResponse,
+  type UtaActionRecord,
   type UtaFlattenResult,
   type UtaLabRunDetail,
   type UtaLabRunRequest,
   type UtaLabRunSummary,
   type UtaMarginMode,
+  type UtaPortfolioMode,
   type UtaPortfolioPosition,
   type UtaPortfolioSpec,
   type UtaPortfolioStateResponse,
@@ -29,7 +31,11 @@ import {
   encryptCredentials,
   maskApiKey,
 } from '../accounts/credentialCrypto';
-import { AlertService } from '../alerts/alertService';
+import {
+  AlertService,
+  type AlertNotificationHookPayload,
+  type ResolvedTelegramChannel,
+} from '../alerts/alertService';
 import {
   BybitV5Client,
   isTradFiOrNonCryptoSymbol,
@@ -200,6 +206,7 @@ const activeUtaPortfolioServices = new Set<UtaPortfolioService>();
  * accountId is currently bound as the UTA portfolio's dedicatedSubaccountId or linkedApexAccountId.
  */
 export function isAccountBoundToUta(accountId: string): boolean {
+  if (typeof accountId !== 'string') return false;
   const normalized = accountId.trim().toLowerCase();
   if (!normalized) return false;
   for (const svc of activeUtaPortfolioServices) {
@@ -229,6 +236,11 @@ export interface UtaPortfolioServiceOptions {
     mode?: UtaBybitClientMode;
   }) => UtaLiveBybitClient;
   schedulerIntervalMs?: number;
+  getDiscordWebhookUrl?: () => string;
+  resolveTelegram?: () => ResolvedTelegramChannel;
+  onNotification?: (payload: AlertNotificationHookPayload) => void;
+  onStateChanged?: (state: UtaPortfolioStateResponse) => void;
+  onActionRecorded?: (action: UtaActionRecord) => void;
 }
 
 export interface UtaLiveCycleResult {
@@ -430,6 +442,8 @@ export class UtaPortfolioService {
   private lastPremAutoRefresh4hOpenMs: number | null = null;
   private readonly liveWarmupWarned4hOpen = new Map<string, number>();
   private liveTradFiSymbols: { fetchedAtMs: number; symbols: Set<string> } | null = null;
+  private onStateChangedHook?: (state: UtaPortfolioStateResponse) => void;
+  private latestMmrPct: number | null = null;
 
   constructor(
     db: Database.Database,
@@ -457,6 +471,10 @@ export class UtaPortfolioService {
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.premData = new PremDataService(this.repo, publicBybitClient, this.fetchImpl);
     this.schedulerIntervalMs = options?.schedulerIntervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
+    this.onStateChangedHook = options?.onStateChanged;
+    if (options?.onActionRecorded) {
+      this.repo.setActionListener(options.onActionRecorded);
+    }
 
     // Fail-closed encryption key derivation: NEVER use a hardcoded fallback secret.
     const keyMaterial =
@@ -464,12 +482,13 @@ export class UtaPortfolioService {
     this.encryptionKey = keyMaterial ? deriveEncryptionKey(keyMaterial) : null;
 
     this.alertService = new AlertService(
-      () => env.DISCORD_WEBHOOK_URL ?? '',
-      env.TELEGRAM_BOT_TOKEN ?? '',
+      options?.getDiscordWebhookUrl ?? (() => env.DISCORD_WEBHOOK_URL ?? ''),
+      options?.resolveTelegram ?? (env.TELEGRAM_BOT_TOKEN ?? ''),
       env.TELEGRAM_CHAT_ID ?? '',
       (level, component, message) => {
         this.repo.appendLog(level, `UTA:${component}`, message);
-      }
+      },
+      options?.onNotification
     );
 
     this.liveClientFactory =
@@ -495,6 +514,18 @@ export class UtaPortfolioService {
     // Startup safety: resume LIVE scheduler only when all credential, key, and protection checks pass;
     // otherwise fail-safe reset enabled: false with a RISK log.
     const stored = this.repo.getOrCreateConfig();
+    const linkedStartupId = stored.spec.subaccount.linkedApexAccountId?.trim();
+    if (linkedStartupId && this.accountManager.hasAccount(linkedStartupId)) {
+      const linkedRt = this.accountManager.getRuntime(linkedStartupId);
+      if (!linkedRt.portfolioService.getConfig().botPaused) {
+        linkedRt.portfolioService.setPaused(true);
+        this.repo.appendLog(
+          'WARN',
+          'StartupSafety',
+          `Auto-paused preset bot on linked account "${linkedStartupId}" at startup to keep UTA portfolio isolated.`
+        );
+      }
+    }
     if (stored.spec.enabled && isRemoteBybitMode(stored.spec.mode)) {
       const hasStoredReady = Boolean(stored.credentialsEnc && this.encryptionKey);
       const hasLinkedReady = this.hasLinkedAccountCredentials(stored.spec);
@@ -774,6 +805,150 @@ export class UtaPortfolioService {
       void this.alertService.sendAlert('RISK', 'UTA Scheduler Tick Error', msg);
     } finally {
       this.isSchedulerTickRunning = false;
+      this.emitStateChanged();
+    }
+  }
+
+  public setBroadcastHooks(hooks: {
+    onStateChanged?: (state: UtaPortfolioStateResponse) => void;
+    onActionRecorded?: (action: UtaActionRecord) => void;
+    onNotification?: (payload: AlertNotificationHookPayload) => void;
+  }): void {
+    if (hooks.onStateChanged) {
+      this.onStateChangedHook = hooks.onStateChanged;
+    }
+    if (hooks.onActionRecorded) {
+      this.repo.setActionListener(hooks.onActionRecorded);
+    }
+    if (hooks.onNotification) {
+      this.alertService.setNotificationHook(hooks.onNotification);
+    }
+  }
+
+  private emitStateChanged(): void {
+    if (!this.onStateChangedHook) return;
+    try {
+      this.onStateChangedHook(this.getState());
+    } catch {
+      // Non-fatal WS broadcast guard
+    }
+  }
+
+  public getLatestMmrPct(): number | null {
+    return this.latestMmrPct;
+  }
+
+  public listClosedTrades(filters?: {
+    symbol?: string;
+    side?: 'LONG' | 'SHORT';
+    exitReason?: import('../../../shared/schemas/trading').ExitReason;
+    startTs?: number;
+    endTs?: number;
+    limit?: number;
+  }): import('../../../shared/schemas/trading').TradeRecord[] {
+    return this.repo.listTrades(filters);
+  }
+
+  public getTelemetrySummary(): {
+    mode: UtaPortfolioMode;
+    enabled: boolean;
+    grossTargetLeverage: number;
+    paperEquityUsdt: number;
+    paperSpotBtcQty: number;
+    latestMmrPct: number | null;
+    openPositions: Array<{
+      sleeveId: UtaSleeveId;
+      symbol: string;
+      side: 'LONG' | 'SHORT';
+      notionalUsdt: number;
+      unrealizedPnlUsdt: number;
+      effectiveLeverage: number;
+    }>;
+    sleeves: Array<{
+      sleeveId: UtaSleeveId;
+      code: string;
+      enabled: boolean;
+      weight: number;
+      marginMode: string;
+    }>;
+    recentActions: Array<{
+      timestamp: number;
+      sleeveId: string;
+      category: string;
+      outcome: string;
+      symbol: string | null;
+      summary: string;
+    }>;
+  } {
+    const state = this.getState();
+    const actions = this.repo.listActions({ limit: 15 }).actions;
+    return {
+      mode: state.spec.mode,
+      enabled: state.spec.enabled,
+      grossTargetLeverage: state.computedGrossTarget,
+      paperEquityUsdt: state.runtime.paperEquityUsdt,
+      paperSpotBtcQty: state.runtime.paperSpotBtcQty,
+      latestMmrPct: this.latestMmrPct,
+      openPositions: state.positions.map((p) => ({
+        sleeveId: p.sleeveId,
+        symbol: p.symbol,
+        side: p.side,
+        notionalUsdt: p.notionalUsdt,
+        unrealizedPnlUsdt: p.unrealizedPnlUsdt,
+        effectiveLeverage: p.effectiveLeverage,
+      })),
+      sleeves: (Object.keys(state.spec.sleeves) as UtaSleeveId[]).map((id) => ({
+        sleeveId: id,
+        code: state.spec.sleeves[id].code,
+        enabled: state.spec.sleeves[id].enabled,
+        weight: state.spec.sleeves[id].weight,
+        marginMode: state.spec.sleeves[id].marginMode,
+      })),
+      recentActions: actions.map((a) => ({
+        timestamp: a.timestamp,
+        sleeveId: a.sleeveId,
+        category: a.category,
+        outcome: a.outcome,
+        symbol: a.symbol,
+        summary: a.summary,
+      })),
+    };
+  }
+
+  public async triggerManualRemoteCycle(): Promise<{
+    result: UtaLiveCycleResult;
+    state: UtaPortfolioStateResponse;
+  }> {
+    if (this.isSchedulerTickRunning) {
+      throw new Error('A UTA execution cycle is already running; try again shortly.');
+    }
+    this.isSchedulerTickRunning = true;
+    const tickStartedAt = Date.now();
+    try {
+      const result = await this.runLiveExecutionCycle();
+      this.lastTickAt = tickStartedAt;
+      if (result.errors.length > 0) {
+        this.lastTickStatus = 'ERROR';
+        this.lastTickError = result.errors[0] ?? 'Unknown live execution error';
+        this.consecutiveTickErrors += 1;
+      } else {
+        this.lastSuccessTickAt = Date.now();
+        this.lastTickStatus = 'OK';
+        this.lastTickError = null;
+        this.consecutiveTickErrors = 0;
+      }
+      const nextState = this.getState();
+      this.emitStateChanged();
+      return { result, state: nextState };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastTickAt = tickStartedAt;
+      this.lastTickStatus = 'ERROR';
+      this.lastTickError = msg;
+      this.consecutiveTickErrors += 1;
+      throw err;
+    } finally {
+      this.isSchedulerTickRunning = false;
     }
   }
 
@@ -921,6 +1096,7 @@ export class UtaPortfolioService {
       'Subaccount',
       `Bound dedicated Bybit subaccount "${input.subaccountLabel}" (${input.dedicatedSubaccountId}).`
     );
+    this.emitStateChanged();
     return this.getState();
   }
 
@@ -954,6 +1130,7 @@ export class UtaPortfolioService {
         ? `Unbound dedicated subaccount and reverted mode from ${stored.spec.mode} to PAPER.`
         : 'Unbound dedicated subaccount.'
     );
+    this.emitStateChanged();
     return this.getState();
   }
 
@@ -1066,7 +1243,9 @@ export class UtaPortfolioService {
       );
     }
 
-    return this.getState();
+    const nextState = this.getState();
+    this.emitStateChanged();
+    return nextState;
   }
 
   public async refreshPrem4hData(symbols?: string[]): Promise<{
@@ -1266,9 +1445,9 @@ export class UtaPortfolioService {
         delete snapshot.bars4hBySymbol[tradFiSym];
         delete snapshot.bars1dBySymbol[tradFiSym];
         delete snapshot.prem4hBySymbol[tradFiSym];
-        delete snapshot.funding24hBySymbol[tradFiSym];
-        delete snapshot.spreadBpsBySymbol[tradFiSym];
-        delete snapshot.instrumentsBySymbol[tradFiSym];
+        if (snapshot.funding24hBySymbol) delete snapshot.funding24hBySymbol[tradFiSym];
+        if (snapshot.spreadBpsBySymbol) delete snapshot.spreadBpsBySymbol[tradFiSym];
+        if (snapshot.instrumentsBySymbol) delete snapshot.instrumentsBySymbol[tradFiSym];
       }
     }
     const { current4hOpenMs, needs4hBackfill, current1dOpenMs, needs1dBackfill } = gateOpts;
@@ -1861,8 +2040,27 @@ export class UtaPortfolioService {
           ? Math.max(-pos.marginUsdt, rawPnl)
           : rawPnl;
       const exitNotional = Math.abs(pos.qty * exitPrice);
-      usdtCash += grossPnl - exitNotional * PAPER_TRADE_FEE_RATE;
+      const exitFee = exitNotional * PAPER_TRADE_FEE_RATE;
+      const netPnl = grossPnl - exitFee;
+      usdtCash += netPnl;
       positions.splice(idx, 1);
+      this.repo.recordTrade({
+        mode: spec.mode,
+        sleeveId: pos.sleeveId,
+        symbol: pos.symbol,
+        side: pos.side,
+        qty: pos.qty,
+        entryPrice: pos.entryPrice,
+        exitPrice,
+        stopLoss: pos.stopLoss,
+        takeProfit: pos.takeProfit,
+        grossPnl,
+        fees: exitFee,
+        netPnl,
+        exitReason: reason,
+        openedAt: pos.openedAt,
+        closedAt: now,
+      });
       this.repo.appendLog(
         'INFO',
         'PaperExit',
@@ -2596,6 +2794,9 @@ export class UtaPortfolioService {
       return { ran4h: false, ran1d: false, reconciledCount: 0, ordersPlaced: 0, errors: [msg] };
     }
     const totalEquity = Math.max(1, wallet.totalEquityUsdt);
+    if (typeof wallet.accountMmRatePct === 'number' && Number.isFinite(wallet.accountMmRatePct)) {
+      this.latestMmrPct = wallet.accountMmRatePct;
+    }
     let effectiveSpotBtcQty = Math.max(0, wallet.btcSpotQty ?? 0);
     const initialSpotBtcValueUsdt = Math.max(0, wallet.btcSpotValueUsdt ?? 0);
     const exchangeBySymbol = new Map<string, BybitPositionSnapshot>();
@@ -2624,10 +2825,63 @@ export class UtaPortfolioService {
       const sym = pos.symbol.toUpperCase();
       const livePos = exchangeBySymbol.get(sym);
       if (!livePos || livePos.size <= 0 || livePos.side === 'None') {
+        const snapshotPx = this.getSnapshotPrice(snapshot, sym);
+        const estExitPx = snapshotPx > 0 ? snapshotPx : pos.markPrice || pos.entryPrice;
+        let inferredReason = 'EXCHANGE_CLOSED';
+        let tradeExitPx = estExitPx;
+        if (
+          pos.stopLoss !== null &&
+          ((pos.side === 'LONG' && estExitPx <= pos.stopLoss * 1.005) ||
+            (pos.side === 'SHORT' && estExitPx >= pos.stopLoss * 0.995))
+        ) {
+          inferredReason = 'EXCHANGE_SL_HIT';
+          tradeExitPx = pos.stopLoss;
+        } else if (
+          pos.takeProfit !== null &&
+          ((pos.side === 'LONG' && estExitPx >= pos.takeProfit * 0.995) ||
+            (pos.side === 'SHORT' && estExitPx <= pos.takeProfit * 1.005))
+        ) {
+          inferredReason = 'EXCHANGE_TP_HIT';
+          tradeExitPx = pos.takeProfit;
+        }
+        const grossPnl =
+          pos.side === 'LONG'
+            ? (tradeExitPx - pos.entryPrice) * pos.qty
+            : (pos.entryPrice - tradeExitPx) * pos.qty;
+        const estFee = Math.abs(pos.qty * tradeExitPx) * PAPER_TRADE_FEE_RATE;
+        this.repo.recordTrade({
+          mode: spec.mode,
+          sleeveId: pos.sleeveId,
+          symbol: pos.symbol,
+          side: pos.side,
+          qty: pos.qty,
+          entryPrice: pos.entryPrice,
+          exitPrice: tradeExitPx,
+          stopLoss: pos.stopLoss,
+          takeProfit: pos.takeProfit,
+          grossPnl: Number(grossPnl.toFixed(2)),
+          fees: Number(estFee.toFixed(4)),
+          netPnl: Number((grossPnl - estFee).toFixed(2)),
+          exitReason: inferredReason,
+          openedAt: pos.openedAt,
+          closedAt: now,
+        });
+        this.repo.recordAction({
+          timestamp: now,
+          mode: spec.mode,
+          sleeveId: pos.sleeveId,
+          category: 'EXIT',
+          actionType: inferredReason,
+          outcome: 'EXECUTED',
+          symbol: pos.symbol,
+          side: pos.side,
+          summary: `${pos.sleeveId} ${pos.side} ${pos.symbol} closed on Bybit (${inferredReason} @ ${tradeExitPx.toPrecision(6)})`,
+          details: { qty: pos.qty, entryPrice: pos.entryPrice, exitPrice: tradeExitPx, netPnl: Number((grossPnl - estFee).toFixed(2)) },
+        });
         this.repo.appendLog(
           'INFO',
           'LiveReconcile',
-          `Removed closed exchange position ${pos.sleeveId} ${pos.symbol} (filled on Bybit).`
+          `Removed closed exchange position ${pos.sleeveId} ${pos.symbol} (${inferredReason} @ ${tradeExitPx.toPrecision(6)}).`
         );
         positions.splice(i, 1);
         reconciledCount += 1;
@@ -2680,6 +2934,29 @@ export class UtaPortfolioService {
           orderLinkId: `uta-exit-${pos.sleeveId.toLowerCase()}-${createUtaRunNonce()}`,
         });
         ordersPlaced += 1;
+        const exitPrice = pos.markPrice || pos.entryPrice;
+        const grossPnl =
+          pos.side === 'LONG'
+            ? (exitPrice - pos.entryPrice) * closeQty
+            : (pos.entryPrice - exitPrice) * closeQty;
+        const estFee = Math.abs(closeQty * exitPrice) * PAPER_TRADE_FEE_RATE;
+        this.repo.recordTrade({
+          mode: spec.mode,
+          sleeveId: pos.sleeveId,
+          symbol: pos.symbol,
+          side: pos.side,
+          qty: closeQty,
+          entryPrice: pos.entryPrice,
+          exitPrice,
+          stopLoss: pos.stopLoss,
+          takeProfit: pos.takeProfit,
+          grossPnl,
+          fees: estFee,
+          netPnl: grossPnl - estFee,
+          exitReason: reason,
+          openedAt: pos.openedAt,
+          closedAt: now,
+        });
         positions.splice(idx, 1);
         this.repo.appendLog(
           'INFO',
@@ -2961,6 +3238,7 @@ export class UtaPortfolioService {
               orderType: 'Market',
               qty: sizing.qty,
               stopLoss: sizing.stopLoss,
+              tpslMode: 'Partial',
               slTriggerBy: 'MarkPrice',
               orderLinkId: `uta-${sleeveId.toLowerCase()}-${createUtaRunNonce()}`,
             });
@@ -3050,14 +3328,20 @@ export class UtaPortfolioService {
         if (spec.sleeves.SPOT_BTC.enabled) {
           const deltaUsdt = totalEquity * spec.sleeves.SPOT_BTC.weight - currentSpotVal;
           if (Math.abs(deltaUsdt) >= 25) {
+            const clampedBuyUsdt =
+              deltaUsdt > 0
+                ? wallet.availableBalanceUsdt > 0
+                  ? Math.min(deltaUsdt, wallet.availableBalanceUsdt * 0.985)
+                  : deltaUsdt
+                : 0;
             const sellQty = deltaUsdt < 0 ? Math.min(spotQtyHeld, Math.abs(deltaUsdt) / btcPx) : 0;
-            if (deltaUsdt > 0 || sellQty > 0) {
+            if ((deltaUsdt > 0 && clampedBuyUsdt >= 25) || sellQty > 0) {
               try {
                 await client.setCollateralSwitch('BTC', true);
                 await client.placeSpotMarketOrder({
                   symbol: 'BTCUSDT',
                   side: deltaUsdt > 0 ? 'Buy' : 'Sell',
-                  qty: deltaUsdt > 0 ? deltaUsdt : sellQty,
+                  qty: deltaUsdt > 0 ? clampedBuyUsdt : sellQty,
                   marketUnit: deltaUsdt > 0 ? 'quoteCoin' : 'baseCoin',
                   qtyPrecisionStep: deltaUsdt > 0 ? 0.01 : 0.000001,
                   orderLinkId: `uta-spotbtc-${createUtaRunNonce()}`,
@@ -3065,8 +3349,21 @@ export class UtaPortfolioService {
                 ordersPlaced += 1;
                 effectiveSpotBtcQty = Math.max(
                   0,
-                  deltaUsdt > 0 ? spotQtyHeld + deltaUsdt / btcPx : spotQtyHeld - sellQty
+                  deltaUsdt > 0 ? spotQtyHeld + clampedBuyUsdt / btcPx : spotQtyHeld - sellQty
                 );
+                this.repo.recordAction({
+                  timestamp: now,
+                  mode: spec.mode,
+                  sleeveId: 'SPOT_BTC',
+                  timeframe: '1D',
+                  category: 'REBALANCE',
+                  actionType: deltaUsdt > 0 ? 'SPOT_BTC_BUY' : 'SPOT_BTC_SELL',
+                  outcome: 'EXECUTED',
+                  symbol: 'BTCUSDT',
+                  side: deltaUsdt > 0 ? 'LONG' : 'SHORT',
+                  summary: `SPOT_BTC ${deltaUsdt > 0 ? 'bought' : 'sold'} $${(deltaUsdt > 0 ? clampedBuyUsdt : sellQty * btcPx).toFixed(0)} toward ${(spec.sleeves.SPOT_BTC.weight * 100).toFixed(0)}% weight`,
+                  details: { deltaUsdt: Number(deltaUsdt.toFixed(2)), executedUsdt: Number((deltaUsdt > 0 ? clampedBuyUsdt : sellQty * btcPx).toFixed(2)), btcPx },
+                });
               } catch (err) {
                 await recordOrderFailure('SPOT_BTC rebalance', err);
               }
@@ -3084,6 +3381,19 @@ export class UtaPortfolioService {
             });
             ordersPlaced += 1;
             effectiveSpotBtcQty = 0;
+            this.repo.recordAction({
+              timestamp: now,
+              mode: spec.mode,
+              sleeveId: 'SPOT_BTC',
+              timeframe: '1D',
+              category: 'REBALANCE',
+              actionType: 'SPOT_BTC_UNWIND',
+              outcome: 'EXECUTED',
+              symbol: 'BTCUSDT',
+              side: 'SHORT',
+              summary: `SPOT_BTC disabled — unwound ${spotQtyHeld.toFixed(6)} BTC spot collateral`,
+              details: { spotQtyHeld, btcPx },
+            });
           } catch (err) {
             await recordOrderFailure('SPOT_BTC disable unwind', err);
           }
@@ -3536,6 +3846,7 @@ export class UtaPortfolioService {
       errors.length > 0 ? 'UTA Emergency Flatten Partial Failure' : 'UTA Emergency Flatten Complete',
       errors.length > 0 ? `${summary} | ${errors.join('; ')}` : summary
     );
+    this.emitStateChanged();
 
     return {
       ok: errors.length === 0,

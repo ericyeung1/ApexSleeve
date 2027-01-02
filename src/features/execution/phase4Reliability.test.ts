@@ -774,3 +774,431 @@ test('Cleanup: Post-Only fallback requires exact orderLinkId match and handlePri
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// 7. Active Strategy Safety Audit Regressions
+// ---------------------------------------------------------------------------
+
+test('PortfolioService.setPaused(false), updateConfig({ botPaused: false }), and resetDrawdownBreaker do not crash and enforce UTA binding', async () => {
+  const db = openDatabase(':memory:');
+  let acctMgr: AccountManager | null = null;
+  let uta: UtaPortfolioService | null = null;
+  let exec: ExecutionService | null = null;
+  let svc: PortfolioService | null = null;
+  try {
+    const portfolioRepo = new PortfolioRepository(db, 'acct-audit-resume', 'Audit Resume Desk');
+    const execRepo = new ExecutionRepository(db, 'acct-audit-resume', 'Audit Resume Desk');
+    const mdStub = makeMarketDataStub(3000);
+    svc = new PortfolioService(portfolioRepo, execRepo, mdStub as never, {
+      accountId: 'acct-audit-resume',
+      accountName: 'Audit Resume Desk',
+      mode: 'PAPER',
+      initialPaperEquity: 10000,
+      discordWebhookUrl: '',
+      telegramEnabled: false,
+      hasBybitCredentials: false,
+    });
+    exec = new ExecutionService(
+      execRepo,
+      mdStub as never,
+      { hasCredentials: () => false } as never,
+      new AlertService(() => '', '', '', () => {}),
+      () => svc!.getConfig(),
+      () => svc!.getTotalEquity(),
+      () => {}
+    );
+    svc.attachExecutionService(exec, { onStateChanged: () => {}, onLogAppended: () => {} });
+
+    // Unbound account can resume via setPaused, updateConfig, and resetDrawdownBreaker without crashing
+    assert.equal(svc.getConfig().botPaused, true);
+    const resumed = svc.setPaused(false);
+    assert.equal(resumed.botPaused, false);
+    const pausedAgain = svc.updateConfig({ botPaused: true });
+    assert.equal(pausedAgain.botPaused, true);
+    const resumedViaConfig = svc.updateConfig({ botPaused: false });
+    assert.equal(resumedViaConfig.botPaused, false);
+    const resetCfg = svc.resetDrawdownBreaker();
+    assert.equal(resetCfg.dailyDrawdownTripped, false);
+    assert.equal(resetCfg.botPaused, false);
+
+    // When bound to UTA portfolio, resume throws and resetDrawdownBreaker keeps botPaused=true
+    const env = {
+      PORT: 3000,
+      TRADING_MODE: 'PAPER',
+      INITIAL_PAPER_EQUITY: 10000,
+      DB_PATH: ':memory:',
+      BYBIT_API_KEY: '',
+      BYBIT_API_SECRET: '',
+      BYBIT_RECV_WINDOW: 5000,
+      APP_AUTH_SECRET: 'audit-test-secret-key-0123456789',
+      ACCOUNT_ENCRYPTION_KEY: 'audit-test-enc-key-0123456789',
+      DISCORD_WEBHOOK_URL: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+    } as unknown as AppEnv;
+    acctMgr = new AccountManager(db, mdStub as never, env);
+    await acctMgr.initializeAll();
+    uta = new UtaPortfolioService(
+      db,
+      acctMgr,
+      mdStub as never,
+      { getPublicRestBaseUrl: () => 'https://api.bybit.com' } as never,
+      env
+    );
+    uta.bindDedicatedSubaccount({
+      dedicatedSubaccountId: 'acct-audit-resume',
+      subaccountLabel: 'Isolated Audit Sub',
+      bybitUid: '99887766',
+      linkedApexAccountId: null,
+      recvWindow: 5000,
+    });
+
+    assert.throws(() => svc!.setPaused(false), /bound to the isolated UTA 7-Engine Portfolio/i);
+    assert.throws(
+      () => svc!.updateConfig({ botPaused: false }),
+      /bound to the isolated UTA 7-Engine Portfolio/i
+    );
+    const afterReset = svc.resetDrawdownBreaker();
+    assert.equal(afterReset.botPaused, true);
+  } finally {
+    uta?.shutdown();
+    acctMgr?.shutdown();
+    exec?.shutdown();
+    svc?.shutdown();
+    db.close();
+  }
+});
+
+test('Paused bot skips scheduled Spot BTC collateral rebalance on confirmed benchmark candle close', async () => {
+  const db = openDatabase(':memory:');
+  let svc: PortfolioService | null = null;
+  try {
+    const portfolioRepo = new PortfolioRepository(db, 'acct-spot-pause', 'Spot Pause Desk');
+    const execRepo = new ExecutionRepository(db, 'acct-spot-pause', 'Spot Pause Desk');
+    const mdStub = makeMarketDataStub(90000);
+    svc = new PortfolioService(portfolioRepo, execRepo, mdStub as never, {
+      accountId: 'acct-spot-pause',
+      accountName: 'Spot Pause Desk',
+      mode: 'PAPER',
+      initialPaperEquity: 10000,
+      discordWebhookUrl: '',
+      telegramEnabled: false,
+      hasBybitCredentials: false,
+    });
+
+    let rebalanceCalls = 0;
+    const execStub = {
+      initPaperSpotCollateral: () => {},
+      clearPaperSpotCollateral: () => {},
+      syncPaperSpotOverlayConfig: () => {},
+      getPersistedLastSpotRebalanceAt: () => 0,
+      recordSpotRebalanceTimestamp: () => {},
+      getPaperSpotOverlayState: () => null,
+      getWalletSnapshot: () => null,
+      rebalanceSpotCollateral: async () => {
+        rebalanceCalls += 1;
+        return { action: 'BUY', reason: 'mock' };
+      },
+      shutdown: () => {},
+    };
+    svc.attachExecutionService(execStub as never, {
+      onStateChanged: () => {},
+      onLogAppended: () => {},
+    });
+
+    // Use a FIXED strategy with spotCollateralOverlay enabled and benchmark BTCUSDT (not in sleeves)
+    const spec = buildIdlsV2FullNeutralQuarterlyExampleSpec();
+    const fixedSpec = {
+      ...spec,
+      id: 'fixed-spot-overlay-test',
+      universe: {
+        ...spec.universe,
+        symbolMode: 'FIXED' as const,
+        symbols: ['ETHUSDT'],
+        benchmarkSymbol: 'BTCUSDT',
+        timeframe: '1D' as const,
+      },
+      spotCollateralOverlay: {
+        ...spec.spotCollateralOverlay!,
+        enabled: true,
+        symbol: 'BTCUSDT' as const,
+        targetWeight: 0.75,
+        rebalanceFreq: 'MONTHLY' as const,
+        btcHaircutPct: 5,
+      },
+    };
+    svc.activateCustomStrategy(fixedSpec);
+    svc.setPaused(true);
+
+    // Confirmed BTCUSDT 1D candle well after activation -> must NOT rebalance while paused
+    await svc.onConfirmedClosedCandle({
+      symbol: 'BTCUSDT',
+      timeframe: '1D',
+      openTime: Date.UTC(2027, 0, 10, 0, 0, 0),
+      closeTime: Date.UTC(2027, 0, 11, 0, 0, 0),
+      open: 90000,
+      high: 91000,
+      low: 89000,
+      close: 90500,
+      volume: 1000,
+      confirmed: true,
+    });
+    assert.equal(rebalanceCalls, 0, 'Paused bot must never trigger Spot BTC collateral rebalance');
+  } finally {
+    svc?.shutdown();
+    db.close();
+  }
+});
+
+test('Drawdown bypass warning/action is emitted at most once per UTC day across repeated price ticks', () => {
+  const db = openDatabase(':memory:');
+  let exec: ExecutionService | null = null;
+  let svc: PortfolioService | null = null;
+  try {
+    const portfolioRepo = new PortfolioRepository(db, 'acct-dd-throttle', 'DD Throttle Desk');
+    const execRepo = new ExecutionRepository(db, 'acct-dd-throttle', 'DD Throttle Desk');
+    const mdStub = makeMarketDataStub(3000);
+    svc = new PortfolioService(portfolioRepo, execRepo, mdStub as never, {
+      accountId: 'acct-dd-throttle',
+      accountName: 'DD Throttle Desk',
+      mode: 'PAPER',
+      initialPaperEquity: 10000,
+      discordWebhookUrl: '',
+      telegramEnabled: false,
+      hasBybitCredentials: false,
+    });
+    exec = new ExecutionService(
+      execRepo,
+      mdStub as never,
+      { hasCredentials: () => false } as never,
+      new AlertService(() => '', '', '', () => {}),
+      () => svc!.getConfig(),
+      () => svc!.getTotalEquity(),
+      () => {}
+    );
+    svc.attachExecutionService(exec, { onStateChanged: () => {}, onLogAppended: () => {} });
+
+    // Seed sleeve with large loss so drawdown > 10%, disable auto-flatten, unpause bot
+    execRepo.replaceSleeves([makeSleeve({ allocatedEquity: 8000, realizedPnl: -2000 })]);
+    svc.updateConfig({
+      botPaused: false,
+      maxDailyDrawdownPct: 10,
+      disableDrawdownAutoFlatten: true,
+    });
+
+    // Simulate 5 consecutive price ticks hitting drawdown threshold
+    for (let i = 0; i < 5; i += 1) {
+      svc.checkAndUpdateDrawdownBreaker();
+    }
+
+    const actions = portfolioRepo
+      .getStrategyActions({ category: 'RISK', limit: 20 })
+      .actions.filter((a) => a.actionType === 'DRAWDOWN_THRESHOLD_BYPASSED');
+    assert.equal(
+      actions.length,
+      1,
+      `Expected DRAWDOWN_THRESHOLD_BYPASSED to be logged once per UTC day, got ${actions.length}`
+    );
+  } finally {
+    exec?.shutdown();
+    svc?.shutdown();
+    db.close();
+  }
+});
+
+test('Non-PAPER mode blocks switching preset/strategy or deactivating when live positions are open, while refreshing same strategy preserves them', () => {
+  const db = openDatabase(':memory:');
+  let exec: ExecutionService | null = null;
+  let svc: PortfolioService | null = null;
+  try {
+    const portfolioRepo = new PortfolioRepository(db, 'acct-live-guard', 'Live Guard Desk');
+    const execRepo = new ExecutionRepository(db, 'acct-live-guard', 'Live Guard Desk');
+    const mdStub = makeMarketDataStub(3000);
+    svc = new PortfolioService(portfolioRepo, execRepo, mdStub as never, {
+      accountId: 'acct-live-guard',
+      accountName: 'Live Guard Desk',
+      mode: 'DEMO',
+      initialPaperEquity: 10000,
+      discordWebhookUrl: '',
+      telegramEnabled: false,
+      hasBybitCredentials: true,
+    });
+    exec = new ExecutionService(
+      execRepo,
+      mdStub as never,
+      { hasCredentials: () => true } as never,
+      new AlertService(() => '', '', '', () => {}),
+      () => svc!.getConfig(),
+      () => svc!.getTotalEquity(),
+      () => {}
+    );
+    svc.attachExecutionService(exec, { onStateChanged: () => {}, onLogAppended: () => {} });
+
+    const specA = {
+      ...buildIdlsV2FullNeutralQuarterlyExampleSpec(),
+      id: 'demo-custom-a',
+      name: 'Demo Custom A',
+      universe: {
+        ...buildIdlsV2FullNeutralQuarterlyExampleSpec().universe,
+        symbolMode: 'FIXED' as const,
+        symbols: ['ETHUSDT'],
+      },
+    };
+    const specB = { ...specA, id: 'demo-custom-b', name: 'Demo Custom B' };
+
+    // Activate specA while flat
+    svc.activateCustomStrategy(specA);
+    const sleeveA = execRepo.getSleeves()[0];
+    assert.ok(sleeveA);
+
+    // Open a DEMO position
+    const openPos: Position = {
+      id: 'pos-demo-eth-1',
+      sleeveId: sleeveA.id,
+      symbol: 'ETHUSDT',
+      engine: 'CUSTOM_SPEC',
+      side: 'SHORT',
+      qty: 1,
+      entryPrice: 3000,
+      markPrice: 3000,
+      stopLoss: 3300,
+      takeProfit: 2400,
+      trailingStopPrice: null,
+      leverage: 1,
+      notionalUsdt: 3000,
+      marginUsdt: 3000,
+      unrealizedPnl: 0,
+      unrealizedPnlPct: 0,
+      slDistancePct: 10,
+      exchangeOrderId: 'demo-ord-1',
+      openedAt: Date.now(),
+    };
+    execRepo.upsertPosition(openPos);
+
+    // Switching to another strategy, deactivating, or switching preset must all throw and preserve position
+    assert.throws(() => svc!.activateCustomStrategy(specB), /Close 1 open DEMO position/);
+    assert.throws(() => svc!.deactivateCustomStrategy('8Sleeve_Dual'), /Close 1 open DEMO position/);
+    assert.throws(() => svc!.updateConfig({ preset: '4Coin_Keltner' }), /Close 1 open DEMO position/);
+    assert.equal(execRepo.getPositions().length, 1);
+
+    // Refreshing the SAME strategy (specA) succeeds and preserves the open position
+    svc.activateCustomStrategy({ ...specA, name: 'Demo Custom A (Updated)' });
+    assert.equal(execRepo.getPositions().length, 1);
+    assert.equal(execRepo.getPositions()[0].symbol, 'ETHUSDT');
+  } finally {
+    exec?.shutdown();
+    svc?.shutdown();
+    db.close();
+  }
+});
+
+test('AccountManager.deactivateCustomStrategy(id, accountId) only deactivates the targeted account', async () => {
+  const db = openDatabase(':memory:');
+  let acctMgr: AccountManager | null = null;
+  try {
+    const mdStub = makeMarketDataStub(3000);
+    const env = {
+      PORT: 3000,
+      TRADING_MODE: 'PAPER',
+      INITIAL_PAPER_EQUITY: 10000,
+      DB_PATH: ':memory:',
+      BYBIT_API_KEY: '',
+      BYBIT_API_SECRET: '',
+      BYBIT_RECV_WINDOW: 5000,
+      APP_AUTH_SECRET: 'audit-test-secret-key-0123456789',
+      ACCOUNT_ENCRYPTION_KEY: 'audit-test-enc-key-0123456789',
+      DISCORD_WEBHOOK_URL: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+    } as unknown as AppEnv;
+    acctMgr = new AccountManager(db, mdStub as never, env);
+    await acctMgr.initializeAll();
+
+    const spec = {
+      ...buildIdlsV2FullNeutralQuarterlyExampleSpec(),
+      id: 'shared-custom-strat',
+      name: 'Shared Custom Strategy',
+      universe: {
+        ...buildIdlsV2FullNeutralQuarterlyExampleSpec().universe,
+        symbolMode: 'FIXED' as const,
+        symbols: ['ETHUSDT'],
+      },
+    };
+    acctMgr.getStrategyRepository().create(spec);
+    await acctMgr.activateCustomStrategy(spec.id, 'default');
+    await acctMgr.activateCustomStrategy(spec.id, 'sub-keltner-alpha');
+
+    assert.equal(acctMgr.getRuntime('default').portfolioService.getConfig().activeCustomStrategyId, spec.id);
+    assert.equal(
+      acctMgr.getRuntime('sub-keltner-alpha').portfolioService.getConfig().activeCustomStrategyId,
+      spec.id
+    );
+
+    // Deactivate ONLY on 'sub-keltner-alpha'
+    acctMgr.deactivateCustomStrategy(spec.id, 'sub-keltner-alpha');
+    assert.equal(
+      acctMgr.getRuntime('sub-keltner-alpha').portfolioService.getConfig().activeCustomStrategyId,
+      null
+    );
+    assert.equal(
+      acctMgr.getRuntime('default').portfolioService.getConfig().activeCustomStrategyId,
+      spec.id,
+      'Deactivating on sub-keltner-alpha must NOT deactivate strategy on default account'
+    );
+  } finally {
+    acctMgr?.shutdown();
+    db.close();
+  }
+});
+
+test('AccountManager.deleteAccount and copyStrategyBetweenAccounts reject UTA-bound accounts', async () => {
+  const db = openDatabase(':memory:');
+  let acctMgr: AccountManager | null = null;
+  let uta: UtaPortfolioService | null = null;
+  try {
+    const mdStub = makeMarketDataStub(3000);
+    const env = {
+      PORT: 3000,
+      TRADING_MODE: 'PAPER',
+      INITIAL_PAPER_EQUITY: 10000,
+      DB_PATH: ':memory:',
+      BYBIT_API_KEY: '',
+      BYBIT_API_SECRET: '',
+      BYBIT_RECV_WINDOW: 5000,
+      APP_AUTH_SECRET: 'audit-test-secret-key-0123456789',
+      ACCOUNT_ENCRYPTION_KEY: 'audit-test-enc-key-0123456789',
+      DISCORD_WEBHOOK_URL: '',
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+    } as unknown as AppEnv;
+    acctMgr = new AccountManager(db, mdStub as never, env);
+    await acctMgr.initializeAll();
+    uta = new UtaPortfolioService(
+      db,
+      acctMgr,
+      mdStub as never,
+      { getPublicRestBaseUrl: () => 'https://api.bybit.com' } as never,
+      env
+    );
+
+    uta.bindDedicatedSubaccount({
+      dedicatedSubaccountId: 'uta-isolated-sub',
+      linkedApexAccountId: 'sub-keltner-alpha',
+    });
+
+    assert.throws(
+      () => acctMgr!.deleteAccount('sub-keltner-alpha'),
+      /bound to the isolated UTA 7-Engine Portfolio/
+    );
+
+    assert.throws(
+      () => acctMgr!.copyStrategyBetweenAccounts('sub-keltner-alpha', 'default'),
+      /bound to the isolated UTA 7-Engine Portfolio/
+    );
+  } finally {
+    uta?.shutdown();
+    acctMgr?.shutdown();
+    db.close();
+  }
+});
+

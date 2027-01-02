@@ -12,8 +12,13 @@ import type {
   CreateAlertRuleInput,
   CreateBybitAccountInput,
   DashboardState,
+  ExitReason,
   FillRecord,
   FundingEvent,
+  NotificationItem,
+  NotificationSeverity,
+  NotificationSettings,
+  NotificationSource,
   OrderMode,
   OrderRecord,
   PortfolioRefreshResponse,
@@ -26,22 +31,37 @@ import type {
   StrategyActionStats,
   SystemLog,
   Timeframe,
+  TradeJournal,
   TradeRecord,
   TradingMode,
   TradingSymbol,
   UpdateAlertRuleInput,
   UpdateBybitAccountInput,
+  UpdateNotificationSettingsInput,
+  UpdateTradeJournalInput,
   WalletSnapshot,
   WsHealth,
 } from '../../../shared/schemas/trading';
+import { getNextCandleCloseMs } from '../../../shared/utils/timeframes';
 import type { AppEnv } from '../../config/env';
-import { MultiAgentDeskService } from '../agents/agentDeskService';
+import { MultiAgentDeskService, type UtaDeskBridge } from '../agents/agentDeskService';
 import { AgentRepository } from '../agents/agentRepository';
 import { evaluateAlertRules } from '../alerts/alertRuleEngine';
 import { AlertRuleRepository } from '../alerts/alertRuleRepository';
-import { AlertService } from '../alerts/alertService';
+import {
+  AlertService,
+  type AlertNotificationHookPayload,
+  type ResolvedTelegramChannel,
+} from '../alerts/alertService';
+import {
+  NotificationRepository,
+  type CreateNotificationInput,
+  type NotificationQueryFilters,
+} from '../alerts/notificationRepository';
+import { NotificationSettingsRepository } from '../alerts/notificationSettingsRepository';
 import { ExecutionRepository } from '../execution/executionRepository';
 import { ExecutionService, type HardenedKillSwitchReport } from '../execution/executionService';
+import { TradeJournalRepository } from '../execution/tradeJournalRepository';
 import { BybitV5Client } from '../market-data/bybitClient';
 import type { MarketDataService } from '../market-data/marketDataService';
 import type {
@@ -67,6 +87,7 @@ import {
   encryptCredentials,
   maskApiKey,
   resolveAccountCredentials,
+  type ResolvedCredentials,
 } from './credentialCrypto';
 import {
   formatPortfolioRefreshSummaryMessage,
@@ -100,13 +121,38 @@ export interface AccountManagerHooks {
   onStateChanged: (accountId: string) => void;
   onLogAppended: (log: SystemLog) => void;
   onActionAppended?: (action: StrategyActionRecord) => void;
+  onNotificationAppended?: (notification: NotificationItem) => void;
 }
 
-function getNextCloseMsForTimeframe(nowMs: number, timeframe: string): number {
-  const hours =
-    timeframe === '1H' ? 1 : timeframe === '2H' ? 2 : timeframe === '4H' ? 4 : timeframe === '12H' ? 12 : 24;
-  const intervalMs = hours * 60 * 60 * 1000;
-  return (Math.floor(nowMs / intervalMs) + 1) * intervalMs;
+export interface UtaIntegrationBridge extends UtaDeskBridge {
+  getLatestMmrPct(): number | null;
+  listClosedTrades(filters?: {
+    symbol?: string;
+    side?: 'LONG' | 'SHORT';
+    exitReason?: ExitReason;
+    startTs?: number;
+    endTs?: number;
+    limit?: number;
+  }): TradeRecord[];
+}
+
+function mapAlertCategoryToNotification(category: AlertNotificationHookPayload['category']): {
+  source: NotificationSource;
+  severity: NotificationSeverity;
+} {
+  switch (category) {
+    case 'KILL_SWITCH':
+    case 'ERROR':
+      return { source: 'RISK', severity: 'CRITICAL' };
+    case 'RISK':
+      return { source: 'RISK', severity: 'WARN' };
+    case 'AI_BRIEFING':
+      return { source: 'AI_DESK', severity: 'INFO' };
+    case 'DAILY_DIGEST':
+      return { source: 'SYSTEM', severity: 'INFO' };
+    default:
+      return { source: 'SYSTEM', severity: 'INFO' };
+  }
 }
 
 function slugifyAccountId(name: string): string {
@@ -122,8 +168,17 @@ function slugifyAccountId(name: string): string {
 export class AccountManager {
   private readonly accountRepo: AccountRepository;
   private readonly alertRuleRepo: AlertRuleRepository;
+  private readonly notificationSettingsRepo: NotificationSettingsRepository;
+  private readonly notificationRepo: NotificationRepository;
+  private readonly tradeJournalRepo: TradeJournalRepository;
   private readonly strategyRepo: StrategyRepository;
   private readonly lastAlertEvalAt = new Map<string, number>();
+  private publicWsDisconnectedSinceMs: number | null = null;
+  private readonly privateWsDisconnectedSinceMs = new Map<string, number>();
+  private alertHeartbeatTimer: NodeJS.Timeout | null = null;
+  private aiDeskSchedulerTimer: NodeJS.Timeout | null = null;
+  private aiDeskSchedulerBusy = false;
+  private utaIntegration: UtaIntegrationBridge | null = null;
   private readonly encryptionKey: Buffer;
   private readonly runtimes = new Map<string, AccountRuntime>();
   private hooks: AccountManagerHooks = {
@@ -138,12 +193,120 @@ export class AccountManager {
   ) {
     this.accountRepo = new AccountRepository(db);
     this.alertRuleRepo = new AlertRuleRepository(db);
+    this.notificationRepo = new NotificationRepository(db);
+    this.tradeJournalRepo = new TradeJournalRepository(db);
     this.strategyRepo = new StrategyRepository(db);
     const keyMaterial =
       env.ACCOUNT_ENCRYPTION_KEY.trim() ||
       env.APP_AUTH_SECRET.trim() ||
       this.accountRepo.getOrCreateServerSecretHex('account_credential_key');
     this.encryptionKey = deriveEncryptionKey(keyMaterial);
+    this.notificationSettingsRepo = new NotificationSettingsRepository(db, this.encryptionKey, {
+      telegramBotToken: env.TELEGRAM_BOT_TOKEN,
+      telegramChatId: env.TELEGRAM_CHAT_ID,
+      discordWebhookUrl: env.DISCORD_WEBHOOK_URL,
+    });
+  }
+
+  public attachUtaIntegration(bridge: UtaIntegrationBridge): void {
+    this.utaIntegration = bridge;
+    for (const rt of this.runtimes.values()) {
+      rt.agentDeskService.setUtaBridge(bridge);
+    }
+  }
+
+  public resolveTelegramChannel(): ResolvedTelegramChannel {
+    return this.notificationSettingsRepo.resolveTelegramConfig();
+  }
+
+  public resolveUtaDiscordWebhook(): string {
+    const defRt = this.runtimes.get(this.getDefaultAccountId());
+    const defaultDiscord = defRt?.portfolioService.getConfig().discordWebhookUrl ?? '';
+    return this.notificationSettingsRepo.resolveUtaDiscordWebhook(defaultDiscord);
+  }
+
+  public getNotificationSettings(): NotificationSettings {
+    const defRt = this.runtimes.get(this.getDefaultAccountId());
+    const defaultDiscord = defRt?.portfolioService.getConfig().discordWebhookUrl ?? '';
+    return this.notificationSettingsRepo.getPublicSettings(defaultDiscord);
+  }
+
+  public updateNotificationSettings(input: UpdateNotificationSettingsInput): NotificationSettings {
+    const defRt = this.runtimes.get(this.getDefaultAccountId());
+    const defaultDiscord = defRt?.portfolioService.getConfig().discordWebhookUrl ?? '';
+    const updated = this.notificationSettingsRepo.updateSettings(input, defaultDiscord);
+    this.logToDefault(
+      'INFO',
+      'AlertService',
+      `Updated notification channel settings (telegram=${updated.telegramEnabled ? updated.telegramSource : 'OFF'}, shareWithUta=${String(updated.shareWithUta)})`
+    );
+    this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    return updated;
+  }
+
+  public recordNotification(input: CreateNotificationInput): NotificationItem {
+    const item = this.notificationRepo.create(input);
+    this.hooks.onNotificationAppended?.(item);
+    return item;
+  }
+
+  public listNotifications(filters?: NotificationQueryFilters) {
+    return this.notificationRepo.list(filters);
+  }
+
+  public getUnreadNotificationCount(): number {
+    return this.notificationRepo.getUnreadCount();
+  }
+
+  public markNotificationRead(id: string): { notification: NotificationItem | null; unreadCount: number } {
+    const notification = this.notificationRepo.markRead(id);
+    const unreadCount = this.notificationRepo.getUnreadCount();
+    this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    return { notification, unreadCount };
+  }
+
+  public markAllNotificationsRead(): { updated: number; unreadCount: number } {
+    const updated = this.notificationRepo.markAllRead();
+    const unreadCount = this.notificationRepo.getUnreadCount();
+    this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    return { updated, unreadCount };
+  }
+
+  public clearAllNotifications(): { deleted: number; unreadCount: number } {
+    const deleted = this.notificationRepo.clearAll();
+    this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    return { deleted, unreadCount: 0 };
+  }
+
+  public upsertTradeJournal(tradeId: string, input: UpdateTradeJournalInput): TradeJournal {
+    const accountId =
+      input.tradeSource === 'UTA'
+        ? 'UTA_PORTFOLIO'
+        : input.accountId?.trim() || this.getDefaultAccountId();
+    const journal = this.tradeJournalRepo.upsert(tradeId, accountId, input);
+    this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    return journal;
+  }
+
+  public listJournalTags(): string[] {
+    return this.tradeJournalRepo.listDistinctTags();
+  }
+
+  private hydrateTradesWithJournals(trades: TradeRecord[]): TradeRecord[] {
+    if (trades.length === 0) return trades;
+    const keys = trades.map((t) => ({
+      tradeSource: t.tradeSource ?? ('ACCOUNT' as const),
+      tradeId: t.id,
+    }));
+    const journalMap = this.tradeJournalRepo.getMapForTrades(keys);
+    return trades.map((t) => {
+      const src = t.tradeSource ?? 'ACCOUNT';
+      return {
+        ...t,
+        tradeSource: src,
+        journal: journalMap.get(`${src}:${t.id}`) ?? null,
+      };
+    });
   }
 
   public getStrategyRepository(): StrategyRepository {
@@ -230,13 +393,15 @@ export class AccountManager {
   }
 
   public deactivateCustomStrategy(strategyId?: string, accountId?: string): string {
-    const targetId =
+    const isSpecificAccount = Boolean(
       accountId && accountId !== CONSOLIDATED_ACCOUNT_ID && this.runtimes.has(accountId)
-        ? accountId
-        : this.getDefaultAccountId();
+    );
+    const targetId = isSpecificAccount ? accountId! : this.getDefaultAccountId();
+    const targetRuntimes = isSpecificAccount
+      ? [this.getRuntime(targetId)]
+      : Array.from(this.runtimes.values());
 
-    this.strategyRepo.deactivate(strategyId);
-    for (const rt of this.runtimes.values()) {
+    for (const rt of targetRuntimes) {
       const cfg = rt.portfolioService.getConfig();
       if (
         cfg.preset === 'CUSTOM_STRATEGY' &&
@@ -245,8 +410,41 @@ export class AccountManager {
         rt.portfolioService.deactivateCustomStrategy('8Sleeve_Dual');
       }
     }
+
+    const stillActiveElsewhere = Array.from(this.runtimes.values()).some((rt) => {
+      const cfg = rt.portfolioService.getConfig();
+      if (cfg.preset !== 'CUSTOM_STRATEGY') return false;
+      return strategyId ? cfg.activeCustomStrategyId === strategyId : true;
+    });
+    if (!stillActiveElsewhere) {
+      this.strategyRepo.deactivate(strategyId);
+    }
+
     this.hooks.onStateChanged(targetId);
     return targetId;
+  }
+
+  public syncCustomStrategyActiveFlags(): void {
+    const activeIds = new Set<string>();
+    for (const rt of this.runtimes.values()) {
+      const cfg = rt.portfolioService.getConfig();
+      if (cfg.preset === 'CUSTOM_STRATEGY' && cfg.activeCustomStrategyId) {
+        activeIds.add(cfg.activeCustomStrategyId);
+      }
+    }
+    const repoActive = this.strategyRepo.getActive();
+    if (repoActive && !activeIds.has(repoActive.id)) {
+      this.strategyRepo.deactivate(repoActive.id);
+      const nextActiveId = activeIds.values().next().value;
+      if (nextActiveId) {
+        this.strategyRepo.setActive(nextActiveId);
+      }
+    } else if (!repoActive && activeIds.size > 0) {
+      const nextActiveId = activeIds.values().next().value;
+      if (nextActiveId) {
+        this.strategyRepo.setActive(nextActiveId);
+      }
+    }
   }
 
   public refreshActiveCustomStrategy(spec: StrategySpec): void {
@@ -290,6 +488,71 @@ export class AccountManager {
       if (runtime.record.mode !== 'PAPER' && runtime.bybitClient.hasCredentials()) {
         runtime.bybitClient.connectPrivateWs();
       }
+    }
+
+    this.startBackgroundMonitors();
+  }
+
+  private startBackgroundMonitors(): void {
+    if (!this.alertHeartbeatTimer) {
+      this.alertHeartbeatTimer = setInterval(() => {
+        this.evaluateAllAccountAlertRules(Date.now());
+      }, 10_000);
+      this.alertHeartbeatTimer.unref();
+    }
+
+    if (!this.aiDeskSchedulerTimer) {
+      this.aiDeskSchedulerTimer = setInterval(() => {
+        void this.checkScheduledAiDeskReviews();
+      }, 60_000);
+      this.aiDeskSchedulerTimer.unref();
+    }
+  }
+
+  private async checkScheduledAiDeskReviews(): Promise<void> {
+    if (this.aiDeskSchedulerBusy) return;
+    const now = Date.now();
+    this.aiDeskSchedulerBusy = true;
+    try {
+      for (const rt of this.runtimes.values()) {
+        const schedule = rt.agentDeskService.getSchedule();
+        if (!schedule.enabled || !schedule.nextRunAt || schedule.nextRunAt > now) {
+          continue;
+        }
+        try {
+          const run = await rt.agentDeskService.runDeskReview(undefined, {
+            includeUta: schedule.includeUta,
+            trigger: 'SCHEDULED',
+          });
+          rt.agentDeskService.markScheduleExecuted(now);
+          this.recordNotification({
+            accountId: rt.record.id,
+            accountName: rt.record.name,
+            source: 'AI_DESK',
+            severity: run.posture === 'DEFENSIVE' ? 'WARN' : 'INFO',
+            title: `Scheduled AI Desk Review (${run.posture})`,
+            message: `${run.executiveSummary.slice(0, 260)} (${run.proposals.length} proposal${run.proposals.length === 1 ? '' : 's'})`,
+            meta: { runId: run.id, posture: run.posture, proposalCount: run.proposals.length },
+          });
+          if (schedule.autoDispatchAlerts) {
+            await rt.agentDeskService.dispatchRunBriefing(run.id, rt.alertService, rt.record.name, {
+              recordLocalNotification: false,
+            });
+          }
+          this.hooks.onStateChanged(rt.record.id);
+        } catch (err) {
+          rt.agentDeskService.markScheduleExecuted(now);
+          rt.portfolioService.log(
+            'WARN',
+            'AIDesk',
+            `Scheduled AI Desk review failed for ${rt.record.name}: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+    } finally {
+      this.aiDeskSchedulerBusy = false;
     }
   }
 
@@ -421,9 +684,21 @@ export class AccountManager {
 
     const alertService = new AlertService(
       () => portfolioService.getConfig().discordWebhookUrl,
-      this.env.TELEGRAM_BOT_TOKEN,
-      this.env.TELEGRAM_CHAT_ID,
-      (level, comp, msg) => portfolioService.log(level, comp, msg)
+      () => this.notificationSettingsRepo.resolveTelegramConfig(),
+      '',
+      (level, comp, msg) => portfolioService.log(level, comp, msg),
+      (payload) => {
+        const mapped = mapAlertCategoryToNotification(payload.category);
+        this.recordNotification({
+          accountId: row.id,
+          accountName: row.name,
+          source: mapped.source,
+          severity: mapped.severity,
+          title: payload.title,
+          message: payload.details,
+          meta: { category: payload.category },
+        });
+      }
     );
 
     const executionService = new ExecutionService(
@@ -496,6 +771,9 @@ export class AccountManager {
       execRepo,
       this.marketData
     );
+    if (this.utaIntegration) {
+      agentDeskService.setUtaBridge(this.utaIntegration);
+    }
     agentDeskService.setStateChangeListener(() => this.hooks.onStateChanged(row.id));
     portfolioService.attachAgentDeskSummary(() => ({
       agentRuns: agentDeskService.getRecentRuns(12),
@@ -551,6 +829,17 @@ export class AccountManager {
     });
   }
 
+  public resolveAccountCredentialsById(accountId: string): ResolvedCredentials | null {
+    const rt = this.runtimes.get(accountId);
+    if (!rt) return null;
+    return resolveAccountCredentials({
+      credentialSource: rt.record.credentialSource,
+      envPrefix: rt.record.envPrefix,
+      encryptedCredentials: rt.record.encryptedCredentials,
+      encryptionKey: this.encryptionKey,
+    });
+  }
+
   public async onPriceTick(symbol: TradingSymbol, price: number): Promise<boolean> {
     let closedAny = false;
     const nowMs = Date.now();
@@ -566,41 +855,9 @@ export class AccountManager {
 
         const lastEval = this.lastAlertEvalAt.get(rt.record.id) ?? 0;
         if (nowMs - lastEval >= 2000) {
-          this.lastAlertEvalAt.set(rt.record.id, nowMs);
-          const rules = this.alertRuleRepo.listRules(rt.record.id);
-          if (rules.length > 0) {
-            const dayStart = rt.portfolioService.getDayStartEquity();
-            const currentEq = rt.portfolioService.getTotalEquity();
-            const currentDdPct =
-              dayStart > 0 ? Math.max(0, Number((((dayStart - currentEq) / dayStart) * 100).toFixed(2))) : 0;
-            const events = evaluateAlertRules({
-              rules,
-              tickers,
-              currentDrawdownPct: currentDdPct,
-              nowMs,
-            });
-            for (const ev of events) {
-              this.alertRuleRepo.markTriggered(ev.rule.id, nowMs);
-              rt.portfolioService.log('RISK', 'AlertRule', `[${rt.record.name}] ${ev.message}`, {
-                ruleId: ev.rule.id,
-                ruleType: ev.rule.ruleType,
-                symbol: ev.rule.symbol,
-                threshold: ev.rule.threshold,
-                observedValue: ev.observedValue,
-              });
-              void rt.alertService
-                .sendAlert('RISK', `[${rt.record.name}] ${ev.title}`, ev.message)
-                .catch((err) => {
-                  rt.portfolioService.log(
-                    'WARN',
-                    'AlertRule',
-                    `Failed to dispatch alert rule notification: ${
-                      err instanceof Error ? err.message : String(err)
-                    }`
-                  );
-                });
-              closedAny = true;
-            }
+          const fired = this.evaluateAlertRulesForRuntime(rt, nowMs, tickers);
+          if (fired) {
+            closedAny = true;
           }
         }
       } catch (err) {
@@ -614,6 +871,129 @@ export class AccountManager {
       }
     }
     return closedAny;
+  }
+
+  private evaluateAllAccountAlertRules(nowMs: number): void {
+    const tickers = this.marketData.getTickers();
+    let anyFired = false;
+    for (const rt of this.runtimes.values()) {
+      if (this.evaluateAlertRulesForRuntime(rt, nowMs, tickers)) {
+        anyFired = true;
+      }
+    }
+    if (anyFired) {
+      this.hooks.onStateChanged(CONSOLIDATED_ACCOUNT_ID);
+    }
+  }
+
+  private evaluateAlertRulesForRuntime(
+    rt: AccountRuntime,
+    nowMs: number,
+    tickers: ReturnType<MarketDataService['getTickers']>
+  ): boolean {
+    this.lastAlertEvalAt.set(rt.record.id, nowMs);
+    const rules = this.alertRuleRepo.listRules(rt.record.id);
+    if (rules.length === 0) return false;
+
+    const wsHealth = this.getScopedWsHealth(rt);
+    if (wsHealth.publicWsConnected) {
+      this.publicWsDisconnectedSinceMs = null;
+    } else if (this.publicWsDisconnectedSinceMs === null) {
+      this.publicWsDisconnectedSinceMs = nowMs;
+    }
+
+    const expectsPrivateWs = rt.record.mode !== 'PAPER' && rt.bybitClient.hasCredentials();
+    if (!expectsPrivateWs || wsHealth.privateWsConnected) {
+      this.privateWsDisconnectedSinceMs.delete(rt.record.id);
+    } else if (!this.privateWsDisconnectedSinceMs.has(rt.record.id)) {
+      this.privateWsDisconnectedSinceMs.set(rt.record.id, nowMs);
+    }
+
+    const pubDiscSec = this.publicWsDisconnectedSinceMs
+      ? (nowMs - this.publicWsDisconnectedSinceMs) / 1000
+      : 0;
+    const privDiscSince = this.privateWsDisconnectedSinceMs.get(rt.record.id);
+    const privDiscSec = privDiscSince ? (nowMs - privDiscSince) / 1000 : 0;
+    const wsDisconnectedSec = Math.max(pubDiscSec, privDiscSec);
+
+    const fundingRates: Partial<Record<string, number>> = {};
+    for (const sym of Object.keys(tickers) as TradingSymbol[]) {
+      const snap = this.marketData.getFundingSnapshot(sym);
+      if (snap && Number.isFinite(snap.latestRate)) {
+        fundingRates[sym] = snap.latestRate;
+      }
+    }
+
+    const wallet = rt.executionService.getWalletSnapshot();
+    const utaMmr = this.utaIntegration?.getLatestMmrPct() ?? null;
+    const mmrSamples = [wallet.accountMmRatePct, utaMmr].filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v)
+    );
+    const currentMmrPct = mmrSamples.length > 0 ? Math.max(...mmrSamples) : null;
+
+    const positions = rt.execRepo.getPositions((sym) => this.marketData.getPrice(sym));
+    const dayStart = rt.portfolioService.getDayStartEquity();
+    const currentEq = rt.portfolioService.getTotalEquity();
+    const currentDdPct =
+      dayStart > 0 ? Math.max(0, Number((((dayStart - currentEq) / dayStart) * 100).toFixed(2))) : 0;
+
+    const events = evaluateAlertRules({
+      rules,
+      tickers,
+      currentDrawdownPct: currentDdPct,
+      nowMs,
+      fundingRates,
+      currentMmrPct,
+      wsDisconnectedSec,
+      positions,
+    });
+
+    if (events.length === 0) return false;
+
+    for (const ev of events) {
+      this.alertRuleRepo.markTriggered(ev.rule.id, nowMs);
+      rt.portfolioService.log('RISK', 'AlertRule', `[${rt.record.name}] ${ev.message}`, {
+        ruleId: ev.rule.id,
+        ruleType: ev.rule.ruleType,
+        symbol: ev.symbol ?? ev.rule.symbol,
+        threshold: ev.rule.threshold,
+        observedValue: ev.observedValue,
+      });
+      this.recordNotification({
+        accountId: rt.record.id,
+        accountName: rt.record.name,
+        source: 'ALERT_RULE',
+        severity:
+          ev.rule.ruleType === 'DRAWDOWN_ABOVE' ||
+          ev.rule.ruleType === 'MMR_ABOVE' ||
+          ev.rule.ruleType === 'WS_DISCONNECT'
+            ? 'CRITICAL'
+            : 'WARN',
+        title: `[${rt.record.name}] ${ev.title}`,
+        message: ev.message,
+        symbol: ev.symbol ?? ev.rule.symbol,
+        meta: {
+          ruleId: ev.rule.id,
+          ruleType: ev.rule.ruleType,
+          threshold: ev.rule.threshold,
+          observedValue: ev.observedValue,
+        },
+      });
+      void rt.alertService
+        .sendAlert('RISK', `[${rt.record.name}] ${ev.title}`, ev.message, {
+          recordLocalNotification: false,
+        })
+        .catch((err) => {
+          rt.portfolioService.log(
+            'WARN',
+            'AlertRule',
+            `Failed to dispatch alert rule notification: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        });
+    }
+    return true;
   }
 
   public onCandleClosed(candle: Candle): void {
@@ -753,6 +1133,7 @@ export class AccountManager {
       const baseState = rt.portfolioService.getDashboardState();
       return {
         ...baseState,
+        recentTrades: this.hydrateTradesWithJournals(baseState.recentTrades),
         selectedAccountId: rt.record.id,
         selectedAccountName: rt.record.name,
         isConsolidated: false,
@@ -761,6 +1142,7 @@ export class AccountManager {
         wsHealth: this.getScopedWsHealth(rt),
         alertRules: this.listAlertRules(rt.record.id),
         customStrategies: this.strategyRepo.listSummaries(),
+        unreadNotificationCount: this.notificationRepo.getUnreadCount(),
       };
     }
 
@@ -813,8 +1195,8 @@ export class AccountManager {
     const activeTimeframes = runtimes.map((rt) => rt.portfolioService.getPrimaryTimeframe());
     const nextCandleCloseMs =
       activeTimeframes.length > 0
-        ? Math.min(...activeTimeframes.map((tf) => getNextCloseMsForTimeframe(nowMs, tf)))
-        : getNextCloseMsForTimeframe(nowMs, '4H');
+        ? Math.min(...activeTimeframes.map((tf) => getNextCandleCloseMs(nowMs, tf)))
+        : getNextCandleCloseMs(nowMs, '4H');
 
     const kpis = computeConsolidatedKpis({
       summaries,
@@ -929,7 +1311,7 @@ export class AccountManager {
       recentFills: allFills.slice(0, 120),
       executionStats: mergeExecutionStats(allFills, totalActiveAlgos),
       fundingEvents: allFunding,
-      recentTrades: allTrades.slice(0, 150),
+      recentTrades: this.hydrateTradesWithJournals(allTrades.slice(0, 150)),
       equityHistory: mergedHistory,
       monthlyReturns: computeConsolidatedMonthlyReturns(allTrades, kpis.startingEquity),
       dailyReturns: computeConsolidatedDailyReturns(allTrades, kpis.startingEquity),
@@ -938,6 +1320,7 @@ export class AccountManager {
       pendingProposalCount: totalPendingProposals,
       alertRules: this.listAlertRules(CONSOLIDATED_ACCOUNT_ID),
       customStrategies: this.strategyRepo.listSummaries(),
+      unreadNotificationCount: this.notificationRepo.getUnreadCount(),
       serverTime: Date.now(),
     };
   }
@@ -982,8 +1365,8 @@ export class AccountManager {
     const activeTimeframes = runtimes.map((rt) => rt.portfolioService.getPrimaryTimeframe());
     const nextCandleCloseMs =
       activeTimeframes.length > 0
-        ? Math.min(...activeTimeframes.map((tf) => getNextCloseMsForTimeframe(nowMs, tf)))
-        : getNextCloseMsForTimeframe(nowMs, '4H');
+        ? Math.min(...activeTimeframes.map((tf) => getNextCandleCloseMs(nowMs, tf)))
+        : getNextCandleCloseMs(nowMs, '4H');
 
     const kpis = computeConsolidatedKpis({
       summaries,
@@ -1048,26 +1431,95 @@ export class AccountManager {
     accountId?: string;
     symbol?: TradingSymbol;
     side?: 'LONG' | 'SHORT';
+    exitReason?: ExitReason;
+    startTs?: number;
+    endTs?: number;
+    tag?: string;
+    reviewed?: 'ALL' | 'REVIEWED' | 'UNREVIEWED';
+    search?: string;
+    includeUta?: boolean;
     limit?: number;
   }): TradeRecord[] {
-    if (filters?.accountId && filters.accountId !== CONSOLIDATED_ACCOUNT_ID) {
-      return this.getRuntime(filters.accountId).execRepo.getTrades({
+    const limit = filters?.limit ?? 200;
+    let combined: TradeRecord[] = [];
+
+    if (filters?.accountId === 'UTA_PORTFOLIO') {
+      combined = this.utaIntegration
+        ? this.utaIntegration.listClosedTrades({
+            symbol: filters.symbol,
+            side: filters.side,
+            exitReason: filters.exitReason,
+            startTs: filters.startTs,
+            endTs: filters.endTs,
+            limit,
+          })
+        : [];
+    } else if (filters?.accountId && filters.accountId !== CONSOLIDATED_ACCOUNT_ID) {
+      combined = this.getRuntime(filters.accountId).execRepo.getTrades({
         symbol: filters.symbol,
         side: filters.side,
-        limit: filters.limit ?? 200,
+        limit: Math.max(limit, 400),
       });
-    }
-    const limit = filters?.limit ?? 200;
-    return this.getAllRuntimes()
-      .flatMap((rt) =>
+    } else {
+      combined = this.getAllRuntimes().flatMap((rt) =>
         rt.execRepo.getTrades({
           symbol: filters?.symbol,
           side: filters?.side,
-          limit,
+          limit: Math.max(limit, 400),
         })
-      )
-      .sort((a, b) => b.closedAt - a.closedAt)
-      .slice(0, limit);
+      );
+      if (filters?.includeUta && this.utaIntegration) {
+        combined = combined.concat(
+          this.utaIntegration.listClosedTrades({
+            symbol: filters.symbol,
+            side: filters.side,
+            exitReason: filters.exitReason,
+            startTs: filters.startTs,
+            endTs: filters.endTs,
+            limit: Math.max(limit, 400),
+          })
+        );
+      }
+    }
+
+    let hydrated = this.hydrateTradesWithJournals(combined);
+
+    if (filters?.exitReason) {
+      hydrated = hydrated.filter((t) => t.exitReason === filters.exitReason);
+    }
+    if (typeof filters?.startTs === 'number' && Number.isFinite(filters.startTs)) {
+      hydrated = hydrated.filter((t) => t.closedAt >= filters.startTs!);
+    }
+    if (typeof filters?.endTs === 'number' && Number.isFinite(filters.endTs)) {
+      hydrated = hydrated.filter((t) => t.closedAt <= filters.endTs!);
+    }
+    if (filters?.tag) {
+      const targetTag = filters.tag.trim().toLowerCase();
+      hydrated = hydrated.filter((t) =>
+        (t.journal?.tags ?? []).some((tag) => tag.toLowerCase() === targetTag)
+      );
+    }
+    if (filters?.reviewed === 'REVIEWED') {
+      hydrated = hydrated.filter((t) => Boolean(t.journal?.reviewedAt));
+    } else if (filters?.reviewed === 'UNREVIEWED') {
+      hydrated = hydrated.filter((t) => !t.journal?.reviewedAt);
+    }
+    if (filters?.search) {
+      const q = filters.search.trim().toLowerCase();
+      if (q) {
+        hydrated = hydrated.filter(
+          (t) =>
+            t.symbol.toLowerCase().includes(q) ||
+            t.sleeveId.toLowerCase().includes(q) ||
+            (t.accountName ?? '').toLowerCase().includes(q) ||
+            t.exitReason.toLowerCase().includes(q) ||
+            (t.journal?.notes ?? '').toLowerCase().includes(q) ||
+            (t.journal?.tags ?? []).some((tag) => tag.toLowerCase().includes(q))
+        );
+      }
+    }
+
+    return hydrated.sort((a, b) => b.closedAt - a.closedAt).slice(0, limit);
   }
 
   public getOrdersAndFills(accountId?: string, limit: number = 100) {
@@ -1433,12 +1885,20 @@ export class AccountManager {
       throw new Error('Cannot delete the last remaining trading account');
     }
     const rt = this.getRuntime(accountId);
+    if (isAccountBoundToUta(accountId)) {
+      throw new Error(
+        `Account "${rt.record.name}" is currently bound to the isolated UTA 7-Engine Portfolio. Unbind it in Multi-Sleeve Portfolios before deleting this account.`
+      );
+    }
     rt.executionService.shutdown();
     rt.portfolioService.shutdown();
     rt.bybitClient.disconnect();
     this.runtimes.delete(accountId);
+    this.lastAlertEvalAt.delete(accountId);
+    this.privateWsDisconnectedSinceMs.delete(accountId);
     this.alertRuleRepo.deleteByAccount(accountId);
     this.accountRepo.deleteAccountCascade(accountId);
+    this.syncCustomStrategyActiveFlags();
 
     // Sync isDefault flag on remaining in-memory records
     for (const row of this.accountRepo.listAccounts()) {
@@ -1590,11 +2050,15 @@ export class AccountManager {
       throw new Error('Source and target accounts must be different');
     }
     const target = this.getRuntime(targetAccountId);
+    if (isAccountBoundToUta(targetAccountId)) {
+      throw new Error(
+        `Account "${target.record.name}" is currently bound to the isolated UTA 7-Engine Portfolio. Unbind it in Multi-Sleeve Portfolios before copying a single-account strategy into it.`
+      );
+    }
     const source = this.getRuntime(sourceAccountId);
     const srcCfg = source.portfolioService.getConfig();
 
-    target.portfolioService.updateConfig({
-      preset: srcCfg.preset,
+    const sharedParams = {
       riskProfile: srcCfg.riskProfile,
       riskPerTradePct: srcCfg.riskPerTradePct,
       maxLeverage: srcCfg.maxLeverage,
@@ -1616,7 +2080,25 @@ export class AccountManager {
       maxDailyDrawdownPct: srcCfg.maxDailyDrawdownPct,
       maxGrossLeverageCap: srcCfg.maxGrossLeverageCap,
       tradingSymbols: srcCfg.tradingSymbols,
-    });
+    };
+
+    if (srcCfg.preset === 'CUSTOM_STRATEGY' && srcCfg.activeCustomStrategyId) {
+      const stored = this.strategyRepo.getById(srcCfg.activeCustomStrategyId);
+      if (!stored || !stored.spec) {
+        throw new Error(
+          `Cannot copy custom strategy "${srcCfg.activeCustomStrategyId}" because its specification is unavailable`
+        );
+      }
+      target.portfolioService.activateCustomStrategy(stored.spec);
+      this.strategyRepo.setActive(stored.spec.id);
+      target.portfolioService.updateConfig(sharedParams);
+    } else {
+      target.portfolioService.updateConfig({
+        preset: srcCfg.preset,
+        ...sharedParams,
+      });
+      this.syncCustomStrategyActiveFlags();
+    }
     target.portfolioService.log(
       'INFO',
       'Accounts',
@@ -1731,6 +2213,14 @@ export class AccountManager {
   }
 
   public shutdown(): void {
+    if (this.alertHeartbeatTimer) {
+      clearInterval(this.alertHeartbeatTimer);
+      this.alertHeartbeatTimer = null;
+    }
+    if (this.aiDeskSchedulerTimer) {
+      clearInterval(this.aiDeskSchedulerTimer);
+      this.aiDeskSchedulerTimer = null;
+    }
     for (const rt of this.runtimes.values()) {
       rt.executionService.shutdown();
       rt.portfolioService.shutdown();

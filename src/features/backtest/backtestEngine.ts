@@ -145,6 +145,23 @@ export function runMultiSleeveBacktest(
     candleIndexByKeyAndTime.set(key, idxMap);
   }
 
+  if (params.preset === 'D34_ST34_ISO1Pct') {
+    const btcKey = `BTCUSDT:${params.btcTimeframeOverride}`;
+    if (!closedByKey.has(btcKey)) {
+      const rawBtc = bundle.candlesByKey[btcKey] ?? [];
+      if (rawBtc.length > 0) {
+        const closedBtc = filterConfirmedClosedCandles(rawBtc);
+        closedByKey.set(btcKey, closedBtc);
+        indicatorsByKey.set(btcKey, computeSeriesIndicators(closedBtc));
+        const btcIdxMap = new Map<number, number>();
+        for (let i = 0; i < closedBtc.length; i += 1) {
+          btcIdxMap.set(closedBtc[i].openTime, i);
+        }
+        candleIndexByKeyAndTime.set(btcKey, btcIdxMap);
+      }
+    }
+  }
+
   const timeline = Array.from(allTimestamps).sort((a, b) => a - b);
   const sleeves: SimSleeve[] = specs.map((spec) => ({
     ...spec,

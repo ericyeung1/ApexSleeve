@@ -15,22 +15,54 @@ import {
 } from 'lucide-react';
 import {
   SUPPORTED_TRADING_SYMBOLS,
+  type AlertRule,
   type AlertRuleType,
   type AuthStatus,
   type CreateAlertRuleInput,
   type DashboardState,
+  type MarketFeedPreference,
+  type NotificationSettings,
   type SystemLogLevel,
   type TestAlertResult,
   type TradingMode,
   type TradingSymbol,
   type UpdateAlertRuleInput,
   type UpdateBotConfigInput,
+  type UpdateNotificationSettingsInput,
 } from '../../shared/schemas/trading';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { downloadCsv } from '../utils/csvExport';
 import { formatDateTime, formatPrice, formatShortTime, formatUsdt } from '../utils/format';
 import { getModeActiveButtonClass, getModeTextClass } from '../utils/modeStyles';
 import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
+
+const SYMBOL_REQUIRED_RULES = new Set<AlertRuleType>(['PRICE_ABOVE', 'PRICE_BELOW']);
+const SYMBOL_OPTIONAL_RULES = new Set<AlertRuleType>([
+  'FUNDING_ABS_ABOVE',
+  'POSITION_PNL_PCT_ABOVE',
+  'POSITION_PNL_PCT_BELOW',
+]);
+
+function formatAlertRuleCondition(rule: AlertRule): string {
+  switch (rule.ruleType) {
+    case 'PRICE_ABOVE':
+      return `${rule.symbol ?? ''} ≥ ${rule.symbol ? formatPrice(rule.symbol, rule.threshold) : rule.threshold}`;
+    case 'PRICE_BELOW':
+      return `${rule.symbol ?? ''} ≤ ${rule.symbol ? formatPrice(rule.symbol, rule.threshold) : rule.threshold}`;
+    case 'DRAWDOWN_ABOVE':
+      return `Drawdown ≥ ${rule.threshold.toFixed(1)}%`;
+    case 'FUNDING_ABS_ABOVE':
+      return `${rule.symbol ?? 'Any'} |Funding| ≥ ${rule.threshold.toFixed(3)}%`;
+    case 'MMR_ABOVE':
+      return `UTA MMR ≥ ${rule.threshold.toFixed(1)}%`;
+    case 'WS_DISCONNECT':
+      return `WS Disconnected ≥ ${Math.round(rule.threshold)}s`;
+    case 'POSITION_PNL_PCT_ABOVE':
+      return `${rule.symbol ?? 'Any'} Pos PnL ≥ +${rule.threshold.toFixed(1)}%`;
+    case 'POSITION_PNL_PCT_BELOW':
+      return `${rule.symbol ?? 'Any'} Pos PnL ≤ -${Math.abs(rule.threshold).toFixed(1)}%`;
+  }
+}
 
 interface RiskLogsViewProps {
   state: DashboardState;
@@ -46,6 +78,14 @@ interface RiskLogsViewProps {
   onSendDigest?: (
     accountId?: string
   ) => Promise<{ ok: boolean; data?: { ok: boolean; sent: boolean; message: string }; error?: string }>;
+  onFetchNotificationSettings?: () => Promise<{
+    ok: boolean;
+    data?: { settings: NotificationSettings };
+    error?: string;
+  }>;
+  onUpdateNotificationSettings?: (
+    input: UpdateNotificationSettingsInput
+  ) => Promise<{ ok: boolean; data?: { settings: NotificationSettings }; error?: string }>;
   onCreateAlertRule: (
     input: CreateAlertRuleInput,
     accountId?: string
@@ -62,9 +102,11 @@ interface RiskLogsViewProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   onRebalance: () => Promise<{ ok: boolean; error?: string }>;
   onSync: (accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onSelectMarketFeed?: (preferredFeed: MarketFeedPreference) => Promise<{ ok: boolean; error?: string }>;
+  switchingMarketFeed?: boolean;
   onResetBreaker: () => Promise<{ ok: boolean; error?: string }>;
   onResumeBot: () => Promise<{ ok: boolean; error?: string }>;
-  onTriggerKillSwitch: () => Promise<void>;
+  onTriggerKillSwitch: () => Promise<{ ok: boolean; error?: string; needsAuth?: boolean } | void>;
 }
 
 export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
@@ -76,12 +118,16 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
   onUpdateConfig,
   onTestAlert,
   onSendDigest,
+  onFetchNotificationSettings,
+  onUpdateNotificationSettings,
   onCreateAlertRule,
   onUpdateAlertRule,
   onDeleteAlertRule,
   onSwitchMode,
   onRebalance,
   onSync,
+  onSelectMarketFeed,
+  switchingMarketFeed = false,
   onResetBreaker,
   onResumeBot,
   onTriggerKillSwitch,
@@ -121,9 +167,17 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  // Custom Price & Drawdown Alert creation form state
+  // Unified Telegram & UTA Notification Channel Settings
+  const [notifSettings, setNotifSettings] = useState<NotificationSettings | null>(null);
+  const [telegramEnabled, setTelegramEnabled] = useState(false);
+  const [telegramBotTokenInput, setTelegramBotTokenInput] = useState('');
+  const [telegramChatIdInput, setTelegramChatIdInput] = useState('');
+  const [shareChannelsWithUta, setShareChannelsWithUta] = useState(true);
+  const [utaDiscordWebhookUrl, setUtaDiscordWebhookUrl] = useState('');
+
+  // Custom Price, Drawdown, Funding, MMR, WS & Position PnL Alert creation form state
   const [alertType, setAlertType] = useState<AlertRuleType>('PRICE_ABOVE');
-  const [alertSymbol, setAlertSymbol] = useState<TradingSymbol>('BTCUSDT');
+  const [alertSymbol, setAlertSymbol] = useState<string>('BTCUSDT');
   const [alertThreshold, setAlertThreshold] = useState<string>('');
   const [alertCooldownMin, setAlertCooldownMin] = useState<number>(30);
   const [alertNote, setAlertNote] = useState<string>('');
@@ -145,6 +199,22 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
     setDiscordWebhookUrl(config.discordWebhookUrl);
   }, [config]);
 
+  useEffect(() => {
+    if (!onFetchNotificationSettings) return;
+    let cancelled = false;
+    void onFetchNotificationSettings().then((res) => {
+      if (cancelled || !res.ok || !res.data?.settings) return;
+      const s = res.data.settings;
+      setNotifSettings(s);
+      setTelegramEnabled(s.telegramEnabled);
+      setShareChannelsWithUta(s.shareWithUta);
+      setUtaDiscordWebhookUrl(s.utaDiscordWebhookUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [onFetchNotificationSettings, authStatus.authenticated]);
+
   const alertSymbolOptions = useMemo<TradingSymbol[]>(() => {
     return collectStrategyDrivenSymbols(
       config.tradingSymbols,
@@ -165,7 +235,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
     key: string,
     fn: () => Promise<{ ok: boolean; error?: string }>,
     okText: string
-  ) => {
+  ): Promise<boolean> => {
     setBusyAction(key);
     setStatusMsg(null);
     const res = await fn();
@@ -175,6 +245,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
     } else if (res.error) {
       setStatusMsg({ type: 'err', text: res.error });
     }
+    return res.ok;
   };
 
   const handleTestAlertClick = async () => {
@@ -256,12 +327,54 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
 
   const handleExecuteQuickKill = async () => {
     setBusyAction('kill');
+    setStatusMsg(null);
     try {
-      await onTriggerKillSwitch();
+      const res = await onTriggerKillSwitch();
+      if (res && !res.ok && !res.needsAuth) {
+        setStatusMsg({ type: 'err', text: res.error ?? 'Failed to execute emergency kill switch.' });
+        return;
+      }
       setKillSlider(0);
       setKillArmed(false);
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleSaveNotificationChannels = async (clearTelegram = false) => {
+    if (!onUpdateNotificationSettings) return;
+    setBusyAction(clearTelegram ? 'clear-telegram' : 'save-channels');
+    setStatusMsg(null);
+    const payload: UpdateNotificationSettingsInput = {
+      telegramEnabled: clearTelegram ? false : telegramEnabled,
+      shareWithUta: shareChannelsWithUta,
+      utaDiscordWebhookUrl: utaDiscordWebhookUrl.trim(),
+      clearTelegramCredentials: clearTelegram,
+      ...(telegramBotTokenInput.trim() && !clearTelegram
+        ? { telegramBotToken: telegramBotTokenInput.trim() }
+        : {}),
+      ...(telegramChatIdInput.trim() && !clearTelegram
+        ? { telegramChatId: telegramChatIdInput.trim() }
+        : {}),
+    };
+    const res = await onUpdateNotificationSettings(payload);
+    setBusyAction(null);
+    if (res.ok && res.data?.settings) {
+      const s = res.data.settings;
+      setNotifSettings(s);
+      setTelegramEnabled(s.telegramEnabled);
+      setShareChannelsWithUta(s.shareWithUta);
+      setUtaDiscordWebhookUrl(s.utaDiscordWebhookUrl);
+      setTelegramBotTokenInput('');
+      setTelegramChatIdInput('');
+      setStatusMsg({
+        type: 'ok',
+        text: clearTelegram
+          ? 'Stored Telegram credentials cleared.'
+          : 'Telegram & UTA notification channel settings saved.',
+      });
+    } else if (res.error) {
+      setStatusMsg({ type: 'err', text: res.error });
     }
   };
 
@@ -272,24 +385,31 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
       setStatusMsg({ type: 'err', text: 'Enter a positive threshold value for the alert rule.' });
       return;
     }
-    const res = await runAction(
+    const resolvedSymbol = SYMBOL_REQUIRED_RULES.has(alertType)
+      ? alertSymbol
+      : SYMBOL_OPTIONAL_RULES.has(alertType) && alertSymbol !== 'ANY'
+        ? alertSymbol
+        : undefined;
+    const ok = await runAction(
       'create-alert',
       () =>
         onCreateAlertRule({
           ruleType: alertType,
-          symbol: alertType === 'DRAWDOWN_ABOVE' ? undefined : alertSymbol,
+          symbol: resolvedSymbol,
           threshold: numericThreshold,
           cooldownMin: alertCooldownMin,
           note: alertNote.trim(),
         }),
       'Custom alert rule created.'
     );
-    void res;
-    setAlertThreshold('');
-    setAlertNote('');
+    if (ok) {
+      setAlertThreshold('');
+      setAlertNote('');
+    }
   };
 
-  const selectedSymbolMark = tickers[alertSymbol]?.price ?? null;
+  const showSymbolPicker = SYMBOL_REQUIRED_RULES.has(alertType) || SYMBOL_OPTIONAL_RULES.has(alertType);
+  const selectedSymbolMark = alertSymbol !== 'ANY' ? tickers[alertSymbol]?.price ?? null : null;
 
   return (
     <div className="space-y-5">
@@ -643,7 +763,18 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 Discord Webhook URL (HTTPS only, optional)
               </label>
               <span className="text-[11px] font-mono text-text-muted">
-                Telegram: {config.telegramEnabled ? 'Configured' : 'Env Unset'}
+                Telegram:{' '}
+                {notifSettings
+                  ? notifSettings.telegramConfigured
+                    ? notifSettings.telegramEnabled
+                      ? notifSettings.telegramSource === 'STORED'
+                        ? 'Encrypted DB'
+                        : 'Environment'
+                      : 'Paused'
+                    : 'Not Configured'
+                  : config.telegramEnabled
+                    ? 'Configured'
+                    : 'Not Configured'}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -730,21 +861,101 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
       {/* Bybit Health, Manual Ops & Mobile Slide-to-Confirm Kill Switch */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3">
-          <h2 className="text-sm font-semibold text-text-primary">
-            Bybit V5 Health & Portfolio Ops
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-text-primary">
+              Market Feed Health &amp; Portfolio Ops
+            </h2>
+            <span className="font-mono text-[11px] text-text-muted">
+              Preferred: {wsHealth.preferredFeed ?? 'AUTO'}
+            </span>
+          </div>
+
+          {onSelectMarketFeed && (
+            <div className="rounded-md border border-border-subtle bg-surface p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-text-secondary">
+                  Public Market WebSocket Source
+                </span>
+                {switchingMarketFeed && (
+                  <span className="font-mono text-[10px] text-accent-primary">Switching...</span>
+                )}
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Public market WebSocket source"
+                className="grid grid-cols-3 gap-1.5"
+              >
+                {(
+                  [
+                    { value: 'AUTO', label: 'Auto (Bybit → OKX)' },
+                    { value: 'BYBIT', label: 'Bybit V5 WS' },
+                    { value: 'OKX', label: 'OKX V5 Live' },
+                  ] as const
+                ).map((opt) => {
+                  const active = (wsHealth.preferredFeed ?? 'AUTO') === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={switchingMarketFeed}
+                      data-testid={`risk-feed-select-${opt.value.toLowerCase()}`}
+                      onClick={() =>
+                        void runAction(
+                          `feed-${opt.value}`,
+                          () => onSelectMarketFeed(opt.value),
+                          `Switched public market feed preference to ${opt.label}.`
+                        )
+                      }
+                      className={`rounded-md border px-2 py-1.5 text-[11px] font-semibold transition-colors min-h-[34px] disabled:opacity-50 ${
+                        active
+                          ? 'border-accent-primary bg-accent-primary/20 text-text-primary'
+                          : 'border-border-subtle bg-surface-elevated text-text-secondary hover:text-text-primary hover:bg-surface-hover'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             <div className="rounded-md border border-border-subtle bg-surface p-2.5">
-              <span className="block text-[11px] text-text-muted">Public WS Feed</span>
+              <span className="block text-[11px] text-text-muted">Public Market Feed</span>
               <span
                 className={`font-mono font-semibold ${
-                  wsHealth.publicWsConnected ? 'text-semantic-green' : 'text-semantic-red'
+                  wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK' && wsHealth.publicWsConnected
+                    ? (wsHealth.preferredFeed ?? 'AUTO') === 'OKX'
+                      ? 'text-semantic-green'
+                      : 'text-semantic-amber'
+                    : wsHealth.feedSource === 'SIMULATED_FALLBACK'
+                      ? 'text-semantic-amber'
+                      : wsHealth.publicWsConnected
+                        ? 'text-semantic-green'
+                        : 'text-semantic-red'
                 }`}
               >
-                {wsHealth.publicWsConnected ? 'Connected' : 'Disconnected'}
+                {wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK' && wsHealth.publicWsConnected
+                  ? (wsHealth.preferredFeed ?? 'AUTO') === 'OKX'
+                    ? 'OKX V5 Live'
+                    : 'OKX Fallback Live'
+                  : wsHealth.feedSource === 'SIMULATED_FALLBACK'
+                    ? 'Simulated Fallback'
+                    : wsHealth.publicWsConnected
+                      ? 'Bybit WS Connected'
+                      : 'Bybit WS Disconnected'}
               </span>
-              <span className="block text-[11px] text-text-muted mt-0.5 truncate">
-                {wsHealth.feedSource}
+              <span className="block text-[11px] text-text-muted mt-0.5 truncate" title={wsHealth.feedSource}>
+                {wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK'
+                  ? (wsHealth.preferredFeed ?? 'AUTO') === 'OKX'
+                    ? 'Selected: OKX V5 USDT-Perp'
+                    : 'Bybit WS unavailable · OKX V5'
+                  : wsHealth.feedSource === 'SIMULATED_FALLBACK'
+                    ? 'Bybit & OKX unreachable'
+                    : wsHealth.feedSource}
               </span>
             </div>
 
@@ -881,9 +1092,158 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
         </section>
       </div>
 
-      {/* Custom Price & Drawdown Alerts */}
+      {/* Unified Telegram & UTA Alert Channels */}
+      {onUpdateNotificationSettings && (
+        <section
+          aria-label="Telegram and UTA alert channels"
+          data-testid="notification-channels-section"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-text-primary">
+                Telegram &amp; UTA Notification Channels
+              </h2>
+              <p className="text-xs text-text-muted">
+                Encrypted with AES-256-GCM in SQLite (falls back to environment variables if unset). Shared across Single-Strategy, Risk, AI Desk, and UTA 7-Engine Portfolio alerts.
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-text-muted whitespace-nowrap">
+              Telegram:{' '}
+              <strong
+                className={
+                  notifSettings?.telegramConfigured
+                    ? 'text-semantic-green'
+                    : 'text-text-secondary'
+                }
+              >
+                {notifSettings?.telegramSource === 'STORED'
+                  ? 'Encrypted DB'
+                  : notifSettings?.telegramSource === 'ENV'
+                    ? 'Environment'
+                    : 'Not Configured'}
+              </strong>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="tg-bot-token" className="block text-xs text-text-muted mb-1">
+                Telegram Bot Token {notifSettings?.telegramBotTokenMasked ? `(${notifSettings.telegramBotTokenMasked})` : ''}
+              </label>
+              <input
+                id="tg-bot-token"
+                type="password"
+                autoComplete="off"
+                value={telegramBotTokenInput}
+                onChange={(e) => setTelegramBotTokenInput(e.target.value)}
+                placeholder={
+                  notifSettings?.telegramConfigured
+                    ? 'Leave blank to keep stored token'
+                    : '123456789:AA...'
+                }
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary placeholder:text-text-muted min-h-[40px]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="tg-chat-id" className="block text-xs text-text-muted mb-1">
+                Telegram Chat ID {notifSettings?.telegramChatIdMasked ? `(${notifSettings.telegramChatIdMasked})` : ''}
+              </label>
+              <input
+                id="tg-chat-id"
+                type="text"
+                autoComplete="off"
+                value={telegramChatIdInput}
+                onChange={(e) => setTelegramChatIdInput(e.target.value)}
+                placeholder={
+                  notifSettings?.telegramConfigured
+                    ? 'Leave blank to keep stored chat ID'
+                    : '-1001234567890'
+                }
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary placeholder:text-text-muted min-h-[40px]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="uta-discord-override" className="block text-xs text-text-muted mb-1">
+                UTA Dedicated Discord Webhook (optional override)
+              </label>
+              <input
+                id="uta-discord-override"
+                type="url"
+                value={utaDiscordWebhookUrl}
+                onChange={(e) => setUtaDiscordWebhookUrl(e.target.value)}
+                placeholder="Uses primary Discord webhook if blank"
+                className="w-full rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-mono text-text-primary placeholder:text-text-muted min-h-[40px]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <label className="flex items-start gap-2 rounded-md border border-border-subtle bg-surface px-3 py-2 cursor-pointer min-h-[40px]">
+              <input
+                type="checkbox"
+                checked={telegramEnabled}
+                onChange={(e) => setTelegramEnabled(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-accent-primary shrink-0"
+              />
+              <span className="text-[11px] leading-snug text-text-secondary">
+                <strong className="font-medium text-text-primary">Enable Telegram Delivery</strong> — Dispatch alerts, circuit breakers, and AI Desk briefings to Telegram.
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2 rounded-md border border-border-subtle bg-surface px-3 py-2 cursor-pointer min-h-[40px]">
+              <input
+                type="checkbox"
+                checked={shareChannelsWithUta}
+                onChange={(e) => setShareChannelsWithUta(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-accent-primary shrink-0"
+              />
+              <span className="text-[11px] leading-snug text-text-secondary">
+                <strong className="font-medium text-text-primary">Share Channels with UTA 7-Engine</strong> — Route UTA emergency flattens and live alerts to Discord &amp; Telegram.
+              </span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2">
+              {notifSettings?.telegramSource === 'STORED' && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleSaveNotificationChannels(true)}
+                  className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-muted hover:text-semantic-red hover:border-semantic-red/40 disabled:opacity-40 whitespace-nowrap min-h-[38px]"
+                >
+                  Clear Stored Telegram
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyAction === 'test-alert'}
+                onClick={() => void handleTestAlertClick()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap min-h-[38px]"
+              >
+                <BellRing className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{busyAction === 'test-alert' ? 'Testing...' : 'Send Test Alert'}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleSaveNotificationChannels(false)}
+              className="rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 whitespace-nowrap min-h-[38px]"
+            >
+              {busyAction === 'save-channels' ? 'Saving...' : 'Save Channels'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Custom Market, Risk, Funding, MMR & System Alerts */}
       <section
-        aria-label="Custom price and drawdown alerts"
+        aria-label="Custom alert rules"
         data-testid="custom-alerts-section"
         className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-4"
       >
@@ -892,11 +1252,11 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             <div className="flex items-center gap-2">
               <Bell className="h-4 w-4 text-accent-primary shrink-0" aria-hidden="true" />
               <h2 className="text-sm font-semibold text-text-primary">
-                Custom Price &amp; Drawdown Alerts
+                Custom Alert Rules
               </h2>
             </div>
             <p className="text-xs text-text-muted mt-0.5">
-              Evaluated live on every price tick. Triggers in-app banners and Discord/Telegram webhooks with per-rule cooldowns.
+              Evaluated live on price ticks and 10-second risk heartbeats (funding, UTA MMR, WS health, and position PnL %). Persisted to Notification Center and Discord/Telegram.
             </p>
           </div>
           <span className="font-mono text-xs text-text-muted">
@@ -916,26 +1276,42 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             <select
               id="alert-rule-type"
               value={alertType}
-              onChange={(e) => setAlertType(e.target.value as AlertRuleType)}
+              onChange={(e) => {
+                const nextType = e.target.value as AlertRuleType;
+                setAlertType(nextType);
+                if (SYMBOL_REQUIRED_RULES.has(nextType) && alertSymbol === 'ANY') {
+                  setAlertSymbol(alertSymbolOptions[0] ?? 'BTCUSDT');
+                } else if (SYMBOL_OPTIONAL_RULES.has(nextType)) {
+                  setAlertSymbol('ANY');
+                }
+              }}
               className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs text-text-primary min-h-[38px]"
             >
               <option value="PRICE_ABOVE">Price Above (≥)</option>
               <option value="PRICE_BELOW">Price Below (≤)</option>
               <option value="DRAWDOWN_ABOVE">Drawdown Above (%)</option>
+              <option value="FUNDING_ABS_ABOVE">Abs Funding Rate Above (%)</option>
+              <option value="MMR_ABOVE">UTA MMR Above (%)</option>
+              <option value="WS_DISCONNECT">WS Disconnect Duration (sec)</option>
+              <option value="POSITION_PNL_PCT_ABOVE">Position uPnL Above (+%)</option>
+              <option value="POSITION_PNL_PCT_BELOW">Position uPnL Below (-%)</option>
             </select>
           </div>
 
-          {alertType !== 'DRAWDOWN_ABOVE' && (
+          {showSymbolPicker && (
             <div>
               <label htmlFor="alert-rule-symbol" className="block text-[11px] text-text-muted mb-1">
-                Symbol
+                Symbol {SYMBOL_OPTIONAL_RULES.has(alertType) ? '(optional)' : ''}
               </label>
               <select
                 id="alert-rule-symbol"
                 value={alertSymbol}
-                onChange={(e) => setAlertSymbol(e.target.value as TradingSymbol)}
+                onChange={(e) => setAlertSymbol(e.target.value)}
                 className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono text-text-primary min-h-[38px]"
               >
+                {SYMBOL_OPTIONAL_RULES.has(alertType) && (
+                  <option value="ANY">Any Symbol</option>
+                )}
                 {alertSymbolOptions.map((sym) => (
                   <option key={sym} value={sym}>
                     {sym}
@@ -949,7 +1325,17 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             <label htmlFor="alert-rule-threshold" className="block text-[11px] text-text-muted mb-1">
               {alertType === 'DRAWDOWN_ABOVE'
                 ? 'Drawdown (%)'
-                : `Price (${selectedSymbolMark ? `Mark ${formatPrice(alertSymbol, selectedSymbolMark)}` : 'USDT'})`}
+                : alertType === 'FUNDING_ABS_ABOVE'
+                  ? '|Funding| (%/8h)'
+                  : alertType === 'MMR_ABOVE'
+                    ? 'UTA MMR (%)'
+                    : alertType === 'WS_DISCONNECT'
+                      ? 'Disconnect (sec)'
+                      : alertType === 'POSITION_PNL_PCT_ABOVE'
+                        ? 'Position Gain (+%)'
+                        : alertType === 'POSITION_PNL_PCT_BELOW'
+                          ? 'Position Loss (-%)'
+                          : `Price (${selectedSymbolMark ? `Mark ${formatPrice(alertSymbol, selectedSymbolMark)}` : 'USDT'})`}
             </label>
             <input
               id="alert-rule-threshold"
@@ -962,9 +1348,23 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
               placeholder={
                 alertType === 'DRAWDOWN_ABOVE'
                   ? '5.0'
-                  : selectedSymbolMark
-                    ? String(Number((selectedSymbolMark * (alertType === 'PRICE_ABOVE' ? 1.03 : 0.97)).toPrecision(5)))
-                    : '75000'
+                  : alertType === 'FUNDING_ABS_ABOVE'
+                    ? '0.05'
+                    : alertType === 'MMR_ABOVE'
+                      ? '55'
+                      : alertType === 'WS_DISCONNECT'
+                        ? '60'
+                        : alertType === 'POSITION_PNL_PCT_ABOVE' || alertType === 'POSITION_PNL_PCT_BELOW'
+                          ? '10'
+                          : selectedSymbolMark
+                            ? String(
+                                Number(
+                                  (
+                                    selectedSymbolMark * (alertType === 'PRICE_ABOVE' ? 1.03 : 0.97)
+                                  ).toPrecision(5)
+                                )
+                              )
+                            : '75000'
               }
               className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-mono tabular-nums text-text-primary min-h-[38px]"
             />
@@ -985,7 +1385,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             />
           </div>
 
-          <div className={alertType === 'DRAWDOWN_ABOVE' ? 'lg:col-span-2' : ''}>
+          <div className={!showSymbolPicker ? 'lg:col-span-2' : ''}>
             <label htmlFor="alert-rule-note" className="block text-[11px] text-text-muted mb-1">
               Note (optional)
             </label>
@@ -995,7 +1395,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
               maxLength={120}
               value={alertNote}
               onChange={(e) => setAlertNote(e.target.value)}
-              placeholder="Breakout watch, hedge trigger..."
+              placeholder="Breakout watch, funding spike, margin guard..."
               className="w-full rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs text-text-primary placeholder:text-text-muted min-h-[38px]"
             />
           </div>
@@ -1015,19 +1415,14 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
         {/* Active Rules List */}
         {alertRules.length === 0 ? (
           <div className="rounded-md border border-dashed border-border-strong bg-surface px-4 py-4 text-center text-xs text-text-muted">
-            No custom alert rules configured yet. Add a price level or drawdown threshold above to receive real-time alerts.
+            No custom alert rules configured yet. Add a price, drawdown, funding, MMR, WS disconnect, or position PnL threshold above.
           </div>
         ) : (
           <>
             {/* Mobile Stacked Cards */}
             <div className="sm:hidden space-y-2">
               {alertRules.map((rule) => {
-                const conditionLabel =
-                  rule.ruleType === 'DRAWDOWN_ABOVE'
-                    ? `Drawdown ≥ ${rule.threshold.toFixed(1)}%`
-                    : `${rule.symbol ?? ''} ${rule.ruleType === 'PRICE_ABOVE' ? '≥' : '≤'} ${
-                        rule.symbol ? formatPrice(rule.symbol, rule.threshold) : rule.threshold
-                      }`;
+                const conditionLabel = formatAlertRuleCondition(rule);
 
                 return (
                   <div
@@ -1055,7 +1450,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                               rule.enabled ? 'Alert rule paused.' : 'Alert rule enabled.'
                             )
                           }
-                          className={`rounded border px-2 py-1 text-[11px] font-medium min-h-[30px] ${
+                          className={`rounded border px-2.5 py-1 text-[11px] font-medium min-h-[40px] ${
                             rule.enabled
                               ? 'border-semantic-green/40 bg-semantic-green-muted/40 text-semantic-green'
                               : 'border-border-strong bg-surface-elevated text-text-muted'
@@ -1073,7 +1468,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                               'Alert rule deleted.'
                             )
                           }
-                          className="rounded border border-border-strong bg-surface-elevated p-1.5 text-text-muted hover:text-semantic-red min-h-[30px]"
+                          className="rounded border border-border-strong bg-surface-elevated p-2 text-text-muted hover:text-semantic-red min-h-[40px] min-w-[40px] flex items-center justify-center"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
@@ -1106,12 +1501,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-border-subtle/60">
                   {alertRules.map((rule) => {
-                    const conditionLabel =
-                      rule.ruleType === 'DRAWDOWN_ABOVE'
-                        ? `Drawdown ≥ ${rule.threshold.toFixed(1)}%`
-                        : `${rule.symbol ?? ''} ${rule.ruleType === 'PRICE_ABOVE' ? '≥' : '≤'} ${
-                            rule.symbol ? formatPrice(rule.symbol, rule.threshold) : rule.threshold
-                          }`;
+                    const conditionLabel = formatAlertRuleCondition(rule);
 
                     return (
                       <tr key={rule.id} className="hover:bg-surface-hover/40">
@@ -1192,7 +1582,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
                 key={lvl}
                 type="button"
                 onClick={() => setLogLevelFilter(lvl)}
-                className={`rounded px-2.5 py-1 text-[11px] font-mono transition-colors min-h-[34px] ${
+                className={`rounded px-2.5 py-1 text-[11px] font-mono transition-colors min-h-[38px] sm:min-h-[34px] ${
                   logLevelFilter === lvl
                     ? 'bg-accent-primary text-text-primary'
                     : 'border border-border-subtle bg-surface text-text-muted hover:text-text-primary'
@@ -1204,7 +1594,7 @@ export const RiskLogsView: React.FC<RiskLogsViewProps> = ({
             <button
               type="button"
               onClick={handleExportLogsCsv}
-              className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[34px]"
+              className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[38px] sm:min-h-[34px]"
             >
               <Download className="h-3 w-3" aria-hidden="true" />
               <span>Export CSV</span>

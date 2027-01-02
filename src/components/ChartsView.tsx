@@ -17,26 +17,13 @@ import {
   type Timeframe,
   type TradingSymbol,
 } from '../../shared/schemas/trading';
+import {
+  SUPPORTED_TIMEFRAMES,
+  timeframeToSeconds,
+} from '../../shared/utils/timeframes';
 import { formatPrice, getChartPalette } from '../utils/format';
 import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
 import { ErrorRetryBanner } from './StateViews';
-
-const CHART_TIMEFRAMES: readonly Timeframe[] = ['1H', '2H', '4H', '12H', '1D'];
-
-function timeframeToSeconds(tf: Timeframe): number {
-  switch (tf) {
-    case '1H':
-      return 3600;
-    case '2H':
-      return 7200;
-    case '4H':
-      return 14400;
-    case '12H':
-      return 43200;
-    case '1D':
-      return 86400;
-  }
-}
 
 function getSymbolChartPrecision(symbol: TradingSymbol): { precision: number; minMove: number } {
   if (symbol === 'DOGEUSDT') return { precision: 5, minMove: 0.00001 };
@@ -82,6 +69,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
   const [showLevels, setShowLevels] = useState(true);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fetchSeqRef = useRef<number>(0);
 
   useEffect(() => {
     if (!availableSymbols.includes(symbol) && availableSymbols.length > 0) {
@@ -89,32 +77,38 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
     }
   }, [availableSymbols, symbol]);
 
+  const defaultSymbolTimeframe: Timeframe =
+    state.sleeves.find((s) => s.symbol === symbol)?.timeframe ??
+    state.config.btcTimeframeOverride ??
+    '4H';
+
   useEffect(() => {
-    const matchingSleeve = state.sleeves.find((s) => s.symbol === symbol);
-    if (matchingSleeve) {
-      setTimeframe(matchingSleeve.timeframe);
-    } else if (state.config.btcTimeframeOverride) {
-      setTimeframe(state.config.btcTimeframeOverride);
-    }
-  }, [symbol, state.sleeves, state.config.btcTimeframeOverride]);
+    setTimeframe(defaultSymbolTimeframe);
+  }, [symbol, defaultSymbolTimeframe]);
 
   const effectiveTf: Timeframe = timeframe;
 
   const loadChart = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const accountQuery = `&accountId=${encodeURIComponent(state.selectedAccountId)}`;
       const res = await fetch(`/api/candles/${symbol}?timeframe=${effectiveTf}${accountQuery}`);
+      if (seq !== fetchSeqRef.current) return;
       if (!res.ok) {
         throw new Error(`Failed to fetch chart data (${res.status})`);
       }
       const data = (await res.json()) as ChartPayload;
+      if (seq !== fetchSeqRef.current) return;
       setPayload(data);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to load candles');
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [symbol, effectiveTf, state.selectedAccountId]);
 
@@ -371,7 +365,7 @@ export const ChartsView: React.FC<ChartsViewProps> = ({ state }) => {
             )}
 
             <div className="flex items-center gap-1 w-full sm:w-auto overflow-x-auto no-scrollbar sm:ml-1 sm:pl-2 sm:border-l sm:border-border-subtle">
-              {CHART_TIMEFRAMES.map((tf) => (
+              {SUPPORTED_TIMEFRAMES.map((tf) => (
                 <button
                   key={tf}
                   type="button"

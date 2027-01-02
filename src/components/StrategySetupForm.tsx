@@ -30,6 +30,7 @@ import {
   type Timeframe,
   type TradingSymbol,
 } from '../../shared/schemas/trading';
+import { SUPPORTED_TIMEFRAMES } from '../../shared/utils/timeframes';
 import {
   collectStrategyDrivenSymbols,
   summarizeCoverageForTimeframe,
@@ -37,7 +38,7 @@ import {
   type StrategySetupDraft,
 } from '../utils/strategySetup';
 
-const TIMEFRAMES: readonly Timeframe[] = ['1H', '2H', '4H', '12H', '1D'];
+const TIMEFRAMES = SUPPORTED_TIMEFRAMES;
 const RANK_BY_OPTIONS: readonly { value: StrategyRankBy; label: string }[] = [
   { value: 'LOSER_RET_24H', label: 'Worst 24h Losers' },
   { value: 'QV_LOW_ATR', label: 'Quote Vol / Low ATR' },
@@ -267,7 +268,7 @@ export const StrategySetupForm: React.FC<StrategySetupFormProps> = ({
           <div
             role="tablist"
             aria-label="Strategy source type"
-            className="inline-flex rounded-md border border-border-strong bg-surface p-0.5 self-start sm:self-auto"
+            className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-md border border-border-strong bg-surface p-0.5 self-start sm:self-auto"
           >
             {(
               [
@@ -284,7 +285,7 @@ export const StrategySetupForm: React.FC<StrategySetupFormProps> = ({
                 aria-selected={draft.sourceMode === val}
                 data-testid={`${idPrefix}-source-${val.toLowerCase()}`}
                 onClick={() => handleSourceModeSwitch(val)}
-                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap min-h-[30px] ${
+                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[38px] sm:min-h-[32px] ${
                   draft.sourceMode === val
                     ? 'bg-accent-primary text-text-primary'
                     : 'text-text-muted hover:text-text-primary'

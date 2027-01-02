@@ -11,11 +11,15 @@ import {
   type AgentReport,
   type AgentRole,
   type AgentRun,
+  type AiDeskSchedule,
   type BotConfig,
   type ProposalDiffItem,
   type SleeveState,
+  type UpdateAiDeskScheduleInput,
   type UpdateBotConfigInput,
 } from '../../../shared/schemas/trading';
+import { UtaSleeveIdSchema, type UtaSleeveId } from '../../../shared/schemas/utaPortfolioSpec';
+import type { AlertService } from '../alerts/alertService';
 import type { ExecutionRepository } from '../execution/executionRepository';
 import type { ExecutionService } from '../execution/executionService';
 import type { MarketDataService } from '../market-data/marketDataService';
@@ -23,6 +27,44 @@ import type { PortfolioService } from '../portfolio/portfolioService';
 import type { AgentRepository } from './agentRepository';
 
 export const AI_DESK_MODEL = 'gemini-helium';
+
+export interface UtaDeskTelemetrySummary {
+  mode: string;
+  enabled: boolean;
+  grossTargetLeverage: number;
+  paperEquityUsdt: number;
+  paperSpotBtcQty: number;
+  latestMmrPct: number | null;
+  openPositions: Array<{
+    sleeveId: UtaSleeveId;
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    notionalUsdt: number;
+    unrealizedPnlUsdt: number;
+    effectiveLeverage: number;
+  }>;
+  sleeves: Array<{
+    sleeveId: UtaSleeveId;
+    code: string;
+    enabled: boolean;
+    weight: number;
+    marginMode: string;
+  }>;
+  recentActions: Array<{
+    timestamp: number;
+    sleeveId: string;
+    category: string;
+    outcome: string;
+    symbol: string | null;
+    summary: string;
+  }>;
+}
+
+export interface UtaDeskBridge {
+  getTelemetrySummary(): UtaDeskTelemetrySummary;
+  toggleSleeve(sleeveId: UtaSleeveId, enabled: boolean): void;
+  updateSleeveWeight(sleeveId: UtaSleeveId, weight: number): void;
+}
 
 const ALLOWED_CONFIG_MUTATION_KEYS = new Set<keyof UpdateBotConfigInput>([
   'riskProfile',
@@ -93,6 +135,8 @@ const RawGeminiProposalSchema = z.object({
   configPatch: z.record(z.string(), z.unknown()).optional(),
   sleeveId: z.string().optional(),
   enabled: z.boolean().optional(),
+  utaSleeveId: z.string().optional(),
+  utaWeight: z.number().optional(),
 });
 
 export type RawGeminiProposal = z.infer<typeof RawGeminiProposalSchema>;
@@ -118,7 +162,8 @@ export interface ValidatedProposalResult {
 export function validateAndBuildProposalDiff(
   raw: RawGeminiProposal,
   currentConfig: BotConfig,
-  sleeves: SleeveState[]
+  sleeves: SleeveState[],
+  utaSummary?: UtaDeskTelemetrySummary | null
 ): ValidatedProposalResult {
   if (raw.actionType === 'UPDATE_CONFIG') {
     const rawPatch = raw.configPatch;
@@ -254,6 +299,68 @@ export function validateAndBuildProposalDiff(
     };
   }
 
+  if (raw.actionType === 'UTA_TOGGLE_SLEEVE') {
+    const parsedId = UtaSleeveIdSchema.safeParse(raw.utaSleeveId ?? raw.sleeveId);
+    if (!parsedId.success || typeof raw.enabled !== 'boolean') {
+      return { valid: false, reason: 'UTA_TOGGLE_SLEEVE requires valid utaSleeveId and boolean enabled' };
+    }
+    if (!utaSummary) {
+      return { valid: false, reason: 'UTA portfolio telemetry unavailable' };
+    }
+    const sleeve = utaSummary.sleeves.find((s) => s.sleeveId === parsedId.data);
+    if (!sleeve) {
+      return { valid: false, reason: `Unknown UTA sleeve ${parsedId.data}` };
+    }
+    if (sleeve.enabled === raw.enabled) {
+      return { valid: false, reason: `UTA sleeve ${sleeve.code} is already ${raw.enabled ? 'enabled' : 'disabled'}` };
+    }
+    return {
+      valid: true,
+      normalizedPayload: { utaSleeveId: sleeve.sleeveId, enabled: raw.enabled },
+      diffPreview: [
+        {
+          field: `UTA:${sleeve.sleeveId}`,
+          label: `UTA Sleeve ${sleeve.code}`,
+          before: sleeve.enabled ? 'Enabled' : 'Disabled',
+          after: raw.enabled ? 'Enabled' : 'Disabled',
+        },
+      ],
+    };
+  }
+
+  if (raw.actionType === 'UTA_UPDATE_SLEEVE_WEIGHT') {
+    const parsedId = UtaSleeveIdSchema.safeParse(raw.utaSleeveId ?? raw.sleeveId);
+    if (!parsedId.success || typeof raw.utaWeight !== 'number' || !Number.isFinite(raw.utaWeight)) {
+      return { valid: false, reason: 'UTA_UPDATE_SLEEVE_WEIGHT requires valid utaSleeveId and numeric utaWeight' };
+    }
+    const nextWeight = Number(raw.utaWeight.toFixed(2));
+    if (nextWeight < 0 || nextWeight > 3.0) {
+      return { valid: false, reason: 'UTA sleeve weight must be between 0.0 and 3.0' };
+    }
+    if (!utaSummary) {
+      return { valid: false, reason: 'UTA portfolio telemetry unavailable' };
+    }
+    const sleeve = utaSummary.sleeves.find((s) => s.sleeveId === parsedId.data);
+    if (!sleeve) {
+      return { valid: false, reason: `Unknown UTA sleeve ${parsedId.data}` };
+    }
+    if (Math.abs(sleeve.weight - nextWeight) < 0.01) {
+      return { valid: false, reason: `UTA sleeve ${sleeve.code} weight is already ${sleeve.weight}x` };
+    }
+    return {
+      valid: true,
+      normalizedPayload: { utaSleeveId: sleeve.sleeveId, weight: nextWeight },
+      diffPreview: [
+        {
+          field: `UTA:${sleeve.sleeveId}.weight`,
+          label: `UTA ${sleeve.code} Target Weight`,
+          before: `${sleeve.weight.toFixed(2)}x`,
+          after: `${nextWeight.toFixed(2)}x`,
+        },
+      ],
+    };
+  }
+
   return { valid: false, reason: `Unsupported action type` };
 }
 
@@ -324,7 +431,14 @@ const DESK_JSON_SCHEMA = {
           },
           actionType: {
             type: 'string',
-            enum: ['UPDATE_CONFIG', 'TOGGLE_SLEEVE', 'REBALANCE_SLEEVES', 'PAUSE_BOT'],
+            enum: [
+              'UPDATE_CONFIG',
+              'TOGGLE_SLEEVE',
+              'REBALANCE_SLEEVES',
+              'PAUSE_BOT',
+              'UTA_TOGGLE_SLEEVE',
+              'UTA_UPDATE_SLEEVE_WEIGHT',
+            ],
           },
           title: { type: 'string' },
           rationale: { type: 'string' },
@@ -364,7 +478,16 @@ const DESK_JSON_SCHEMA = {
           },
           enabled: {
             type: 'boolean',
-            description: 'Required when actionType is TOGGLE_SLEEVE.',
+            description: 'Required when actionType is TOGGLE_SLEEVE or UTA_TOGGLE_SLEEVE.',
+          },
+          utaSleeveId: {
+            type: 'string',
+            enum: ['SPOT_BTC', 'TREND_L', 'FLSH_R2', 'FLSH_Z25', 'IDLS_V3', 'PFADE', 'XS_14D'],
+            description: 'Required when actionType is UTA_TOGGLE_SLEEVE or UTA_UPDATE_SLEEVE_WEIGHT.',
+          },
+          utaWeight: {
+            type: 'number',
+            description: 'Required when actionType is UTA_UPDATE_SLEEVE_WEIGHT (0.0 to 3.0).',
           },
         },
         required: ['agentRole', 'actionType', 'title', 'rationale', 'expectedImpact'],
@@ -374,11 +497,11 @@ const DESK_JSON_SCHEMA = {
   required: ['posture', 'executiveSummary', 'reports', 'proposals'],
 };
 
-const SYSTEM_INSTRUCTION = `You are the Chief Quantitative Desk Orchestrator for ApexSleeve, a Bybit V5 USDT Perpetual multi-sleeve automated trading platform.
+const SYSTEM_INSTRUCTION = `You are the Chief Quantitative Desk Orchestrator for ApexSleeve, a Bybit V5 USDT Perpetual multi-sleeve automated trading platform with an integrated UTA 7-Engine Portfolio.
 Coordinate four specialized institutional desk agents in one structured JSON review using ONLY the provided live telemetry snapshot:
 1. MARKET_RESEARCH ("Market Research"): Analyze BTC/ETH/SOL/DOGE 24h momentum, EMA20 vs EMA200 trend regime, ATR volatility regime, and L1 orderbook spread & bid/ask imbalance.
-2. STRATEGY_VALIDATION ("Strategy Validation"): Audit Engine A (Keltner Breakout) vs Engine B (Supertrend + EMA200) signal alignment, closed-trade win rate, profit factor, R-multiples, and lockout states per sleeve.
-3. RISK_MANAGEMENT ("Risk Management"): Audit active gross leverage vs cap, daily drawdown proximity, net symbol exposure drift, sleeve allocation dispersion, and stop-loss ATR sizing.
+2. STRATEGY_VALIDATION ("Strategy Validation"): Audit Engine A (Keltner Breakout) vs Engine B (Supertrend + EMA200) signal alignment, plus UTA 7-Engine sleeves (SPOT_BTC, TREND_L, FLSH_R2, FLSH_Z25, IDLS_V3, PFADE, XS_14D) when UTA telemetry is present, closed-trade win rate, profit factor, R-multiples, and lockout states.
+3. RISK_MANAGEMENT ("Risk Management"): Audit active gross leverage vs cap, UTA maintenance margin rate (MMR) and gross target leverage when present, daily drawdown proximity, net symbol exposure drift, sleeve allocation dispersion, and stop-loss ATR sizing.
 4. EXECUTION_AUDIT ("Execution Audit"): Audit current execution algorithm (MARKET, POST_ONLY_LIMIT, POST_ONLY_CHASE, TWAP_SLICE), maker fill ratio, average slippage in bps/USDT, estimated maker fee savings, chase attempts, and L1 spread tightness.
 
 Rules:
@@ -386,11 +509,33 @@ Rules:
 - Produce exactly 4 reports — one for each role: MARKET_RESEARCH, STRATEGY_VALIDATION, RISK_MANAGEMENT, EXECUTION_AUDIT.
 - Each report must have 2-4 crisp bullet findings and 2-3 keyMetrics with concise labels and numeric/status values.
 - Produce 1-4 actionable, high-conviction proposals that actually CHANGE current values (never propose no-op changes that equal current config or current sleeve status).
+- When uta7EnginePortfolio telemetry is present, you may propose UTA_TOGGLE_SLEEVE (utaSleeveId + enabled) or UTA_UPDATE_SLEEVE_WEIGHT (utaSleeveId + utaWeight between 0.0 and 3.0).
 - Respect strict config bounds: riskPerTradePct (0.5-25), maxLeverage (1-25), slAtrMultiplier (0.5-6), slMinDistancePct (0.5-10, must be < slMaxDistancePct), slMaxDistancePct (2-25), tpRMultiple (1-10), trailingAtrMultiplier (1-6), postOnlyTimeoutSec (5-120), chaseMaxAttempts (1-10), chaseIntervalSec (2-30), chaseMaxDriftBps (5-100), twapSlices (2-8), twapIntervalSec (5-60), maxDailyDrawdownPct (1-50), maxGrossLeverageCap (1-25).
 - Operators manually review and click Approve on every proposal. Keep rationales crisp and institutional.`;
 
+export function formatAiDeskBriefing(run: AgentRun, accountName: string): string {
+  const lines: string[] = [
+    `ApexSleeve AI Desk Briefing — ${accountName}`,
+    `Posture: ${run.posture} | Trigger: ${run.trigger} | ${new Date(run.createdAt).toISOString()}`,
+    '',
+    run.executiveSummary,
+    '',
+    'Specialist Verdicts:',
+    ...run.reports.map((r) => `• ${r.title} [${r.severity}]: ${r.verdict}`),
+  ];
+  if (run.proposals.length > 0) {
+    lines.push('', `Governance Proposals (${run.proposals.length}):`);
+    for (const p of run.proposals) {
+      const diff = p.diffPreview.map((d) => `${d.label}: ${d.before} -> ${d.after}`).join('; ');
+      lines.push(`• [${p.status}] ${p.title}${diff ? ` (${diff})` : ''}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 export class MultiAgentDeskService {
   private onStateChanged?: () => void;
+  private utaBridge?: UtaDeskBridge;
 
   constructor(
     private readonly agentRepo: AgentRepository,
@@ -404,15 +549,73 @@ export class MultiAgentDeskService {
     this.onStateChanged = listener;
   }
 
+  public setUtaBridge(bridge: UtaDeskBridge): void {
+    this.utaBridge = bridge;
+  }
+
   public getRecentRuns(limit: number = 12): AgentRun[] {
     return this.agentRepo.getRecentRuns(limit);
+  }
+
+  public getRunById(runId: string): AgentRun | null {
+    return this.agentRepo.getRunById(runId);
   }
 
   public getPendingProposalCount(): number {
     return this.agentRepo.getPendingProposalCount();
   }
 
-  private buildTelemetrySnapshot(): Record<string, unknown> {
+  public getSchedule(): AiDeskSchedule {
+    return this.agentRepo.getSchedule();
+  }
+
+  public updateSchedule(patch: UpdateAiDeskScheduleInput): AiDeskSchedule {
+    const updated = this.agentRepo.upsertSchedule(patch);
+    this.portfolio.log(
+      'INFO',
+      'AIDesk',
+      `Updated AI Desk schedule: enabled=${String(updated.enabled)}, cadence=${updated.cadence}, utcHour=${updated.utcHour}, includeUta=${String(updated.includeUta)}`
+    );
+    this.onStateChanged?.();
+    return updated;
+  }
+
+  public markScheduleExecuted(nowMs: number = Date.now()): AiDeskSchedule {
+    return this.agentRepo.markScheduleRun(nowMs);
+  }
+
+  public async dispatchRunBriefing(
+    runId: string,
+    alertService: AlertService,
+    accountName: string,
+    options?: { recordLocalNotification?: boolean }
+  ): Promise<{
+    ok: boolean;
+    sent: boolean;
+    message: string;
+    channels: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>;
+  }> {
+    const run = this.agentRepo.getRunById(runId);
+    if (!run) {
+      const err = new Error(`AI Desk run ${runId} not found`);
+      (err as Error & { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+    const text = formatAiDeskBriefing(run, accountName);
+    const title = `AI Desk ${run.posture} Review (${accountName})`;
+    const res = await alertService.sendBriefing(title, text, options);
+    this.portfolio.log(
+      res.ok ? 'INFO' : 'WARN',
+      'AIDesk',
+      `Dispatched AI Desk briefing (${run.id.slice(0, 8)}): ${res.message}`
+    );
+    return res;
+  }
+
+  private buildTelemetrySnapshot(includeUta: boolean): {
+    snapshot: Record<string, unknown>;
+    utaSummary: UtaDeskTelemetrySummary | null;
+  } {
     const config = this.portfolio.getConfig();
     const kpis = this.portfolio.computeKpis();
     const tickers = this.marketData.getTickers();
@@ -472,60 +675,72 @@ export class MultiAgentDeskService {
       chaseAttempts: f.chaseAttempts,
     }));
 
+    const utaSummary = includeUta && this.utaBridge ? this.utaBridge.getTelemetrySummary() : null;
+
     return {
-      capturedAtUtc: new Date().toISOString(),
-      config: {
-        mode: config.mode,
-        preset: config.preset,
-        riskProfile: config.riskProfile,
-        riskPerTradePct: config.riskPerTradePct,
-        maxLeverage: config.maxLeverage,
-        slAtrMultiplier: config.slAtrMultiplier,
-        slMinDistancePct: config.slMinDistancePct,
-        slMaxDistancePct: config.slMaxDistancePct,
-        tpRMultiple: config.tpRMultiple,
-        useTrailingAtrStop: config.useTrailingAtrStop,
-        trailingAtrMultiplier: config.trailingAtrMultiplier,
-        orderMode: config.orderMode,
-        postOnlyTimeoutSec: config.postOnlyTimeoutSec,
-        postOnlyFallback: config.postOnlyFallback,
-        chaseMaxAttempts: config.chaseMaxAttempts,
-        chaseIntervalSec: config.chaseIntervalSec,
-        chaseMaxDriftBps: config.chaseMaxDriftBps,
-        twapSlices: config.twapSlices,
-        twapIntervalSec: config.twapIntervalSec,
-        btcTimeframeOverride: config.btcTimeframeOverride,
-        maxDailyDrawdownPct: config.maxDailyDrawdownPct,
-        maxGrossLeverageCap: config.maxGrossLeverageCap,
-        botPaused: config.botPaused,
-        dailyDrawdownTripped: config.dailyDrawdownTripped,
+      utaSummary,
+      snapshot: {
+        capturedAtUtc: new Date().toISOString(),
+        config: {
+          mode: config.mode,
+          preset: config.preset,
+          riskProfile: config.riskProfile,
+          riskPerTradePct: config.riskPerTradePct,
+          maxLeverage: config.maxLeverage,
+          slAtrMultiplier: config.slAtrMultiplier,
+          slMinDistancePct: config.slMinDistancePct,
+          slMaxDistancePct: config.slMaxDistancePct,
+          tpRMultiple: config.tpRMultiple,
+          useTrailingAtrStop: config.useTrailingAtrStop,
+          trailingAtrMultiplier: config.trailingAtrMultiplier,
+          orderMode: config.orderMode,
+          postOnlyTimeoutSec: config.postOnlyTimeoutSec,
+          postOnlyFallback: config.postOnlyFallback,
+          chaseMaxAttempts: config.chaseMaxAttempts,
+          chaseIntervalSec: config.chaseIntervalSec,
+          chaseMaxDriftBps: config.chaseMaxDriftBps,
+          twapSlices: config.twapSlices,
+          twapIntervalSec: config.twapIntervalSec,
+          btcTimeframeOverride: config.btcTimeframeOverride,
+          maxDailyDrawdownPct: config.maxDailyDrawdownPct,
+          maxGrossLeverageCap: config.maxGrossLeverageCap,
+          botPaused: config.botPaused,
+          dailyDrawdownTripped: config.dailyDrawdownTripped,
+        },
+        kpis,
+        tickers,
+        orderbooks,
+        sleeves,
+        openPositions: positions.map((p) => ({
+          sleeveId: p.sleeveId,
+          symbol: p.symbol,
+          side: p.side,
+          qty: p.qty,
+          entryPrice: p.entryPrice,
+          markPrice: p.markPrice,
+          stopLoss: p.stopLoss,
+          takeProfit: p.takeProfit,
+          leverage: p.leverage,
+          notionalUsdt: p.notionalUsdt,
+          unrealizedPnl: p.unrealizedPnl,
+          slDistancePct: p.slDistancePct,
+        })),
+        netExposures,
+        executionStats,
+        recentFills,
+        recentTrades,
+        ...(utaSummary ? { uta7EnginePortfolio: utaSummary } : {}),
       },
-      kpis,
-      tickers,
-      orderbooks,
-      sleeves,
-      openPositions: positions.map((p) => ({
-        sleeveId: p.sleeveId,
-        symbol: p.symbol,
-        side: p.side,
-        qty: p.qty,
-        entryPrice: p.entryPrice,
-        markPrice: p.markPrice,
-        stopLoss: p.stopLoss,
-        takeProfit: p.takeProfit,
-        leverage: p.leverage,
-        notionalUsdt: p.notionalUsdt,
-        unrealizedPnl: p.unrealizedPnl,
-        slDistancePct: p.slDistancePct,
-      })),
-      netExposures,
-      executionStats,
-      recentFills,
-      recentTrades,
     };
   }
 
-  public async runDeskReview(focusPrompt?: string): Promise<AgentRun> {
+  public async runDeskReview(
+    focusPrompt?: string,
+    options?: {
+      includeUta?: boolean;
+      trigger?: 'MANUAL' | 'CUSTOM_QUERY' | 'SCHEDULED';
+    }
+  ): Promise<AgentRun> {
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
       const err = new Error(
@@ -536,14 +751,17 @@ export class MultiAgentDeskService {
     }
 
     const sanitizedPrompt = focusPrompt?.trim().slice(0, 400) || null;
-    const snapshot = this.buildTelemetrySnapshot();
+    const includeUta = options?.includeUta !== false;
+    const { snapshot, utaSummary } = this.buildTelemetrySnapshot(includeUta);
     const currentConfig = this.portfolio.getConfig();
     const currentSleeves = this.execRepo.getSleeves();
 
     const userInput = [
       sanitizedPrompt
         ? `Operator Focus Request: "${sanitizedPrompt}"`
-        : 'Operator Focus Request: Full 4-agent institutional desk review of market regime, strategy edge, portfolio risk, and execution slippage.',
+        : includeUta && utaSummary
+          ? 'Operator Focus Request: Full 4-agent institutional desk review covering both active account sleeves and the UTA 7-Engine Portfolio (market regime, strategy edge, portfolio risk/MMR, and execution slippage).'
+          : 'Operator Focus Request: Full 4-agent institutional desk review of market regime, strategy edge, portfolio risk, and execution slippage.',
       '',
       'Live ApexSleeve Telemetry Snapshot (JSON):',
       JSON.stringify(snapshot),
@@ -633,7 +851,7 @@ export class MultiAgentDeskService {
 
     const validatedProposals: AgentProposal[] = [];
     for (const rawProp of validated.data.proposals) {
-      const check = validateAndBuildProposalDiff(rawProp, currentConfig, currentSleeves);
+      const check = validateAndBuildProposalDiff(rawProp, currentConfig, currentSleeves, utaSummary);
       if (!check.valid || !check.normalizedPayload || !check.diffPreview) {
         continue;
       }
@@ -655,7 +873,7 @@ export class MultiAgentDeskService {
 
     const run: AgentRun = {
       id: runId,
-      trigger: sanitizedPrompt ? 'CUSTOM_QUERY' : 'MANUAL',
+      trigger: options?.trigger ?? (sanitizedPrompt ? 'CUSTOM_QUERY' : 'MANUAL'),
       focusPrompt: sanitizedPrompt,
       posture: validated.data.posture,
       executiveSummary: validated.data.executiveSummary,
@@ -703,6 +921,25 @@ export class MultiAgentDeskService {
       this.portfolio.rebalanceSleeves('MANUAL');
     } else if (proposal.actionType === 'PAUSE_BOT') {
       this.portfolio.markBotPaused();
+    } else if (proposal.actionType === 'UTA_TOGGLE_SLEEVE') {
+      if (!this.utaBridge) {
+        throw new Error('UTA 7-Engine Portfolio bridge is unavailable');
+      }
+      const parsedId = UtaSleeveIdSchema.safeParse(proposal.payload.utaSleeveId);
+      if (!parsedId.success) {
+        throw new Error('Stored UTA sleeve proposal payload is invalid');
+      }
+      this.utaBridge.toggleSleeve(parsedId.data, Boolean(proposal.payload.enabled));
+    } else if (proposal.actionType === 'UTA_UPDATE_SLEEVE_WEIGHT') {
+      if (!this.utaBridge) {
+        throw new Error('UTA 7-Engine Portfolio bridge is unavailable');
+      }
+      const parsedId = UtaSleeveIdSchema.safeParse(proposal.payload.utaSleeveId);
+      const weight = Number(proposal.payload.weight);
+      if (!parsedId.success || !Number.isFinite(weight) || weight < 0 || weight > 3.0) {
+        throw new Error('Stored UTA weight proposal payload is invalid');
+      }
+      this.utaBridge.updateSleeveWeight(parsedId.data, weight);
     }
 
     const updated = this.agentRepo.updateProposalStatus(proposalId, 'APPROVED', Date.now());

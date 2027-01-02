@@ -292,6 +292,45 @@ test('runMultiSleeveBacktest supports custom trading pair subsets', () => {
   assert.ok(res.totalTrades > 0);
 });
 
+test('runMultiSleeveBacktest indexes BTCUSDT benchmark for D34_ST34_ISO1Pct even when BTCUSDT is excluded from symbols', () => {
+  const barCount = 280;
+  const bundle = makeBundle(barCount);
+  const resWithBtc = runMultiSleeveBacktest(
+    {
+      ...DEFAULT_PARAMS,
+      preset: 'D34_ST34_ISO1Pct',
+      symbols: ['ETHUSDT', 'SOLUSDT'],
+    },
+    bundle
+  );
+
+  // Build an identical bundle whose BTCUSDT candles are strictly downtrending below EMA200
+  const bearBtc: Candle[] = bundle.candlesByKey['BTCUSDT:4H'].map((c, i) => {
+    const px = Math.max(1000, 100_000 * Math.pow(0.995, i));
+    return { ...c, open: px * 1.002, high: px * 1.005, low: px * 0.995, close: px };
+  });
+  const bearBundle: BacktestDataBundle = {
+    instruments: bundle.instruments,
+    candlesByKey: {
+      ...bundle.candlesByKey,
+      'BTCUSDT:4H': bearBtc,
+    },
+  };
+  const resBearBtc = runMultiSleeveBacktest(
+    {
+      ...DEFAULT_PARAMS,
+      preset: 'D34_ST34_ISO1Pct',
+      symbols: ['ETHUSDT', 'SOLUSDT'],
+    },
+    bearBundle
+  );
+
+  assert.equal(resWithBtc.sleeveSummaries.length, 2);
+  assert.equal(resBearBtc.sleeveSummaries.length, 2);
+  // With BTC strictly below EMA200, D34_ST34_ISO1Pct long entries must be suppressed
+  assert.equal(resBearBtc.totalTrades, 0);
+});
+
 test('runParameterOptimization ranks grid candidates deterministically and enforces max combo bound', () => {
   const bundle = makeBundle(280);
   const optSharpe = runParameterOptimization(

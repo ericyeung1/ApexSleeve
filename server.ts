@@ -3,7 +3,12 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { StrategyActionRecord, SystemLog, WsBroadcastMessage } from './shared/schemas/trading';
+import type {
+  NotificationItem,
+  StrategyActionRecord,
+  SystemLog,
+  WsBroadcastMessage,
+} from './shared/schemas/trading';
 import { env } from './src/config/env';
 import { openDatabase } from './src/db/database';
 import { AccountManager, CONSOLIDATED_ACCOUNT_ID } from './src/features/accounts/accountManager';
@@ -107,6 +112,42 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const broadcastNotification = (notification: NotificationItem): void => {
+    if (!wsServer) return;
+    const serialized = JSON.stringify({
+      type: 'notification:append',
+      payload: notification,
+    } satisfies WsBroadcastMessage);
+    for (const client of wsServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      client.send(serialized);
+    }
+  };
+
+  const broadcastUtaUpdate = (utaState: unknown): void => {
+    if (!wsServer) return;
+    const serialized = JSON.stringify({
+      type: 'uta:update',
+      payload: utaState as Record<string, unknown>,
+    } satisfies WsBroadcastMessage);
+    for (const client of wsServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      client.send(serialized);
+    }
+  };
+
+  const broadcastUtaAction = (utaAction: unknown): void => {
+    if (!wsServer) return;
+    const serialized = JSON.stringify({
+      type: 'uta:action',
+      payload: utaAction as Record<string, unknown>,
+    } satisfies WsBroadcastMessage);
+    for (const client of wsServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      client.send(serialized);
+    }
+  };
+
   // Shared public market-data Bybit client (private feeds are managed per account inside AccountManager)
   const publicBybitClient = new BybitV5Client(
     env.TRADING_MODE,
@@ -184,14 +225,65 @@ async function startServer(): Promise<void> {
     onStateChanged: () => broadcastFullState(),
     onLogAppended: (log) => broadcastLog(log),
     onActionAppended: (action) => broadcastAction(action),
+    onNotificationAppended: (notification) => broadcastNotification(notification),
   });
 
   // Bootstrap shared public market data first, then initialize all configured Bybit accounts
   await marketData.bootstrap(env.TRADING_MODE);
   await accountManager.initializeAll();
 
+  // Separate UTA 7-Engine Portfolio runtime (disabled by default; strictly mounted under /api/uta-portfolio/*)
+  // Instantiate immediately after account runtimes initialize so UTA account isolation is active before HTTP routes mount.
+  const utaPortfolioService = new UtaPortfolioService(
+    db,
+    accountManager,
+    marketData,
+    publicBybitClient,
+    env,
+    {
+      getDiscordWebhookUrl: () => accountManager.resolveUtaDiscordWebhook(),
+      resolveTelegram: () => accountManager.resolveTelegramChannel(),
+      onNotification: (payload) => {
+        accountManager.recordNotification({
+          accountId: 'UTA_PORTFOLIO',
+          accountName: 'UTA 7-Engine Portfolio',
+          source: 'UTA',
+          severity:
+            payload.category === 'ERROR' || payload.category === 'KILL_SWITCH'
+              ? 'CRITICAL'
+              : payload.category === 'RISK'
+                ? 'WARN'
+                : 'INFO',
+          title: payload.title,
+          message: payload.details,
+          meta: { category: payload.category },
+        });
+      },
+      onStateChanged: (utaState) => broadcastUtaUpdate(utaState),
+      onActionRecorded: (utaAction) => broadcastUtaAction(utaAction),
+    }
+  );
+
+  accountManager.attachUtaIntegration({
+    getTelemetrySummary: () => utaPortfolioService.getTelemetrySummary(),
+    getLatestMmrPct: () => utaPortfolioService.getLatestMmrPct(),
+    listClosedTrades: (filters) => utaPortfolioService.listClosedTrades(filters),
+    toggleSleeve: (sleeveId, enabled) => {
+      utaPortfolioService.updateConfig({ sleeveToggles: { [sleeveId]: enabled } });
+    },
+    updateSleeveWeight: (sleeveId, weight) => {
+      utaPortfolioService.updateConfig({ sleeveWeights: { [sleeveId]: weight } });
+    },
+  });
+
   const app = express();
   app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    next();
+  });
   // Allow up to 16 MB JSON payload for single CSV import and 32 MB for bulk CSV import; enforce 256 KB everywhere else
   app.use('/api/lab/datasets/import-csv', express.json({ limit: '16mb' }));
   app.use('/api/lab/datasets/import-bulk', express.json({ limit: '32mb' }));
@@ -257,15 +349,6 @@ async function startServer(): Promise<void> {
       auth: authService,
     })
   );
-
-  // Separate UTA 7-Engine Portfolio runtime (disabled by default; strictly mounted under /api/uta-portfolio/*)
-  const utaPortfolioService = new UtaPortfolioService(
-    db,
-    accountManager,
-    marketData,
-    publicBybitClient,
-    env
-  );
   app.use(
     '/api/uta-portfolio',
     createUtaPortfolioRoutes({
@@ -274,11 +357,49 @@ async function startServer(): Promise<void> {
     })
   );
 
+  app.use(
+    '/api',
+    (
+      err: Error & { status?: number; statusCode?: number; type?: string },
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        res.status(413).json({ error: 'Request payload exceeds maximum allowed size' });
+        return;
+      }
+      if (err instanceof SyntaxError && (err.status === 400 || err.statusCode === 400)) {
+        res.status(400).json({ error: 'Malformed JSON request body' });
+        return;
+      }
+      const status =
+        typeof err.status === 'number' && err.status >= 400 && err.status < 600
+          ? err.status
+          : typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+            ? err.statusCode
+            : 500;
+      res.status(status).json({
+        error: status >= 500 ? 'Internal server error' : err.message || 'Request failed',
+      });
+    }
+  );
+
   const server = http.createServer(app);
   wsServer = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
-    const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+    let pathname = '';
+    try {
+      pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
     if (pathname === '/ws') {
       wsServer.handleUpgrade(request, socket, head, (ws) => {
         wsServer.emit('connection', ws, request);
@@ -346,6 +467,9 @@ async function startServer(): Promise<void> {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
+      app.use('/api', (_req, res) => {
+        res.status(404).json({ error: 'API route not found' });
+      });
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));
       });

@@ -7,6 +7,9 @@ import type {
   UtaPortfolioStateResponse,
   UtaScannedCoinItem,
 } from '../../shared/schemas/utaPortfolioSpec';
+import { formatActionTypeLabel } from './activityFormat';
+
+export { formatActionTypeLabel };
 
 export type ActivityEngineSource = 'SINGLE' | 'UTA_7';
 export type OverviewEngineFilter = 'ALL' | ActivityEngineSource;
@@ -46,12 +49,6 @@ export interface UnifiedOverviewActivityItem {
   details: Record<string, unknown> | null;
 }
 
-export function formatActionTypeLabel(actionType: string): string {
-  return actionType
-    .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
 
 export function formatUtaAccountLabel(utaState: UtaPortfolioStateResponse | null): {
   accountId: string;

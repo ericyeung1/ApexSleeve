@@ -3112,10 +3112,12 @@ test('LIVE cycle refuses synthetic 1D candles when unhydrated, caches verified 1
   assert.equal(getCandlesCalls, 0, 'LIVE mode must never call marketData.getCandles() on unhydrated symbols');
   assert.equal(placedOrders.length, 0, 'Must not trade daily sleeve on synthetic 1D bars when real 1D backfill fails');
 
-  // 2) Now allow real 1D fetch to succeed on Day 1 -> fetches once, caches on same UTC day, refreshes on Day 2
+  // 2) Within the 5-minute failure cooldown, retry is backed off; after 5 min it succeeds once, caches same day, refreshes Day 2
   fail1dFetch = false;
   kline1dCalls.clear();
   await service.runLiveExecutionCycle({ nowMs: day1Ms + 60_000 });
+  assert.equal(kline1dCalls.get('BTCUSDT') ?? 0, 0, 'Retry inside 5-min backoff window must stay throttled');
+  await service.runLiveExecutionCycle({ nowMs: day1Ms + 6 * 60_000 });
   assert.equal(kline1dCalls.get('BTCUSDT'), 1);
   assert.equal(kline1dCalls.get('SOLUSDT'), 1);
   assert.equal(getCandlesCalls, 0);
@@ -4271,7 +4273,7 @@ test('DEMO mode runs execution cycle with DEMO client and records [DEMO] cycle s
     assert.equal(res.errors.length, 0);
 
     const actions = service.getActionHistory({ limit: 5 });
-    assert.ok(actions.items.some((a) => a.summary.startsWith('[DEMO] Cycle complete')));
+    assert.ok(actions.actions.some((a) => a.summary.startsWith('[DEMO] Cycle complete')));
   } finally {
     service.shutdown();
   }

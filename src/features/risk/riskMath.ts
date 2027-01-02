@@ -4,6 +4,7 @@ import type {
   PositionSide,
   SignalDirection,
 } from '../../../shared/schemas/trading';
+import { floorToStep, roundToStep } from '../../../shared/utils/math';
 
 export interface StopAndTargetParams {
   side: PositionSide;
@@ -61,39 +62,18 @@ export interface KillSwitchReport {
   pausedSleeves: number;
 }
 
-function getStepDecimals(step: number): number {
-  const s = step.toString();
-  if (s.includes('e-')) {
-    const [, exp] = s.split('e-');
-    return Number(exp);
-  }
-  const dot = s.indexOf('.');
-  return dot === -1 ? 0 : s.length - dot - 1;
-}
-
 /**
  * Rounds a price strictly to Bybit's `tickSize` without floating-point artifacts.
  */
 export function roundToTickSize(price: number, tickSize: number): number {
-  if (tickSize <= 0) {
-    return price;
-  }
-  const decimals = getStepDecimals(tickSize);
-  const rounded = Math.round(price / tickSize) * tickSize;
-  return Number(rounded.toFixed(decimals));
+  return roundToStep(price, tickSize);
 }
 
 /**
  * Floors an order quantity strictly to Bybit's `qtyStep` so position risk never exceeds budget.
  */
 export function floorToQtyStep(qty: number, qtyStep: number): number {
-  if (qtyStep <= 0) {
-    return qty;
-  }
-  const decimals = getStepDecimals(qtyStep);
-  const epsilon = 1e-12;
-  const floored = Math.floor(qty / qtyStep + epsilon) * qtyStep;
-  return Number(floored.toFixed(decimals));
+  return floorToStep(qty, qtyStep);
 }
 
 /**

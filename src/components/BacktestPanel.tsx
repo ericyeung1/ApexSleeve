@@ -13,16 +13,11 @@ import type {
   OptimizeCandidate,
   OptimizeObjective,
 } from '../../shared/schemas/trading';
-import { formatPct, formatUsdt, getChartPalette } from '../utils/format';
+import { formatPct, formatProfitFactor as formatPf, formatUsdt, getChartPalette } from '../utils/format';
 
 const SL_ATR_CHOICES = [1.5, 2.0, 2.5, 3.0];
 const TP_R_CHOICES = [2.0, 2.5, 3.0, 4.0];
 const MAX_COMBOS = 36;
-
-function formatPf(pf: number): string {
-  if (!Number.isFinite(pf) || pf >= 100) return '99.9+';
-  return pf.toFixed(2);
-}
 
 export interface AppliedOptimizationParams {
   slAtrMultiplier: number;

@@ -15,6 +15,19 @@ import type {
   StrategyActionOutcome,
   StrategyActionRecord,
 } from '../../shared/schemas/trading';
+import {
+  formatActionCoinsPreview as formatCoinsPreview,
+  formatActionDetailValue as formatDetailValue,
+  formatActionTypeLabel,
+  formatActionUtcTimestamp as formatTimestampUtc,
+  formatCompactMoney,
+  formatSignedPctNullable as formatPct,
+  formatSmartCoinPrice as formatCoinPrice,
+  getActionCategoryClass as getCategoryColorClass,
+  getActionDecisionClass as getDecisionColorClass,
+  getActionOutcomeClass as getOutcomeColorClass,
+} from '../utils/activityFormat';
+import { escapeCsvCell as csvSafeCell } from '../utils/csvExport';
 
 interface StrategyActionHistoryPanelProps {
   selectedAccountId: string;
@@ -23,7 +36,16 @@ interface StrategyActionHistoryPanelProps {
   latestAction: StrategyActionRecord | null;
   onTriggerScanSnapshot: (
     accountId?: string
-  ) => Promise<{ ok: boolean; error?: string; data?: { ok: boolean; action: StrategyActionRecord } }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    data?: {
+      ok: boolean;
+      count?: number;
+      actions?: StrategyActionRecord[];
+      action: StrategyActionRecord | null;
+    };
+  }>;
 }
 
 const CATEGORY_FILTERS: Array<{ id: StrategyActionCategory | 'ALL'; label: string }> = [
@@ -48,126 +70,7 @@ const OUTCOME_FILTERS: Array<{ id: StrategyActionOutcome | 'ALL'; label: string 
   { id: 'FAILED', label: 'Failed' },
 ];
 
-function formatTimestampUtc(ts: number): string {
-  const d = new Date(ts);
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const min = String(d.getUTCMinutes()).padStart(2, '0');
-  const sec = String(d.getUTCSeconds()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${min}:${sec}`;
-}
 
-function formatCompactMoney(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `$${(value / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `$${(value / 1_000).toFixed(0)}k`;
-  return `$${value.toFixed(0)}`;
-}
-
-function formatCoinPrice(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  if (value >= 1000) return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
-  if (value >= 1) return `$${value.toFixed(4)}`;
-  return `$${value.toFixed(6)}`;
-}
-
-function formatPct(value: number | null | undefined, digits = 2): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  const sign = value > 0 ? '+' : '';
-  return `${sign}${value.toFixed(digits)}%`;
-}
-
-function getCategoryColorClass(category: StrategyActionCategory): string {
-  switch (category) {
-    case 'ENTRY':
-      return 'text-semantic-green';
-    case 'EXIT':
-      return 'text-semantic-amber';
-    case 'RISK':
-      return 'text-semantic-red';
-    case 'SCAN':
-    case 'REBALANCE':
-      return 'text-accent-primary';
-    case 'SKIPPED':
-      return 'text-text-secondary';
-    default:
-      return 'text-text-primary';
-  }
-}
-
-function getOutcomeColorClass(outcome: StrategyActionOutcome): string {
-  switch (outcome) {
-    case 'EXECUTED':
-      return 'text-semantic-green';
-    case 'SCANNED':
-      return 'text-accent-primary';
-    case 'SKIPPED':
-    case 'HOLD':
-      return 'text-text-secondary';
-    case 'BLOCKED':
-      return 'text-semantic-amber';
-    case 'FAILED':
-      return 'text-semantic-red';
-  }
-}
-
-function getDecisionColorClass(decision: string): string {
-  const upper = decision.toUpperCase();
-  if (upper.includes('ENTER') || upper.includes('SELECTED') || upper.includes('BUY') || upper.includes('SHORT')) {
-    return 'text-semantic-green';
-  }
-  if (upper.includes('EXIT') || upper.includes('CLOSE') || upper.includes('STOP')) {
-    return 'text-semantic-amber';
-  }
-  if (upper.includes('SKIP') || upper.includes('REJECT') || upper.includes('BLOCK') || upper.includes('FAIL')) {
-    return 'text-semantic-red';
-  }
-  return 'text-text-secondary';
-}
-
-function formatActionTypeLabel(actionType: string): string {
-  return actionType
-    .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-function csvSafeCell(value: unknown): string {
-  const raw = String(value ?? '');
-  const sanitized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return `"${sanitized.replace(/"/g, '""')}"`;
-}
-
-function formatDetailValue(val: unknown): string {
-  if (val === null || val === undefined) return '—';
-  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
-  if (typeof val === 'number') {
-    return Number.isInteger(val) ? String(val) : val.toFixed(4);
-  }
-  if (typeof val === 'string') return val;
-  if (Array.isArray(val)) return val.map((v) => String(v)).join(', ');
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return String(val);
-  }
-}
-
-function formatCoinsPreview(action: StrategyActionRecord): string {
-  if (action.scannedCount > 0) {
-    const sample = action.symbolsScanned.slice(0, 3).map((s) => s.replace(/USDT$/, ''));
-    const extra = action.symbolsScanned.length > 3 ? ` +${action.symbolsScanned.length - 3}` : '';
-    const passText = action.passedCount > 0 ? ` (${action.passedCount} pass)` : '';
-    return `${action.scannedCount} scanned${passText}${sample.length > 0 ? ` · ${sample.join(', ')}${extra}` : ''}`;
-  }
-  if (action.symbol) {
-    return action.side ? `${action.symbol} · ${action.side}` : action.symbol;
-  }
-  return '—';
-}
 
 const ScannedCoinsTable: React.FC<{ coins: ScannedCoinItem[] }> = ({ coins }) => {
   const [coinFilter, setCoinFilter] = useState('');
@@ -386,12 +289,19 @@ export const StrategyActionHistoryPanel: React.FC<StrategyActionHistoryPanelProp
     setNotice(null);
     const res = await onTriggerScanSnapshot(targetAccountId);
     setScanning(false);
-    if (res.ok && res.data?.action) {
+    if (res.ok) {
+      const actionsList = res.data?.actions ?? (res.data?.action ? [res.data.action] : []);
+      const firstAction = res.data?.action ?? actionsList[0] ?? null;
+      const totalScanned = actionsList.reduce((sum, a) => sum + (a.scannedCount ?? 0), 0);
       setNotice({
         type: 'ok',
-        text: `Live scan captured (${res.data.action.scannedCount} coins evaluated).`,
+        text: firstAction
+          ? `Live scan captured (${totalScanned} coins evaluated across ${actionsList.length} account${actionsList.length === 1 ? '' : 's'}).`
+          : 'Live scan completed.',
       });
-      setExpandedId(res.data.action.id);
+      if (firstAction) {
+        setExpandedId(firstAction.id);
+      }
       void fetchHistory();
     } else if (res.error) {
       setNotice({ type: 'err', text: res.error });

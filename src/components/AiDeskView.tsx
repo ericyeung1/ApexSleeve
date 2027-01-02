@@ -1,12 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Bot,
   Check,
+  Clock,
+  Copy,
   LineChart,
   Loader2,
   Play,
+  Send,
   ShieldCheck,
   SlidersHorizontal,
   X,
@@ -15,23 +18,50 @@ import type {
   AgentProposal,
   AgentRole,
   AgentRun,
+  AiDeskSchedule,
+  AiDeskScheduleCadence,
   DashboardState,
   DeskPosture,
+  UpdateAiDeskScheduleInput,
 } from '../../shared/schemas/trading';
 import { formatDateTime } from '../utils/format';
 
 interface AiDeskViewProps {
   state: DashboardState;
   onSelectAccount: (accountId: string) => void;
-  onRunReview: (focusPrompt?: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onRunReview: (
+    focusPrompt?: string,
+    accountId?: string,
+    includeUta?: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
   onApproveProposal: (proposalId: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
   onRejectProposal: (proposalId: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onFetchSchedule?: (
+    accountId?: string
+  ) => Promise<{ ok: boolean; data?: { schedule: AiDeskSchedule }; error?: string }>;
+  onUpdateSchedule?: (
+    input: UpdateAiDeskScheduleInput,
+    accountId?: string
+  ) => Promise<{ ok: boolean; data?: { schedule: AiDeskSchedule }; error?: string }>;
+  onDispatchBriefing?: (
+    runId: string,
+    accountId?: string
+  ) => Promise<{
+    ok: boolean;
+    data?: {
+      ok: boolean;
+      sent?: boolean;
+      message: string;
+      channels?: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>;
+    };
+    error?: string;
+  }>;
 }
 
 const FOCUS_PRESETS = [
   { label: 'Audit execution & slippage', prompt: 'Audit execution slippage, maker fill rate, and whether Post-Only Chase or TWAP slicing should be tuned.' },
   { label: 'Stress-test portfolio risk', prompt: 'Stress-test current gross leverage, ATR stop distances, drawdown headroom, and sleeve balance.' },
-  { label: 'Evaluate regime & sleeves', prompt: 'Evaluate BTC/ETH/SOL/DOGE 4H regime alignment across Keltner and Supertrend sleeves and flag underperformers.' },
+  { label: 'Evaluate UTA 7-Engine sleeves', prompt: 'Evaluate UTA 7-Engine sleeve weights, active mode, paper/live exposure, and recommend any sleeve toggles or weight trims.' },
 ] as const;
 
 const ROLE_META: Record<
@@ -49,6 +79,8 @@ const ACTION_TYPE_LABELS: Record<AgentProposal['actionType'], string> = {
   TOGGLE_SLEEVE: 'Sleeve Toggle',
   REBALANCE_SLEEVES: 'Sleeve Rebalance',
   PAUSE_BOT: 'Pause Entries',
+  UTA_TOGGLE_SLEEVE: 'UTA Sleeve Toggle',
+  UTA_UPDATE_SLEEVE_WEIGHT: 'UTA Sleeve Weight',
 };
 
 function getPostureClasses(posture: DeskPosture): string {
@@ -73,6 +105,9 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
   onRunReview,
   onApproveProposal,
   onRejectProposal,
+  onFetchSchedule,
+  onUpdateSchedule,
+  onDispatchBriefing,
 }) => {
   const {
     agentRuns,
@@ -85,6 +120,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
   } = state;
 
   const [focusPrompt, setFocusPrompt] = useState('');
+  const [includeUtaInReview, setIncludeUtaInReview] = useState(true);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
@@ -93,6 +129,44 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
+
+  // Schedule state (opt-in, default OFF)
+  const [schedule, setSchedule] = useState<AiDeskSchedule | null>(null);
+  const [schedEnabled, setSchedEnabled] = useState(false);
+  const [schedCadence, setSchedCadence] = useState<AiDeskScheduleCadence>('DAILY_UTC');
+  const [schedHourUtc, setSchedHourUtc] = useState(0);
+  const [schedIncludeUta, setSchedIncludeUta] = useState(true);
+  const [schedAutoDispatch, setSchedAutoDispatch] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [scheduleNotice, setScheduleNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Briefing dispatch & copy state
+  const [dispatchingRun, setDispatchingRun] = useState(false);
+  const [dispatchNotice, setDispatchNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedBriefing, setCopiedBriefing] = useState(false);
+
+  const effectiveDeskAccountId = isConsolidated
+    ? (accounts[0]?.id ?? 'default')
+    : state.selectedAccountId;
+
+  useEffect(() => {
+    if (!onFetchSchedule) return;
+    let cancelled = false;
+    setScheduleNotice(null);
+    void onFetchSchedule(effectiveDeskAccountId).then((res) => {
+      if (cancelled || !res.ok || !res.data?.schedule) return;
+      const s = res.data.schedule;
+      setSchedule(s);
+      setSchedEnabled(s.enabled);
+      setSchedCadence(s.cadence);
+      setSchedHourUtc(s.utcHour);
+      setSchedIncludeUta(s.includeUta);
+      setSchedAutoDispatch(s.autoDispatchAlerts);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [onFetchSchedule, effectiveDeskAccountId]);
 
   const activeRun: AgentRun | null = useMemo(() => {
     if (agentRuns.length === 0) return null;
@@ -108,7 +182,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
     setRunning(true);
     setRunError(null);
     setProposalNotice(null);
-    const res = await onRunReview(promptToUse || undefined);
+    const res = await onRunReview(promptToUse || undefined, undefined, includeUtaInReview);
     setRunning(false);
     if (res.ok) {
       setSelectedRunId(null);
@@ -117,6 +191,82 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
       }
     } else if (res.error) {
       setRunError(res.error);
+    }
+  };
+
+  const handleSaveSchedule = async () => {
+    if (!onUpdateSchedule) return;
+    setSavingSchedule(true);
+    setScheduleNotice(null);
+    const res = await onUpdateSchedule(
+      {
+        enabled: schedEnabled,
+        cadence: schedCadence,
+        utcHour: schedHourUtc,
+        includeUta: schedIncludeUta,
+        autoDispatchAlerts: schedAutoDispatch,
+        accountId: effectiveDeskAccountId,
+      },
+      effectiveDeskAccountId
+    );
+    setSavingSchedule(false);
+    if (res.ok && res.data?.schedule) {
+      setSchedule(res.data.schedule);
+      setScheduleNotice({
+        type: 'ok',
+        text: res.data.schedule.enabled
+          ? 'Periodic AI Desk review schedule enabled.'
+          : 'Periodic AI Desk review schedule paused.',
+      });
+    } else if (res.error) {
+      setScheduleNotice({ type: 'err', text: res.error });
+    }
+  };
+
+  const handleDispatchActiveRun = async () => {
+    if (!activeRun || !onDispatchBriefing) return;
+    setDispatchingRun(true);
+    setDispatchNotice(null);
+    const res = await onDispatchBriefing(activeRun.id);
+    setDispatchingRun(false);
+    if (res.ok && res.data) {
+      setDispatchNotice({
+        type: (res.data.sent ?? res.data.ok) ? 'ok' : 'err',
+        text: res.data.message,
+      });
+    } else if (res.error) {
+      setDispatchNotice({ type: 'err', text: res.error });
+    }
+  };
+
+  const handleCopyBriefing = async () => {
+    if (!activeRun) return;
+    const lines = [
+      `ApexSleeve AI Desk Briefing — Posture: ${activeRun.posture}`,
+      `Generated: ${new Date(activeRun.createdAt).toISOString()} · Model: ${activeRun.model} · Trigger: ${activeRun.trigger}`,
+      activeRun.focusPrompt ? `Focus: ${activeRun.focusPrompt}` : null,
+      '',
+      `Executive Summary:`,
+      activeRun.executiveSummary,
+      '',
+      'Specialist Reports:',
+      ...activeRun.reports.map(
+        (r) => `- ${ROLE_META[r.role]?.label ?? r.role} [${r.severity} · ${r.verdict}]: ${r.summary}`
+      ),
+      '',
+      `Proposals (${activeRun.proposals.length}):`,
+      ...(activeRun.proposals.length === 0
+        ? ['- None']
+        : activeRun.proposals.map(
+            (p) => `- [${p.status}] ${p.title} (${ACTION_TYPE_LABELS[p.actionType]}): ${p.rationale}`
+          )),
+    ].filter((l): l is string => l !== null);
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedBriefing(true);
+      window.setTimeout(() => setCopiedBriefing(false), 2000);
+    } catch {
+      setDispatchNotice({ type: 'err', text: 'Clipboard copy unavailable in this browser context.' });
     }
   };
 
@@ -241,19 +391,31 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
           </button>
         </form>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] text-text-muted">Quick briefs:</span>
-          {FOCUS_PRESETS.map((preset) => (
-            <button
-              key={preset.label}
-              type="button"
-              disabled={running}
-              onClick={() => void handleRunDesk(preset.prompt)}
-              className="rounded-md border border-border-subtle bg-surface px-2.5 py-1 text-[11px] text-text-secondary hover:border-border-strong hover:text-text-primary disabled:opacity-40 transition-colors whitespace-nowrap"
-            >
-              {preset.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] text-text-muted">Quick briefs:</span>
+            {FOCUS_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                disabled={running}
+                onClick={() => void handleRunDesk(preset.prompt)}
+                className="rounded-md border border-border-subtle bg-surface px-2.5 py-1.5 text-[11px] text-left text-text-secondary hover:border-border-strong hover:text-text-primary disabled:opacity-40 transition-colors whitespace-normal sm:whitespace-nowrap min-h-[36px] sm:min-h-[30px]"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={includeUtaInReview}
+              onChange={(e) => setIncludeUtaInReview(e.target.checked)}
+              className="h-3.5 w-3.5 accent-accent-primary"
+            />
+            <span>Include UTA 7-Engine telemetry</span>
+          </label>
         </div>
 
         {running && (
@@ -290,6 +452,114 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Periodic Scheduled Reviews (Opt-In, Default OFF) */}
+      {onUpdateSchedule && (
+        <section
+          aria-label="Scheduled AI Desk reviews"
+          data-testid="ai-desk-schedule-section"
+          className="rounded-lg border border-border-subtle bg-surface-elevated p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Clock className="h-4 w-4 text-accent-primary shrink-0" aria-hidden="true" />
+              <div>
+                <h3 className="text-xs font-semibold text-text-primary">
+                  Scheduled Periodic Desk Reviews
+                </h3>
+                <p className="text-[11px] text-text-muted">
+                  Opt-in automated AI Desk briefings with optional Discord/Telegram delivery. Proposals always wait for manual approval.
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-[11px] text-text-muted tabular-nums">
+              {schedule?.enabled && schedule.nextRunAt
+                ? `Next: ${formatDateTime(schedule.nextRunAt)}`
+                : 'Schedule Off'}
+              {schedule?.lastRunAt ? ` · Last: ${formatDateTime(schedule.lastRunAt)}` : ''}
+            </span>
+          </div>
+
+          {scheduleNotice && (
+            <div
+              role="status"
+              className={`rounded-md border px-3 py-2 text-xs ${
+                scheduleNotice.type === 'ok'
+                  ? 'border-semantic-green/40 bg-semantic-green-muted/40 text-semantic-green'
+                  : 'border-semantic-red/40 bg-semantic-red-muted/40 text-semantic-red'
+              }`}
+            >
+              {scheduleNotice.text}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-center">
+            <label className="flex items-center gap-2 rounded-md border border-border-subtle bg-surface px-3 py-2 text-xs text-text-primary cursor-pointer min-h-[44px] sm:min-h-[38px]">
+              <input
+                type="checkbox"
+                checked={schedEnabled}
+                onChange={(e) => setSchedEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 accent-accent-primary shrink-0"
+              />
+              <span className="font-medium">Enable Schedule</span>
+            </label>
+
+            <select
+              aria-label="Review schedule cadence"
+              value={schedCadence}
+              onChange={(e) => setSchedCadence(e.target.value as AiDeskScheduleCadence)}
+              className="rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs text-text-primary min-h-[44px] sm:min-h-[38px]"
+            >
+              <option value="DAILY_UTC">Daily (24h)</option>
+              <option value="EVERY_12H">Every 12 Hours</option>
+              <option value="EVERY_6H">Every 6 Hours</option>
+            </select>
+
+            <select
+              aria-label="Review schedule UTC hour"
+              value={schedHourUtc}
+              onChange={(e) => setSchedHourUtc(Number(e.target.value))}
+              className="rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs font-mono text-text-primary min-h-[44px] sm:min-h-[38px]"
+            >
+              {Array.from({ length: 24 }, (_, hr) => (
+                <option key={hr} value={hr}>
+                  Anchor {String(hr).padStart(2, '0')}:00 UTC
+                </option>
+              ))}
+            </select>
+
+            <div className="flex flex-col gap-1.5 text-[11px] text-text-secondary">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[28px] sm:min-h-0">
+                <input
+                  type="checkbox"
+                  checked={schedIncludeUta}
+                  onChange={(e) => setSchedIncludeUta(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-accent-primary"
+                />
+                <span>Include UTA 7-Engine</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer min-h-[28px] sm:min-h-0">
+                <input
+                  type="checkbox"
+                  checked={schedAutoDispatch}
+                  onChange={(e) => setSchedAutoDispatch(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-accent-primary"
+                />
+                <span>Auto-send to Discord/Telegram</span>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              disabled={savingSchedule}
+              onClick={() => void handleSaveSchedule()}
+              className="rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap min-h-[44px] sm:min-h-[38px]"
+            >
+              {savingSchedule ? 'Saving...' : 'Save Schedule'}
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Empty State before first review */}
       {!activeRun && !running && (
@@ -332,31 +602,75 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
                   POSTURE: {activeRun.posture}
                 </span>
                 <span className="text-xs text-text-muted font-mono">
-                  {formatDateTime(activeRun.createdAt)} · {activeRun.model}
+                  {formatDateTime(activeRun.createdAt)} · {activeRun.trigger} · {activeRun.model}
                 </span>
               </div>
 
-              {agentRuns.length > 1 && (
-                <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto min-w-0 text-xs">
-                  <label htmlFor="desk-history-select" className="text-text-muted whitespace-nowrap">
-                    Briefing History
-                  </label>
-                  <select
-                    id="desk-history-select"
-                    value={activeRun.id}
-                    onChange={(e) => setSelectedRunId(e.target.value)}
-                    className="w-full sm:w-auto max-w-full min-w-0 rounded-md border border-border-strong bg-surface px-2.5 py-2 text-xs font-mono text-text-primary min-h-[44px] sm:min-h-[36px]"
+              <div className="flex flex-wrap items-center gap-2">
+                {onDispatchBriefing && (
+                  <button
+                    type="button"
+                    disabled={dispatchingRun}
+                    onClick={() => void handleDispatchActiveRun()}
+                    data-testid="ai-desk-dispatch-btn"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap min-h-[40px] sm:min-h-[34px]"
                   >
-                    {agentRuns.map((run, idx) => (
-                      <option key={run.id} value={run.id}>
-                        {idx === 0 ? 'Latest · ' : ''}
-                        {formatDateTime(run.createdAt)} ({run.posture})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{dispatchingRun ? 'Sending...' : 'Send to Alerts'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBriefing()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover whitespace-nowrap min-h-[40px] sm:min-h-[34px]"
+                >
+                  {copiedBriefing ? (
+                    <Check className="h-3.5 w-3.5 text-semantic-green" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copiedBriefing ? 'Copied' : 'Copy Briefing'}</span>
+                </button>
+
+                {agentRuns.length > 1 && (
+                  <div className="flex items-center gap-1.5 min-w-0 text-xs w-full sm:w-auto">
+                    <label htmlFor="desk-history-select" className="text-text-muted whitespace-nowrap sr-only">
+                      Briefing History
+                    </label>
+                    <select
+                      id="desk-history-select"
+                      value={activeRun.id}
+                      onChange={(e) => {
+                        setSelectedRunId(e.target.value);
+                        setDispatchNotice(null);
+                      }}
+                      className="w-full sm:max-w-[220px] min-w-0 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-mono text-text-primary min-h-[40px] sm:min-h-[34px]"
+                    >
+                      {agentRuns.map((run, idx) => (
+                        <option key={run.id} value={run.id}>
+                          {idx === 0 ? 'Latest · ' : ''}
+                          {formatDateTime(run.createdAt)} ({run.posture})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
             </div>
+
+            {dispatchNotice && (
+              <div
+                role="status"
+                className={`rounded-md border px-3 py-2 text-xs ${
+                  dispatchNotice.type === 'ok'
+                    ? 'border-semantic-green/40 bg-semantic-green-muted/40 text-semantic-green'
+                    : 'border-semantic-red/40 bg-semantic-red-muted/40 text-semantic-red'
+                }`}
+              >
+                {dispatchNotice.text}
+              </div>
+            )}
 
             {activeRun.focusPrompt && (
               <p className="text-xs text-text-muted">
@@ -445,12 +759,12 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
                         </div>
 
                         {prop.status === 'PENDING' ? (
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0 w-full sm:w-auto">
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleApprove(prop)}
-                              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[38px]"
+                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-primary px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[38px]"
                             >
                               {isBusy ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -463,7 +777,7 @@ export const AiDeskView: React.FC<AiDeskViewProps> = ({
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleReject(prop)}
-                              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[38px]"
+                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[38px]"
                             >
                               <X className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Dismiss</span>

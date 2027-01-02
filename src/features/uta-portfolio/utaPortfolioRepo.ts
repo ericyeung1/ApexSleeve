@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import type Database from 'better-sqlite3';
+import type { ExitReason, PositionSide, TradeRecord, TradingSymbol } from '../../../shared/schemas/trading';
 import {
   createDefaultUtaPortfolioSpec,
   UtaPortfolioSpecSchema,
@@ -16,6 +18,37 @@ import {
   type UtaScannedCoinItem,
   type UtaSleeveId,
 } from '../../../shared/schemas/utaPortfolioSpec';
+
+export interface RecordUtaTradeInput {
+  mode: UtaPortfolioMode;
+  sleeveId: UtaSleeveId;
+  symbol: string;
+  side: PositionSide;
+  qty: number;
+  entryPrice: number;
+  exitPrice: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  grossPnl: number;
+  fees: number;
+  netPnl: number;
+  exitReason: string;
+  openedAt: number;
+  closedAt: number;
+}
+
+function normalizeUtaExitReason(raw: string): ExitReason {
+  const upper = raw.trim().toUpperCase();
+  if (upper.includes('STOP_LOSS') || upper === 'SL' || upper.includes('ISO_LIQ')) return 'STOP_LOSS';
+  if (upper.includes('TAKE_PROFIT') || upper === 'TP') return 'TAKE_PROFIT';
+  if (upper.includes('TRAIL')) return 'TRAILING_STOP';
+  if (upper.includes('TIME') || upper.includes('HOLD')) return 'TIME_STOP';
+  if (upper.includes('FUNDING')) return 'FUNDING_EXIT';
+  if (upper.includes('FLATTEN') || upper.includes('KILL')) return 'KILL_SWITCH';
+  if (upper.includes('MANUAL')) return 'MANUAL_CLOSE';
+  if (upper.includes('RECONCILE')) return 'RECONCILE';
+  return 'SIGNAL_EXIT';
+}
 
 export interface Prem4hBar {
   symbol: string;
@@ -90,9 +123,14 @@ export class UtaPortfolioRepository {
   private logInsertCount = 0;
   private actionInsertCount = 0;
   private lastCorruptSpecLogged: string | null = null;
+  private onActionRecorded?: (action: UtaActionRecord) => void;
 
   constructor(private readonly db: Database.Database) {
     this.ensureSchema();
+  }
+
+  public setActionListener(listener: (action: UtaActionRecord) => void): void {
+    this.onActionRecorded = listener;
   }
 
   private ensureSchema(): void {
@@ -199,6 +237,28 @@ export class UtaPortfolioRepository {
         ON uta_portfolio_actions(sleeve_id, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_uta_portfolio_actions_cat
         ON uta_portfolio_actions(category, timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS uta_portfolio_trades (
+        id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        sleeve_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty REAL NOT NULL,
+        entry_price REAL NOT NULL,
+        exit_price REAL NOT NULL,
+        stop_loss REAL NOT NULL,
+        take_profit REAL,
+        r_multiple REAL NOT NULL DEFAULT 0,
+        gross_pnl REAL NOT NULL,
+        fees REAL NOT NULL DEFAULT 0,
+        net_pnl REAL NOT NULL,
+        exit_reason TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        closed_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_uta_portfolio_trades_closed
+        ON uta_portfolio_trades(closed_at DESC);
     `);
 
     // Safe additive column migrations strictly scoped to uta_portfolio_* tables
@@ -872,7 +932,7 @@ export class UtaPortfolioRepository {
         .run();
     }
 
-    return {
+    const record: UtaActionRecord = {
       id: Number(res.lastInsertRowid),
       timestamp,
       mode: input.mode,
@@ -890,6 +950,163 @@ export class UtaPortfolioRepository {
       scannedCoins,
       details: input.details ?? null,
     };
+
+    try {
+      this.onActionRecorded?.(record);
+    } catch {
+      // Never break action recording on listener errors
+    }
+
+    return record;
+  }
+
+  public recordTrade(input: RecordUtaTradeInput): TradeRecord {
+    const id = `uta-tr-${crypto.randomUUID().slice(0, 12)}`;
+    const stopLoss =
+      input.stopLoss && Number.isFinite(input.stopLoss) && input.stopLoss > 0
+        ? input.stopLoss
+        : input.entryPrice;
+    const riskPerUnit = Math.abs(input.entryPrice - stopLoss);
+    const rMultiple =
+      riskPerUnit > 0 && input.qty > 0
+        ? Number((input.netPnl / (riskPerUnit * input.qty)).toFixed(2))
+        : 0;
+    const normalizedReason = normalizeUtaExitReason(input.exitReason);
+
+    this.db
+      .prepare(
+        `
+        INSERT INTO uta_portfolio_trades (
+          id, mode, sleeve_id, symbol, side, qty, entry_price, exit_price,
+          stop_loss, take_profit, r_multiple, gross_pnl, fees, net_pnl,
+          exit_reason, opened_at, closed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        id,
+        input.mode,
+        input.sleeveId,
+        input.symbol,
+        input.side,
+        input.qty,
+        input.entryPrice,
+        input.exitPrice,
+        stopLoss,
+        input.takeProfit ?? null,
+        rMultiple,
+        Number(input.grossPnl.toFixed(4)),
+        Number(input.fees.toFixed(4)),
+        Number(input.netPnl.toFixed(4)),
+        normalizedReason,
+        input.openedAt,
+        input.closedAt
+      );
+
+    return {
+      id,
+      accountId: 'UTA_PORTFOLIO',
+      accountName: 'UTA 7-Engine Portfolio',
+      tradeSource: 'UTA',
+      sleeveId: `UTA:${input.sleeveId}`,
+      symbol: input.symbol as TradingSymbol,
+      engine: 'CUSTOM_SPEC',
+      side: input.side,
+      qty: input.qty,
+      entryPrice: input.entryPrice,
+      exitPrice: input.exitPrice,
+      stopLoss,
+      takeProfit: input.takeProfit ?? null,
+      rMultiple,
+      grossPnl: Number(input.grossPnl.toFixed(4)),
+      fees: Number(input.fees.toFixed(4)),
+      netPnl: Number(input.netPnl.toFixed(4)),
+      exitReason: normalizedReason,
+      orderType: 'MARKET',
+      openedAt: input.openedAt,
+      closedAt: input.closedAt,
+    };
+  }
+
+  public listTrades(filters?: {
+    symbol?: string;
+    side?: PositionSide;
+    exitReason?: ExitReason;
+    startTs?: number;
+    endTs?: number;
+    limit?: number;
+  }): TradeRecord[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (filters?.symbol) {
+      clauses.push('symbol = ?');
+      params.push(filters.symbol.trim().toUpperCase());
+    }
+    if (filters?.side) {
+      clauses.push('side = ?');
+      params.push(filters.side);
+    }
+    if (filters?.exitReason) {
+      clauses.push('exit_reason = ?');
+      params.push(filters.exitReason);
+    }
+    if (typeof filters?.startTs === 'number' && Number.isFinite(filters.startTs)) {
+      clauses.push('closed_at >= ?');
+      params.push(filters.startTs);
+    }
+    if (typeof filters?.endTs === 'number' && Number.isFinite(filters.endTs)) {
+      clauses.push('closed_at <= ?');
+      params.push(filters.endTs);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(500, Math.floor(filters?.limit ?? 200)));
+    const rows = this.db
+      .prepare(`SELECT * FROM uta_portfolio_trades ${where} ORDER BY closed_at DESC LIMIT ?`)
+      .all(...params, limit) as Array<{
+      id: string;
+      mode: string;
+      sleeve_id: string;
+      symbol: TradingSymbol;
+      side: PositionSide;
+      qty: number;
+      entry_price: number;
+      exit_price: number;
+      stop_loss: number;
+      take_profit: number | null;
+      r_multiple: number;
+      gross_pnl: number;
+      fees: number;
+      net_pnl: number;
+      exit_reason: ExitReason;
+      opened_at: number;
+      closed_at: number;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      accountId: 'UTA_PORTFOLIO',
+      accountName: 'UTA 7-Engine Portfolio',
+      tradeSource: 'UTA',
+      sleeveId: `UTA:${row.sleeve_id}`,
+      symbol: row.symbol,
+      engine: 'CUSTOM_SPEC',
+      side: row.side,
+      qty: row.qty,
+      entryPrice: row.entry_price,
+      exitPrice: row.exit_price,
+      stopLoss: row.stop_loss,
+      takeProfit: row.take_profit,
+      rMultiple: row.r_multiple,
+      grossPnl: row.gross_pnl,
+      fees: row.fees,
+      netPnl: row.net_pnl,
+      exitReason: row.exit_reason,
+      orderType: 'MARKET',
+      openedAt: row.opened_at,
+      closedAt: row.closed_at,
+    }));
   }
 
   public listActions(filters: UtaActionQueryFilters = {}): {

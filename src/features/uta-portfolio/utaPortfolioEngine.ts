@@ -11,6 +11,11 @@ import type {
 } from '../../../shared/schemas/utaPortfolioSpec';
 import { isTradFiOrNonCryptoSymbol } from '../market-data/bybitClient';
 import { floorToQtyStep, roundToTickSize } from '../risk/riskMath';
+import {
+  calculateEMA,
+  calculateSupertrend,
+  calculateWilderATR,
+} from '../strategy-engine/indicators';
 import type { CausalPremStat } from './premDataService';
 
 export interface UtaBar {
@@ -162,33 +167,7 @@ function isValidBar(b: UtaBar): boolean {
  * Standard EMA seeded by SMA of first `period` valid closes. Strictly causal.
  */
 export function computeEma(values: readonly number[], period: number): Array<number | null> {
-  const out: Array<number | null> = new Array(values.length).fill(null);
-  if (period <= 0 || values.length < period) return out;
-
-  let sum = 0;
-  let validWarmup = 0;
-  let prevEma: number | null = null;
-  const k = 2 / (period + 1);
-
-  for (let i = 0; i < values.length; i += 1) {
-    const v = values[i];
-    if (!Number.isFinite(v)) {
-      out[i] = null;
-      continue;
-    }
-    if (prevEma === null) {
-      sum += v;
-      validWarmup += 1;
-      if (validWarmup === period) {
-        prevEma = sum / period;
-        out[i] = prevEma;
-      }
-    } else {
-      prevEma = (v - prevEma) * k + prevEma;
-      out[i] = prevEma;
-    }
-  }
-  return out;
+  return calculateEMA(values, period);
 }
 
 /**
@@ -199,45 +178,7 @@ export function computeWilderAtr(
   bars: readonly UtaBar[],
   period: number = 20
 ): Array<number | null> {
-  const out: Array<number | null> = new Array(bars.length).fill(null);
-  if (period <= 0 || bars.length < period) return out;
-
-  let prevClose: number | null = null;
-  let warmupSum = 0;
-  let warmupCount = 0;
-  let prevAtr: number | null = null;
-
-  for (let i = 0; i < bars.length; i += 1) {
-    const b = bars[i];
-    if (!isValidBar(b)) {
-      out[i] = null;
-      continue;
-    }
-    const hl = b.high - b.low;
-    const tr =
-      prevClose === null
-        ? hl
-        : Math.max(hl, Math.abs(b.high - prevClose), Math.abs(b.low - prevClose));
-    prevClose = b.close;
-
-    if (!Number.isFinite(tr) || tr < 0) {
-      out[i] = null;
-      continue;
-    }
-
-    if (prevAtr === null) {
-      warmupSum += tr;
-      warmupCount += 1;
-      if (warmupCount === period) {
-        prevAtr = warmupSum / period;
-        out[i] = prevAtr;
-      }
-    } else {
-      prevAtr = (prevAtr * (period - 1) + tr) / period;
-      out[i] = prevAtr;
-    }
-  }
-  return out;
+  return calculateWilderATR(bars, period);
 }
 
 /**
@@ -249,84 +190,13 @@ export function computeSuperTrendWilder(
   period: number = 20,
   multiplier: number = 3.4
 ): SuperTrend20Point[] {
-  const atrSeries = computeWilderAtr(bars, period);
-  const out: SuperTrend20Point[] = new Array(bars.length);
-
-  let prevFinalUpper: number | null = null;
-  let prevFinalLower: number | null = null;
-  let prevDir: 1 | -1 | 0 = 0;
-  let prevValidClose: number | null = null;
-
-  for (let i = 0; i < bars.length; i += 1) {
-    const b = bars[i];
-    const atr = atrSeries[i];
-    if (atr === null || !Number.isFinite(atr) || !isValidBar(b)) {
-      out[i] = {
-        atr20: atr,
-        value: null,
-        direction: 0,
-        finalUpper: null,
-        finalLower: null,
-      };
-      continue;
-    }
-
-    const hl2 = (b.high + b.low) / 2;
-    const basicUpper = hl2 + multiplier * atr;
-    const basicLower = hl2 - multiplier * atr;
-
-    if (
-      prevFinalUpper === null ||
-      prevFinalLower === null ||
-      prevDir === 0 ||
-      prevValidClose === null
-    ) {
-      const initDir: 1 | -1 = b.close >= hl2 ? 1 : -1;
-      prevFinalUpper = basicUpper;
-      prevFinalLower = basicLower;
-      prevDir = initDir;
-      prevValidClose = b.close;
-      out[i] = {
-        atr20: atr,
-        value: initDir === 1 ? basicLower : basicUpper,
-        direction: initDir,
-        finalUpper: basicUpper,
-        finalLower: basicLower,
-      };
-      continue;
-    }
-
-    const finalUpper: number =
-      basicUpper < prevFinalUpper || prevValidClose > prevFinalUpper
-        ? basicUpper
-        : prevFinalUpper;
-    const finalLower: number =
-      basicLower > prevFinalLower || prevValidClose < prevFinalLower
-        ? basicLower
-        : prevFinalLower;
-
-    let dir: 1 | -1 = prevDir;
-    if (prevDir === -1 && b.close > finalUpper) {
-      dir = 1;
-    } else if (prevDir === 1 && b.close < finalLower) {
-      dir = -1;
-    }
-
-    const value = dir === 1 ? finalLower : finalUpper;
-    prevFinalUpper = finalUpper;
-    prevFinalLower = finalLower;
-    prevDir = dir;
-    prevValidClose = b.close;
-
-    out[i] = {
-      atr20: atr,
-      value,
-      direction: dir,
-      finalUpper,
-      finalLower,
-    };
-  }
-  return out;
+  return calculateSupertrend(bars, period, multiplier).map((p) => ({
+    atr20: p.atr,
+    value: p.value,
+    direction: p.direction,
+    finalUpper: p.finalUpper,
+    finalLower: p.finalLower,
+  }));
 }
 
 /**

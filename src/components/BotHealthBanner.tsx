@@ -113,7 +113,7 @@ export const BotHealthBanner: React.FC<BotHealthBannerProps> = ({
               type="button"
               disabled={refreshing}
               onClick={onRefresh}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[34px] whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[40px] sm:min-h-[34px] whitespace-nowrap"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
@@ -128,7 +128,7 @@ export const BotHealthBanner: React.FC<BotHealthBannerProps> = ({
               aria-expanded={expanded}
               onClick={() => setExpanded((prev) => !prev)}
               data-testid={`${testId}-toggle-details`}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[34px] whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[40px] sm:min-h-[34px] whitespace-nowrap"
             >
               <span>
                 {expanded
@@ -223,7 +223,7 @@ export const BotHealthBanner: React.FC<BotHealthBannerProps> = ({
                         type="button"
                         disabled={busyAction === issue.actionId}
                         onClick={() => onAction(issue.actionId!)}
-                        className="self-start sm:self-center inline-flex items-center justify-center rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-[11px] font-semibold text-text-primary hover:border-accent-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[32px]"
+                        className="self-start sm:self-center inline-flex items-center justify-center rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1.5 text-[11px] font-semibold text-text-primary hover:border-accent-primary hover:bg-surface-hover disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[40px] sm:min-h-[32px]"
                       >
                         {busyAction === issue.actionId ? 'Working...' : issue.actionLabel}
                       </button>
@@ -243,21 +243,25 @@ export const BotHealthBanner: React.FC<BotHealthBannerProps> = ({
                 {health.recentLogs.map((log) => (
                   <div
                     key={log.id}
-                    className="px-3 py-1.5 text-[11px] font-mono flex items-start gap-2"
+                    className="px-3 py-1.5 text-[11px] font-mono flex flex-col sm:flex-row sm:items-start gap-0.5 sm:gap-2"
                   >
-                    <span className="text-text-muted tabular-nums shrink-0">
-                      {formatRelativeAge(log.timestamp, health.checkedAt)}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-text-muted tabular-nums shrink-0">
+                        {formatRelativeAge(log.timestamp, health.checkedAt)}
+                      </span>
+                      <span
+                        className={`shrink-0 font-semibold ${
+                          log.level === 'ERROR' || log.level === 'RISK'
+                            ? 'text-semantic-red'
+                            : 'text-semantic-amber'
+                        }`}
+                      >
+                        [{log.component}]
+                      </span>
+                    </div>
+                    <span className="text-text-secondary min-w-0 break-all sm:break-words">
+                      {log.message}
                     </span>
-                    <span
-                      className={`shrink-0 font-semibold ${
-                        log.level === 'ERROR' || log.level === 'RISK'
-                          ? 'text-semantic-red'
-                          : 'text-semantic-amber'
-                      }`}
-                    >
-                      [{log.component}]
-                    </span>
-                    <span className="text-text-secondary break-words">{log.message}</span>
                   </div>
                 ))}
               </div>

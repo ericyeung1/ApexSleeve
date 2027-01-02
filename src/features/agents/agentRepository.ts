@@ -6,13 +6,16 @@ import type {
   AgentReport,
   AgentRole,
   AgentRun,
+  AiDeskSchedule,
+  AiDeskScheduleCadence,
   DeskPosture,
   ProposalDiffItem,
+  UpdateAiDeskScheduleInput,
 } from '../../../shared/schemas/trading';
 
 interface AgentRunRow {
   id: string;
-  trigger: 'MANUAL' | 'CUSTOM_QUERY';
+  trigger: 'MANUAL' | 'CUSTOM_QUERY' | 'SCHEDULED';
   focus_prompt: string | null;
   posture: DeskPosture;
   executive_summary: string;
@@ -34,6 +37,33 @@ interface AgentProposalRow {
   status: AgentProposalStatus;
   decided_at: number | null;
   created_at: number;
+}
+
+interface AiDeskScheduleRow {
+  account_id: string;
+  enabled: number;
+  cadence: AiDeskScheduleCadence;
+  utc_hour: number;
+  include_uta: number;
+  auto_dispatch_alerts: number;
+  last_run_at: number | null;
+  next_run_at: number | null;
+  updated_at: number;
+}
+
+export function computeNextScheduleRunAt(
+  cadence: AiDeskScheduleCadence,
+  utcHour: number,
+  nowMs: number = Date.now()
+): number {
+  const safeHour = Math.max(0, Math.min(23, Math.floor(utcHour)));
+  if (cadence === 'DAILY_UTC') {
+    const d = new Date(nowMs);
+    const candidate = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), safeHour, 5, 0, 0);
+    return candidate > nowMs ? candidate : candidate + 86_400_000;
+  }
+  const stepMs = cadence === 'EVERY_6H' ? 6 * 3_600_000 : 12 * 3_600_000;
+  return nowMs + stepMs;
 }
 
 function mapProposalRow(row: AgentProposalRow): AgentProposal {
@@ -106,6 +136,44 @@ export class AgentRepository {
     });
 
     tx();
+  }
+
+  public getRunById(runId: string): AgentRun | null {
+    const row = this.db
+      .prepare(
+        `
+        SELECT id, trigger, focus_prompt, posture, executive_summary, model, reports_json, created_at
+        FROM agent_runs
+        WHERE account_id = ? AND id = ?
+      `
+      )
+      .get(this.accountId, runId) as AgentRunRow | undefined;
+
+    if (!row) return null;
+
+    const proposalRows = this.db
+      .prepare(
+        `
+        SELECT id, run_id, agent_role, action_type, title, rationale, expected_impact,
+               payload_json, diff_preview_json, status, decided_at, created_at
+        FROM agent_proposals
+        WHERE account_id = ? AND run_id = ?
+        ORDER BY created_at ASC
+      `
+      )
+      .all(this.accountId, row.id) as AgentProposalRow[];
+
+    return {
+      id: row.id,
+      trigger: row.trigger,
+      focusPrompt: row.focus_prompt,
+      posture: row.posture,
+      executiveSummary: row.executive_summary,
+      model: row.model,
+      reports: JSON.parse(row.reports_json) as AgentReport[],
+      proposals: proposalRows.map(mapProposalRow),
+      createdAt: row.created_at,
+    };
   }
 
   public getRecentRuns(limit: number = 12): AgentRun[] {
@@ -190,5 +258,96 @@ export class AgentRepository {
       )
       .get(this.accountId) as { cnt: number };
     return row.cnt;
+  }
+
+  public getSchedule(): AiDeskSchedule {
+    const row = this.db
+      .prepare('SELECT * FROM ai_desk_schedules WHERE account_id = ?')
+      .get(this.accountId) as AiDeskScheduleRow | undefined;
+
+    if (!row) {
+      return {
+        accountId: this.accountId,
+        enabled: false,
+        cadence: 'DAILY_UTC',
+        utcHour: 0,
+        includeUta: true,
+        autoDispatchAlerts: false,
+        lastRunAt: null,
+        nextRunAt: null,
+        updatedAt: Date.now(),
+      };
+    }
+
+    return {
+      accountId: row.account_id,
+      enabled: row.enabled === 1,
+      cadence: row.cadence,
+      utcHour: row.utc_hour,
+      includeUta: row.include_uta === 1,
+      autoDispatchAlerts: row.auto_dispatch_alerts === 1,
+      lastRunAt: row.last_run_at,
+      nextRunAt: row.next_run_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public upsertSchedule(patch: UpdateAiDeskScheduleInput, nowMs: number = Date.now()): AiDeskSchedule {
+    const existing = this.getSchedule();
+    const enabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const cadence = patch.cadence ?? existing.cadence;
+    const utcHour = patch.utcHour !== undefined ? patch.utcHour : existing.utcHour;
+    const includeUta = patch.includeUta !== undefined ? patch.includeUta : existing.includeUta;
+    const autoDispatchAlerts =
+      patch.autoDispatchAlerts !== undefined ? patch.autoDispatchAlerts : existing.autoDispatchAlerts;
+    const nextRunAt = enabled ? computeNextScheduleRunAt(cadence, utcHour, nowMs) : null;
+
+    this.db
+      .prepare(
+        `
+        INSERT INTO ai_desk_schedules (
+          account_id, enabled, cadence, utc_hour, include_uta, auto_dispatch_alerts,
+          last_run_at, next_run_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id) DO UPDATE SET
+          enabled = excluded.enabled,
+          cadence = excluded.cadence,
+          utc_hour = excluded.utc_hour,
+          include_uta = excluded.include_uta,
+          auto_dispatch_alerts = excluded.auto_dispatch_alerts,
+          next_run_at = excluded.next_run_at,
+          updated_at = excluded.updated_at
+      `
+      )
+      .run(
+        this.accountId,
+        enabled ? 1 : 0,
+        cadence,
+        utcHour,
+        includeUta ? 1 : 0,
+        autoDispatchAlerts ? 1 : 0,
+        existing.lastRunAt,
+        nextRunAt,
+        nowMs
+      );
+
+    return this.getSchedule();
+  }
+
+  public markScheduleRun(nowMs: number = Date.now()): AiDeskSchedule {
+    const existing = this.getSchedule();
+    const nextRunAt = existing.enabled
+      ? computeNextScheduleRunAt(existing.cadence, existing.utcHour, nowMs)
+      : null;
+    this.db
+      .prepare(
+        `
+        UPDATE ai_desk_schedules
+        SET last_run_at = ?, next_run_at = ?, updated_at = ?
+        WHERE account_id = ?
+      `
+      )
+      .run(nowMs, nextRunAt, nowMs, this.accountId);
+    return this.getSchedule();
   }
 }

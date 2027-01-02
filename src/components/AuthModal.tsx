@@ -52,7 +52,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, authStatus, onClose,
       aria-modal="true"
       aria-labelledby="auth-modal-title"
     >
-      <div className="w-full max-w-md rounded-xl border border-border-strong bg-surface-elevated p-5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-border-strong bg-surface-elevated p-5 shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-primary/15 text-accent-primary">
@@ -73,7 +73,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, authStatus, onClose,
             type="button"
             onClick={onClose}
             aria-label="Close authentication modal"
-            className="rounded-md p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary transition-colors min-h-[36px] min-w-[36px] flex items-center justify-center"
+            className="rounded-md p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary transition-colors min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -121,14 +121,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, authStatus, onClose,
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md border border-border-subtle bg-surface px-4 py-2 text-xs font-medium text-text-secondary hover:bg-surface-hover transition-colors min-h-[40px]"
+              className="rounded-md border border-border-subtle bg-surface px-4 py-2 text-xs font-medium text-text-secondary hover:bg-surface-hover transition-colors min-h-[44px] sm:min-h-[40px]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors min-h-[40px]"
+              className="rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 transition-colors min-h-[44px] sm:min-h-[40px]"
             >
               {submitting ? 'Verifying...' : isSetup ? 'Claim & Unlock' : 'Unlock Controls'}
             </button>

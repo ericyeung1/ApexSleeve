@@ -22,38 +22,17 @@ import type {
   TradingSymbol,
   WalletSnapshot,
 } from '../../../shared/schemas/trading';
+import { clamp, createSeededRng as mulberry32, roundTo } from '../../../shared/utils/math';
 import type { LabFundingRate } from './labRepository';
 import { runIsolatedLabBacktest } from './labRunner';
 
 const MS_PER_DAY = 86_400_000;
 
-function round2(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 100) / 100;
-}
-
-function round4(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 10000) / 10000;
-}
-
-function clamp(n: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, n));
-}
+const round2 = (n: number): number => roundTo(n, 2);
+const round4 = (n: number): number => roundTo(n, 4);
 
 function utcDayKey(ts: number): number {
   return Math.floor(ts / MS_PER_DAY) * MS_PER_DAY;
-}
-
-/** Deterministic PRNG (Mulberry32) so Monte Carlo percentiles are reproducible for a given run. */
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
 }
 
 function hashSeed(input: string): number {

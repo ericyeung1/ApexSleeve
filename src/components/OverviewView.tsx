@@ -65,7 +65,12 @@ interface OverviewViewProps {
   ) => Promise<{
     ok: boolean;
     error?: string;
-    data?: { ok: boolean; action: StrategyActionRecord };
+    data?: {
+      ok: boolean;
+      count?: number;
+      actions?: StrategyActionRecord[];
+      action: StrategyActionRecord | null;
+    };
   }>;
   onOpenFullHistory?: (engine: 'single' | 'portfolio') => void;
   authStatus?: AuthStatus;
@@ -566,7 +571,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+            <table className="w-full min-w-[460px] sm:min-w-0 text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                   <th className="py-1.5 pr-3">Asset</th>
@@ -908,9 +913,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           />
         ) : (
           <>
-            {/* Desktop table (zero horizontal scroll at 1280px & 1440px) */}
-            <div className="hidden md:block">
-              <table className="w-full table-fixed text-left border-collapse">
+            {/* Desktop table (scrolls cleanly on tablet widths, zero scroll at 1280px+) */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[920px] xl:min-w-0 table-fixed text-left border-collapse">
                 <thead>
                   <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                     <th className="py-2 pr-2 w-[14%]">Sleeve</th>
@@ -1102,17 +1107,26 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle/70">
-                      <span className="text-[11px] text-text-muted truncate">
+                    <div className="space-y-2 pt-2 border-t border-border-subtle/70">
+                      <span className="block text-[11px] text-text-muted truncate">
                         {isConsolidated && pos.accountName ? `${pos.accountName} · ` : ''}
-                        {pos.engine === 'KELTNER_BREAKOUT' ? 'Keltner' : 'Supertrend'} · Qty {pos.qty}
+                        {pos.engine === 'KELTNER_BREAKOUT'
+                          ? 'Keltner L/S'
+                          : pos.engine === 'CUSTOM_SPEC'
+                            ? 'Custom Spec'
+                            : pos.engine === 'DONCHIAN_SUPERTREND'
+                              ? 'D34/ST3.4'
+                              : pos.engine === 'EXCHANGE_SYNC'
+                                ? 'Bybit Sync'
+                                : 'Supertrend'}{' '}
+                        · Qty {pos.qty}
                       </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="grid grid-cols-3 gap-2">
                         <button
                           type="button"
                           onClick={() => setEditingPosition(pos)}
                           aria-label={`Edit stops for ${pos.symbol} ${pos.engine}`}
-                          className="rounded-md border border-border-strong px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:border-accent-primary hover:text-text-primary min-h-[40px]"
+                          className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-medium text-text-secondary hover:border-accent-primary hover:text-text-primary min-h-[44px]"
                         >
                           SL/TP
                         </button>
@@ -1120,7 +1134,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                           type="button"
                           onClick={() => setPartialPosition(pos)}
                           aria-label={`Partial close ${pos.symbol} ${pos.engine}`}
-                          className="rounded-md border border-border-strong px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:border-semantic-amber hover:text-semantic-amber min-h-[40px]"
+                          className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-2 text-xs font-medium text-text-secondary hover:border-semantic-amber hover:text-semantic-amber min-h-[44px]"
                         >
                           Trim
                         </button>
@@ -1128,7 +1142,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                           type="button"
                           disabled={closingId === closeKey}
                           onClick={() => handleClose(pos.sleeveId, pos.accountId)}
-                          className="rounded-md border border-border-strong px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red min-h-[40px]"
+                          className="rounded-md border border-border-strong bg-surface-elevated px-3 py-2 text-xs font-medium text-text-secondary hover:border-semantic-red hover:text-semantic-red disabled:opacity-40 min-h-[44px]"
                         >
                           {closingId === closeKey ? 'Closing...' : 'Close'}
                         </button>

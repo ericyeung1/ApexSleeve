@@ -461,19 +461,22 @@ export class PortfolioRepository {
       where.push('outcome = ?');
       params.push(filters.outcome);
     }
+    const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&');
     if (filters.symbol) {
       const symUpper = filters.symbol.trim().toUpperCase();
       if (symUpper) {
-        where.push('(UPPER(COALESCE(symbol, \'\')) = ? OR UPPER(symbols_scanned_json) LIKE ?)');
-        params.push(symUpper, `%"${symUpper}"%`);
+        where.push(
+          "(UPPER(COALESCE(symbol, '')) = ? OR UPPER(symbols_scanned_json) LIKE ? ESCAPE '\\')"
+        );
+        params.push(symUpper, `%"${escapeLike(symUpper)}"%`);
       }
     }
     if (filters.search) {
       const q = filters.search.trim().toLowerCase();
       if (q) {
-        const pattern = `%${q}%`;
+        const pattern = `%${escapeLike(q)}%`;
         where.push(
-          '(LOWER(summary) LIKE ? OR LOWER(action_type) LIKE ? OR LOWER(strategy_name) LIKE ? OR LOWER(COALESCE(symbol, \'\')) LIKE ? OR LOWER(symbols_scanned_json) LIKE ?)'
+          "(LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(action_type) LIKE ? ESCAPE '\\' OR LOWER(strategy_name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(symbol, '')) LIKE ? ESCAPE '\\' OR LOWER(symbols_scanned_json) LIKE ? ESCAPE '\\')"
         );
         params.push(pattern, pattern, pattern, pattern, pattern);
       }

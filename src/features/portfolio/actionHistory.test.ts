@@ -118,6 +118,12 @@ test('Single-strategy action history: records scans, entries, skips, filters, an
     assert.equal(fundingSearch.total, 1);
     assert.equal(fundingSearch.actions[0].symbol, 'PEPEUSDT');
 
+    // Search with SQL LIKE wildcards (% or _) must match literally rather than returning all rows
+    const percentWildcard = repo.getStrategyActions({ search: '100%' });
+    assert.equal(percentWildcard.total, 0);
+    const underscoreWildcard = repo.getStrategyActions({ search: '____' });
+    assert.equal(underscoreWildcard.total, 0);
+
     // Stats check
     const stats = repo.getStrategyActionStats();
     assert.equal(stats.totalEvents, 3);

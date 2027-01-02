@@ -13,6 +13,7 @@ import {
   type UtaPortfolioSpec,
   type UtaSleeveId,
 } from '../../../shared/schemas/utaPortfolioSpec';
+import { createSeededRng } from '../../../shared/utils/math';
 import { floorToQtyStep, roundToTickSize } from '../risk/riskMath';
 import { alignPrem4hSeries, computeCausalPremStats, FOUR_HOURS_MS } from './premDataService';
 import type { Prem4hBar } from './utaPortfolioRepo';
@@ -97,16 +98,6 @@ const DEFAULT_SAMPLE_SYMBOLS: Array<{
   { symbol: 'PEPEUSDT', basePrice: 0.000012, vol4h: 0.038, drift4h: -0.00025, dailyQvUsdt: 310_000_000, spreadBps: 7.0 },
 ];
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 /**
  * Generates a deterministic, Bybit-calibrated 4H + 1D synchronized multi-asset dataset
@@ -137,7 +128,7 @@ export function buildDeterministicUtaDataset(
     timestamps1d.push(startDayUtc + d * ONE_DAY_MS);
   }
 
-  const rand = mulberry32(seed);
+  const rand = createSeededRng(seed);
   // Shared BTC macro factor so altcoins exhibit realistic correlation + dispersion
   const btcReturns4h: number[] = new Array(totalBars4h);
   for (let i = 0; i < totalBars4h; i += 1) {

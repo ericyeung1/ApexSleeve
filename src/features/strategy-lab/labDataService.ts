@@ -5,7 +5,13 @@ import {
   type Timeframe,
   type TradingSymbol,
 } from '../../../shared/schemas/trading';
+import {
+  timeframeToBybitInterval,
+  timeframeToMs,
+} from '../../../shared/utils/timeframes';
 import type { LabCandle, LabFundingRate, LabRepository, LabSymbolMetadata } from './labRepository';
+
+export { timeframeToBybitInterval, timeframeToMs };
 
 const BYBIT_PUBLIC_BASE_URL = 'https://api.bybit.com';
 const MAX_CSV_BYTES = 15 * 1024 * 1024;
@@ -116,35 +122,6 @@ export function parseFundingCsvText(symbol: TradingSymbol, csvText: string): Lab
   return rates;
 }
 
-export function timeframeToMs(timeframe: Timeframe): number {
-  switch (timeframe) {
-    case '1H':
-      return 60 * 60 * 1000;
-    case '2H':
-      return 2 * 60 * 60 * 1000;
-    case '4H':
-      return 4 * 60 * 60 * 1000;
-    case '12H':
-      return 12 * 60 * 60 * 1000;
-    case '1D':
-      return 24 * 60 * 60 * 1000;
-  }
-}
-
-export function timeframeToBybitInterval(timeframe: Timeframe): string {
-  switch (timeframe) {
-    case '1H':
-      return '60';
-    case '2H':
-      return '120';
-    case '4H':
-      return '240';
-    case '12H':
-      return '720';
-    case '1D':
-      return 'D';
-  }
-}
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();

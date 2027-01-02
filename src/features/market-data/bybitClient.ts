@@ -7,6 +7,12 @@ import {
   type TradingMode,
   type TradingSymbol,
 } from '../../../shared/schemas/trading';
+import { floorToStep, getStepDecimals } from '../../../shared/utils/math';
+import {
+  bybitIntervalToTimeframe as mapBybitIntervalToTimeframe,
+  timeframeToBybitInterval as mapTimeframeToBybitInterval,
+  timeframeToMs,
+} from '../../../shared/utils/timeframes';
 import { buildPartialTpslPayload } from '../execution/liveExecutionMath';
 
 export interface BybitPositionSnapshot {
@@ -280,20 +286,23 @@ export function isBybitSymbolUnavailableError(err: unknown): boolean {
 
 export function roundDownToStep(value: number, step: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
-  if (!Number.isFinite(step) || step <= 0) return value;
-  const decimals = Math.max(0, Math.min(10, Math.round(-Math.log10(step))));
-  const scaled = Math.floor((value + 1e-12) / step) * step;
-  return Number(scaled.toFixed(decimals));
+  return floorToStep(value, step);
 }
 
 export function formatOrderNumber(value: number, step?: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
   if (step && Number.isFinite(step) && step > 0) {
-    const decimals = Math.max(0, Math.min(10, Math.round(-Math.log10(step))));
+    const decimals = getStepDecimals(step);
     const rounded = roundDownToStep(value, step);
     return rounded.toFixed(decimals).replace(/\.?0+$/, '') || '0';
   }
   return value.toFixed(8).replace(/\.?0+$/, '') || '0';
+}
+
+export function formatBybitNumber(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  // Prevent JavaScript scientific notation (e.g. 5e-7) which Bybit V5 rejects with 10001
+  return value.toFixed(10).replace(/\.?0+$/, '') || '0';
 }
 
 const DEFAULT_PUBLIC_WS_CORE_SYMBOLS = new Set<string>(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
@@ -349,6 +358,7 @@ export class BybitV5Client {
   private stopped = false;
   private privateListeners: BybitPrivateListeners = {};
   private publicSubscribedSymbols = new Set<TradingSymbol>();
+  private publicSubscribedTimeframes = new Set<Timeframe>(['4H', '1D']);
   private spotInstrumentCache = new Map<string, BybitSpotInstrumentInfo>();
   private cachedAccountMarginMode: { mode: BybitAccountMarginMode | null; fetchedAt: number } | null =
     null;
@@ -445,35 +455,11 @@ export class BybitV5Client {
   }
 
   public timeframeToBybitInterval(tf: Timeframe): string {
-    switch (tf) {
-      case '1H':
-        return '60';
-      case '2H':
-        return '120';
-      case '4H':
-        return '240';
-      case '12H':
-        return '720';
-      case '1D':
-        return 'D';
-    }
+    return mapTimeframeToBybitInterval(tf);
   }
 
   public bybitIntervalToTimeframe(interval: string): Timeframe | null {
-    switch (interval) {
-      case '60':
-        return '1H';
-      case '120':
-        return '2H';
-      case '240':
-        return '4H';
-      case '720':
-        return '12H';
-      case 'D':
-        return '1D';
-      default:
-        return null;
-    }
+    return mapBybitIntervalToTimeframe(interval);
   }
 
   private sign(timestamp: string, payload: string): string {
@@ -812,9 +798,7 @@ export class BybitV5Client {
     limit: number = 250
   ): Promise<Candle[]> {
     const interval = this.timeframeToBybitInterval(timeframe);
-    const intervalHours =
-      timeframe === '1H' ? 1 : timeframe === '2H' ? 2 : timeframe === '4H' ? 4 : timeframe === '12H' ? 12 : 24;
-    const intervalMs = intervalHours * 3600 * 1000;
+    const intervalMs = timeframeToMs(timeframe);
     const result = await this.publicGet<{ list: string[][] }>('/v5/market/kline', {
       category: 'linear',
       symbol,
@@ -1181,14 +1165,14 @@ export class BybitV5Client {
       symbol: params.symbol,
       side: params.side,
       orderType: params.orderType,
-      qty: String(params.qty),
+      qty: formatBybitNumber(params.qty),
       positionIdx: 0,
       orderLinkId: params.orderLinkId,
       reduceOnly: Boolean(params.reduceOnly),
       timeInForce: params.postOnly ? 'PostOnly' : params.orderType === 'Market' ? 'IOC' : 'GTC',
     };
     if (params.price !== undefined && params.orderType === 'Limit') {
-      body.price = String(params.price);
+      body.price = formatBybitNumber(params.price);
     }
 
     if (!params.reduceOnly && params.stopLoss !== undefined) {
@@ -1213,15 +1197,15 @@ export class BybitV5Client {
         body.slTriggerBy = params.slTriggerBy ?? 'MarkPrice';
         if (wantsLimitTp) {
           body.tpOrderType = 'Limit';
-          body.tpLimitPrice = String(params.tpLimitPrice ?? params.takeProfit);
+          body.tpLimitPrice = formatBybitNumber(params.tpLimitPrice ?? params.takeProfit!);
         }
       } else {
-        body.stopLoss = String(params.stopLoss);
+        body.stopLoss = formatBybitNumber(params.stopLoss);
         body.tpslMode = 'Full';
         body.slOrderType = 'Market';
         body.slTriggerBy = params.slTriggerBy ?? 'MarkPrice';
         if (params.takeProfit !== undefined && params.takeProfit !== null) {
-          body.takeProfit = String(params.takeProfit);
+          body.takeProfit = formatBybitNumber(params.takeProfit);
         }
       }
     }
@@ -1346,8 +1330,8 @@ export class BybitV5Client {
     };
     if (params.orderId) body.orderId = params.orderId;
     if (params.orderLinkId) body.orderLinkId = params.orderLinkId;
-    if (params.price !== undefined) body.price = String(params.price);
-    if (params.qty !== undefined) body.qty = String(params.qty);
+    if (params.price !== undefined) body.price = formatBybitNumber(params.price);
+    if (params.qty !== undefined) body.qty = formatBybitNumber(params.qty);
     return this.privateRequest<BybitOrderResult>('POST', '/v5/order/amend', body);
   }
 
@@ -1394,39 +1378,51 @@ export class BybitV5Client {
       triggerPrice: string;
       reduceOnly: boolean;
     }
-    const query: Record<string, unknown> = {
-      category: 'linear',
-      settleCoin: params?.symbol ? undefined : 'USDT',
-      symbol: params?.symbol,
-      orderId: params?.orderId,
-      orderLinkId: params?.orderLinkId,
-      orderFilter: params?.orderFilter,
-    };
-    const result = await this.privateRequest<{ list: RawRealtimeOrder[] }>(
-      'GET',
-      '/v5/order/realtime',
-      query
-    );
     const out: BybitRealtimeOrder[] = [];
-    for (const item of result.list ?? []) {
-      const symbol = asTradingSymbol(item.symbol);
-      if (!symbol) continue;
-      out.push({
-        orderId: item.orderId,
-        orderLinkId: item.orderLinkId ?? '',
-        symbol,
-        side: item.side,
-        orderStatus: item.orderStatus,
-        qty: Number(item.qty),
-        cumExecQty: Number(item.cumExecQty ?? 0),
-        leavesQty: Number(item.leavesQty ?? 0),
-        avgPrice: item.avgPrice && Number(item.avgPrice) > 0 ? Number(item.avgPrice) : null,
-        price: item.price && Number(item.price) > 0 ? Number(item.price) : null,
-        stopOrderType: item.stopOrderType ?? '',
-        triggerPrice:
-          item.triggerPrice && Number(item.triggerPrice) > 0 ? Number(item.triggerPrice) : null,
-        reduceOnly: Boolean(item.reduceOnly),
-      });
+    const seenIds = new Set<string>();
+    let cursor = '';
+    for (let page = 0; page < 10; page += 1) {
+      const query: Record<string, unknown> = {
+        category: 'linear',
+        settleCoin: params?.symbol ? undefined : 'USDT',
+        symbol: params?.symbol,
+        orderId: params?.orderId,
+        orderLinkId: params?.orderLinkId,
+        orderFilter: params?.orderFilter,
+        limit: 50,
+        cursor: cursor || undefined,
+      };
+      const result = await this.privateRequest<{ list: RawRealtimeOrder[]; nextPageCursor?: string }>(
+        'GET',
+        '/v5/order/realtime',
+        query
+      );
+      for (const item of result.list ?? []) {
+        const symbol = asTradingSymbol(item.symbol);
+        if (!symbol) continue;
+        if (item.orderId && seenIds.has(item.orderId)) continue;
+        if (item.orderId) seenIds.add(item.orderId);
+        out.push({
+          orderId: item.orderId,
+          orderLinkId: item.orderLinkId ?? '',
+          symbol,
+          side: item.side,
+          orderStatus: item.orderStatus,
+          qty: Number(item.qty),
+          cumExecQty: Number(item.cumExecQty ?? 0),
+          leavesQty: Number(item.leavesQty ?? 0),
+          avgPrice: item.avgPrice && Number(item.avgPrice) > 0 ? Number(item.avgPrice) : null,
+          price: item.price && Number(item.price) > 0 ? Number(item.price) : null,
+          stopOrderType: item.stopOrderType ?? '',
+          triggerPrice:
+            item.triggerPrice && Number(item.triggerPrice) > 0 ? Number(item.triggerPrice) : null,
+          reduceOnly: Boolean(item.reduceOnly),
+        });
+      }
+      if (!result.nextPageCursor || result.nextPageCursor === cursor || params?.orderId || params?.orderLinkId) {
+        break;
+      }
+      cursor = result.nextPageCursor;
     }
     return out;
   }
@@ -1466,14 +1462,14 @@ export class BybitV5Client {
       );
       if (wantsLimitTp) {
         body.tpOrderType = 'Limit';
-        body.tpLimitPrice = String(opts?.tpLimitPrice ?? takeProfit);
+        body.tpLimitPrice = formatBybitNumber(opts?.tpLimitPrice ?? takeProfit);
       }
     } else {
       body.tpslMode = 'Full';
-      body.stopLoss = String(stopLoss);
+      body.stopLoss = formatBybitNumber(stopLoss);
       body.slOrderType = 'Market';
       if (takeProfit !== null) {
-        body.takeProfit = String(takeProfit);
+        body.takeProfit = formatBybitNumber(takeProfit);
       }
     }
     await this.privateRequest('POST', '/v5/position/trading-stop', body);
@@ -1491,25 +1487,42 @@ export class BybitV5Client {
       takeProfit: string;
       unrealisedPnl: string;
     }
-    const result = await this.privateRequest<{ list: RawPos[] }>('GET', '/v5/position/list', {
-      category: 'linear',
-      settleCoin: 'USDT',
-    });
     const out: BybitPositionSnapshot[] = [];
-    for (const p of result.list ?? []) {
-      const symbol = asTradingSymbol(p.symbol);
-      if (!symbol || Number(p.size) <= 0 || p.side === 'None') continue;
-      out.push({
-        symbol,
-        side: p.side,
-        size: Number(p.size),
-        avgPrice: Number(p.avgPrice),
-        markPrice: Number(p.markPrice),
-        leverage: Number(p.leverage),
-        stopLoss: p.stopLoss && Number(p.stopLoss) > 0 ? Number(p.stopLoss) : null,
-        takeProfit: p.takeProfit && Number(p.takeProfit) > 0 ? Number(p.takeProfit) : null,
-        unrealisedPnl: Number(p.unrealisedPnl),
-      });
+    const seenSymbols = new Set<string>();
+    let cursor = '';
+    for (let page = 0; page < 10; page += 1) {
+      const result = await this.privateRequest<{ list: RawPos[]; nextPageCursor?: string }>(
+        'GET',
+        '/v5/position/list',
+        {
+          category: 'linear',
+          settleCoin: 'USDT',
+          limit: 200,
+          cursor: cursor || undefined,
+        }
+      );
+      for (const p of result.list ?? []) {
+        const symbol = asTradingSymbol(p.symbol);
+        if (!symbol || Number(p.size) <= 0 || p.side === 'None') continue;
+        const key = `${symbol}:${p.side}`;
+        if (seenSymbols.has(key)) continue;
+        seenSymbols.add(key);
+        out.push({
+          symbol,
+          side: p.side,
+          size: Number(p.size),
+          avgPrice: Number(p.avgPrice),
+          markPrice: Number(p.markPrice),
+          leverage: Number(p.leverage),
+          stopLoss: p.stopLoss && Number(p.stopLoss) > 0 ? Number(p.stopLoss) : null,
+          takeProfit: p.takeProfit && Number(p.takeProfit) > 0 ? Number(p.takeProfit) : null,
+          unrealisedPnl: Number(p.unrealisedPnl),
+        });
+      }
+      if (!result.nextPageCursor || result.nextPageCursor === cursor) {
+        break;
+      }
+      cursor = result.nextPageCursor;
     }
     return out;
   }
@@ -1621,13 +1634,29 @@ export class BybitV5Client {
     for (const symbol of symbols) {
       topics.push(`tickers.${symbol}`);
       topics.push(`orderbook.1.${symbol}`);
-      topics.push(`kline.240.${symbol}`);
-      topics.push(`kline.D.${symbol}`);
+      const intervals = new Set<string>();
+      for (const tf of this.publicSubscribedTimeframes) {
+        intervals.add(this.timeframeToBybitInterval(tf));
+      }
       if (symbol === 'BTCUSDT') {
-        topics.push(`kline.720.${symbol}`);
+        intervals.add('720');
+      }
+      for (const interval of intervals) {
+        topics.push(`kline.${interval}.${symbol}`);
       }
     }
     return topics;
+  }
+
+  public subscribePublicTimeframe(timeframe: Timeframe): void {
+    if (this.publicSubscribedTimeframes.has(timeframe)) return;
+    this.publicSubscribedTimeframes.add(timeframe);
+    if (this.publicSubscribedSymbols.size === 0) return;
+    const interval = this.timeframeToBybitInterval(timeframe);
+    const topics = Array.from(this.publicSubscribedSymbols).map(
+      (symbol) => `kline.${interval}.${symbol}`
+    );
+    this.sendPublicWsOp('subscribe', topics);
   }
 
   private sendPublicWsOp(op: 'subscribe' | 'unsubscribe', topics: readonly string[]): void {
@@ -2064,6 +2093,13 @@ export class BybitV5Client {
       this.privateWs.terminate();
       this.privateWs = null;
     }
+  }
+
+  public disconnectPublicWs(): void {
+    this.closePublicWs();
+    this.callbacks.onWsHealthChange({
+      publicWsConnected: false,
+    });
   }
 
   public disconnect(): void {

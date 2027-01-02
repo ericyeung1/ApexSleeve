@@ -11,6 +11,7 @@ import type {
   PositionSide,
   TradingSymbol,
 } from '../../../shared/schemas/trading';
+import { roundTo } from '../../../shared/utils/math';
 
 export interface LabTradeSummaryInput {
   symbol?: TradingSymbol;
@@ -57,9 +58,7 @@ export interface PartialYearCheck {
 const HOUR_MS = 60 * 60 * 1000;
 
 function round(val: number, decimals: number = 4): number {
-  if (!Number.isFinite(val)) return 0;
-  const factor = 10 ** decimals;
-  return Math.round(val * factor) / factor;
+  return roundTo(val, decimals);
 }
 
 function emptySideStat(): LabSideStat {

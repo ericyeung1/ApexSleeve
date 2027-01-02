@@ -22,7 +22,7 @@ import {
   computeMonthlyReturnsHeatmap,
   detectPartialUtcYear,
 } from '../features/strategy-lab/labTradeSummary';
-import { formatPct, formatUsdt } from '../utils/format';
+import { formatPct, formatProfitFactor as formatPf, formatUsdt } from '../utils/format';
 
 export type LabChartMode = 'EQUITY' | 'RETURN_PCT' | 'DRAWDOWN';
 export type LabTradeSortBy = 'EXIT_DESC' | 'EXIT_ASC' | 'PNL_DESC' | 'PNL_ASC' | 'R_DESC' | 'R_ASC';
@@ -121,10 +121,6 @@ function formatUsdtCompact(val: number, signed: boolean = false): string {
   })}`;
 }
 
-function formatPf(pf: number): string {
-  if (!Number.isFinite(pf) || pf >= 99) return '99+';
-  return pf.toFixed(2);
-}
 
 function formatPriceSmart(px: number): string {
   if (!Number.isFinite(px) || px === 0) return '0';

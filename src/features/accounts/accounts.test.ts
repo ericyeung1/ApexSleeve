@@ -539,6 +539,25 @@ describe('SQLite v4 schema and AccountRepository', () => {
       assert.equal(reloadedSub.apiKeyMasked, 'DEMO••••9999');
       assert.equal(reloadedSub.encryptedCredentials, enc);
 
+      // Seed auxiliary account-scoped rows that must be cleaned on cascade delete
+      db.prepare(`
+        INSERT INTO notifications (id, account_id, source, severity, title, message, read_at, created_at)
+        VALUES ('notif-sub', 'sub-alpha', 'SYSTEM', 'INFO', 'Test', 'Sub notif', NULL, ?)
+      `).run(now);
+      db.prepare(`
+        INSERT INTO trade_journals (trade_source, trade_id, account_id, rating, tags_json, notes, reviewed_at, updated_at)
+        VALUES ('ACCOUNT', 't-sub-1', 'sub-alpha', 4, '[]', 'Sub note', ?, ?),
+               ('UTA', 't-uta-1', 'UTA_PORTFOLIO', 5, '[]', 'UTA note', ?, ?)
+      `).run(now, now, now, now);
+      db.prepare(`
+        INSERT INTO ai_desk_schedules (account_id, enabled, cadence, utc_hour, include_uta, auto_dispatch_alerts, updated_at)
+        VALUES ('sub-alpha', 1, 'DAILY_UTC', 8, 1, 0, ?)
+      `).run(now);
+      db.prepare(`
+        INSERT INTO account_spot_overlay_state (account_id, enabled, symbol, paper_btc_qty, updated_at)
+        VALUES ('sub-alpha', 1, 'BTCUSDT', 0.1, ?)
+      `).run(now);
+
       repo.deleteAccountCascade('sub-alpha');
       assert.equal(repo.getAccountCount(), 1);
 
@@ -547,6 +566,27 @@ describe('SQLite v4 schema and AccountRepository', () => {
         .all() as Array<{ account_id: string; id: string }>;
       assert.equal(remainingSleeves.length, 1);
       assert.equal(remainingSleeves[0].account_id, 'default');
+
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) as c FROM notifications WHERE account_id = 'sub-alpha'").get() as { c: number }).c,
+        0
+      );
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) as c FROM trade_journals WHERE account_id = 'sub-alpha'").get() as { c: number }).c,
+        0
+      );
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) as c FROM trade_journals WHERE trade_source = 'UTA'").get() as { c: number }).c,
+        1
+      );
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) as c FROM ai_desk_schedules WHERE account_id = 'sub-alpha'").get() as { c: number }).c,
+        0
+      );
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) as c FROM account_spot_overlay_state WHERE account_id = 'sub-alpha'").get() as { c: number }).c,
+        0
+      );
 
       db.close();
     } finally {

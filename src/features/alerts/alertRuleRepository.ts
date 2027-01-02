@@ -73,7 +73,12 @@ export class AlertRuleRepository {
   ): AlertRule {
     const id = `ar-${crypto.randomUUID().slice(0, 12)}`;
     const now = Date.now();
-    const symbol = input.ruleType === 'DRAWDOWN_ABOVE' ? null : (input.symbol ?? null);
+    const portfolioWideTypes = new Set<AlertRuleType>([
+      'DRAWDOWN_ABOVE',
+      'MMR_ABOVE',
+      'WS_DISCONNECT',
+    ]);
+    const symbol = portfolioWideTypes.has(input.ruleType) ? null : (input.symbol ?? null);
 
     this.db
       .prepare(`
@@ -100,8 +105,14 @@ export class AlertRuleRepository {
     const nextCooldown = patch.cooldownMin !== undefined ? patch.cooldownMin : existing.cooldownMin;
     const nextNote = patch.note !== undefined ? patch.note : existing.note;
 
-    if (existing.ruleType === 'DRAWDOWN_ABOVE' && nextThreshold > 100) {
-      throw new Error('Drawdown threshold cannot exceed 100%');
+    if ((existing.ruleType === 'DRAWDOWN_ABOVE' || existing.ruleType === 'MMR_ABOVE') && nextThreshold > 100) {
+      throw new Error('Percentage threshold cannot exceed 100%');
+    }
+    if (existing.ruleType === 'FUNDING_ABS_ABOVE' && nextThreshold > 10) {
+      throw new Error('Funding rate threshold cannot exceed 10%');
+    }
+    if (existing.ruleType === 'WS_DISCONNECT' && nextThreshold > 3600) {
+      throw new Error('WS disconnect threshold cannot exceed 3600 seconds');
     }
 
     this.db

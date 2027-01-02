@@ -26,6 +26,7 @@ import type {
   SpotCollateralOverlay,
   StrategySizingMode,
 } from '../../../shared/schemas/strategySpec';
+import { getStepDecimals } from '../../../shared/utils/math';
 import type { AlertService } from '../alerts/alertService';
 import {
   isBybitSymbolUnavailableError,
@@ -75,15 +76,30 @@ function isExplicitPostOnlyRejection(err: unknown): boolean {
   );
 }
 
+function getEffectiveProtectiveStop(
+  pos: Pick<Position, 'side' | 'stopLoss' | 'trailingStopPrice'>
+): number {
+  if (pos.trailingStopPrice === null || !Number.isFinite(pos.trailingStopPrice) || pos.trailingStopPrice <= 0) {
+    return pos.stopLoss;
+  }
+  return pos.side === 'LONG'
+    ? Math.max(pos.stopLoss, pos.trailingStopPrice)
+    : Math.min(pos.stopLoss, pos.trailingStopPrice);
+}
+
 interface PendingPostOnlyContext {
   orderId: string;
   sleeve: SleeveState;
   side: PositionSide;
+  bybitSide: 'Buy' | 'Sell';
   stopLoss: number;
   takeProfit: number | null;
   trailingStopPrice: number | null;
   slDistance: number;
   effectiveLeverage: number;
+  slTriggerBy: 'MarkPrice' | 'LastPrice' | 'IndexPrice';
+  tpOrderType: 'Market' | 'Limit';
+  tpLimitPrice?: number;
   attachPartialTpsl: boolean;
   needsNetStopResync: boolean;
   reduceOnly: boolean;
@@ -110,6 +126,9 @@ interface ActiveTwapSession {
   trailingStopPrice: number | null;
   slDistance: number;
   effectiveLeverage: number;
+  slTriggerBy: 'MarkPrice' | 'LastPrice' | 'IndexPrice';
+  tpOrderType: 'Market' | 'Limit';
+  tpLimitPrice?: number;
   attachPartialTpsl: boolean;
   needsNetStopResync: boolean;
   reduceOnly: boolean;
@@ -149,6 +168,18 @@ export class ExecutionService {
   private readonly pendingPostOnly = new Map<string, PendingPostOnlyContext>();
   private readonly activeTwapSessions = new Map<string, ActiveTwapSession>();
   private readonly lastTrailPushAt = new Map<string, number>();
+  private readonly handledStopTriggerOrders = new Map<
+    string,
+    {
+      sleeveId: string;
+      expectedQty: number;
+      filledQty: number;
+      weightedPriceSum: number;
+      totalFee: number;
+      completed: boolean;
+      updatedAt: number;
+    }
+  >();
   private paperSpotOverlay: {
     enabled: boolean;
     symbol: TradingSymbol;
@@ -165,6 +196,7 @@ export class ExecutionService {
   private persistedLastSpotRebalanceAt: number = 0;
   private reentryLockoutResolver: () => boolean = () => true;
   private defaultTpOrderTypeResolver: () => 'Market' | 'Limit' = () => 'Limit';
+  private defaultMarginModeResolver: () => 'CROSS' | 'ISOLATED' = () => 'ISOLATED';
   private onStateChanged?: () => void;
   private onActionRecorded?: (event: {
     category: StrategyActionCategory;
@@ -262,6 +294,20 @@ export class ExecutionService {
 
   public setDefaultTpOrderTypeResolver(resolver: () => 'Market' | 'Limit'): void {
     this.defaultTpOrderTypeResolver = resolver;
+  }
+
+  public setDefaultMarginModeResolver(resolver: () => 'CROSS' | 'ISOLATED'): void {
+    this.defaultMarginModeResolver = resolver;
+  }
+
+  private hasInFlightOrderForSleeve(sleeveId: string): boolean {
+    for (const ctx of this.pendingPostOnly.values()) {
+      if (ctx.sleeve.id === sleeveId) return true;
+    }
+    for (const twap of this.activeTwapSessions.values()) {
+      if (twap.sleeve.id === sleeveId) return true;
+    }
+    return false;
   }
 
   public getPersistedLastSpotRebalanceAt(): number {
@@ -978,6 +1024,26 @@ export class ExecutionService {
       return null;
     }
 
+    if (!isReplay) {
+      const existingPos = this.execRepo.getPositionBySleeveId(sleeve.id);
+      if (existingPos) {
+        this.log(
+          'WARN',
+          'Execution',
+          `Skipped duplicate entry for ${sleeve.id}: position already open (${existingPos.side} ${existingPos.qty} ${existingPos.symbol})`
+        );
+        return null;
+      }
+      if (this.hasInFlightOrderForSleeve(sleeve.id)) {
+        this.log(
+          'WARN',
+          'Execution',
+          `Skipped duplicate entry for ${sleeve.id}: pending Post-Only or TWAP order already in flight`
+        );
+        return null;
+      }
+    }
+
     const instrument = this.marketData.getInstrument(sleeve.symbol);
     const effectiveTpR =
       tpRMultipleOverride !== undefined ? tpRMultipleOverride : config.tpRMultiple;
@@ -1136,6 +1202,12 @@ export class ExecutionService {
               trailingStopPrice: stops.trailingStopPrice,
               slDistance: stops.slDistance,
               effectiveLeverage: sizing.effectiveLeverage,
+              slTriggerBy,
+              tpOrderType: effectiveTpOrderType,
+              tpLimitPrice:
+                netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
+                  ? stops.takeProfit
+                  : undefined,
               attachPartialTpsl: netPlan.attachPartialTpsl,
               needsNetStopResync: netPlan.needsNetStopResync,
               reduceOnly: netPlan.reduceOnly,
@@ -1216,11 +1288,18 @@ export class ExecutionService {
             orderId,
             sleeve,
             side,
+            bybitSide: netPlan.bybitSide,
             stopLoss: stops.stopLoss,
             takeProfit: stops.takeProfit,
             trailingStopPrice: stops.trailingStopPrice,
             slDistance: stops.slDistance,
             effectiveLeverage: sizing.effectiveLeverage,
+            slTriggerBy,
+            tpOrderType: effectiveTpOrderType,
+            tpLimitPrice:
+              netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
+                ? stops.takeProfit
+                : undefined,
             attachPartialTpsl: netPlan.attachPartialTpsl,
             needsNetStopResync: netPlan.needsNetStopResync,
             reduceOnly: netPlan.reduceOnly,
@@ -1382,11 +1461,18 @@ export class ExecutionService {
                   orderId,
                   sleeve,
                   side,
+                  bybitSide: netPlan.bybitSide,
                   stopLoss: stops.stopLoss,
                   takeProfit: stops.takeProfit,
                   trailingStopPrice: stops.trailingStopPrice,
                   slDistance: stops.slDistance,
                   effectiveLeverage: sizing.effectiveLeverage,
+                  slTriggerBy,
+                  tpOrderType: effectiveTpOrderType,
+                  tpLimitPrice:
+                    netPlan.attachPartialTpsl && effectiveTpOrderType === 'Limit' && stops.takeProfit !== null
+                      ? stops.takeProfit
+                      : undefined,
                   attachPartialTpsl: netPlan.attachPartialTpsl,
                   needsNetStopResync: netPlan.needsNetStopResync,
                   reduceOnly: netPlan.reduceOnly,
@@ -1653,6 +1739,9 @@ export class ExecutionService {
           qty: sliceQty,
           stopLoss: isLast && active.attachPartialTpsl ? active.stopLoss : undefined,
           takeProfit: isLast && active.attachPartialTpsl ? active.takeProfit : undefined,
+          slTriggerBy: isLast && active.attachPartialTpsl ? active.slTriggerBy : undefined,
+          tpOrderType: isLast && active.attachPartialTpsl ? active.tpOrderType : undefined,
+          tpLimitPrice: isLast && active.attachPartialTpsl ? active.tpLimitPrice : undefined,
           tpslMode: 'Partial',
           reduceOnly: active.reduceOnly,
           orderLinkId: sliceLink,
@@ -1704,7 +1793,8 @@ export class ExecutionService {
             timestamp: Date.now(),
             isReplay: false,
           });
-          if (active.needsNetStopResync) {
+          // Resync full filled qty stop-loss on Bybit so earlier slices are also covered (not only the final 1/N slice)
+          if (active.needsNetStopResync || (active.attachPartialTpsl && active.slices.length > 1)) {
             await this.resyncSymbolPartialStops(active.sleeve.symbol);
           }
         } else {
@@ -1732,6 +1822,35 @@ export class ExecutionService {
             err instanceof Error ? err.message : 'unknown'
           }`
         );
+        // Protect already-filled partial TWAP exposure instead of leaving it orphaned without a stop-loss
+        if (active.filledQty > 0) {
+          const avgFillPrice = Number((active.weightedPriceNum / active.filledQty).toFixed(6));
+          const partialOrder = this.execRepo.getOrderById(params.parentOrderId);
+          this.finalizeFilledPosition({
+            orderId: params.parentOrderId,
+            exchangeOrderId: partialOrder?.exchangeOrderId ?? `twap-${params.parentOrderId.slice(0, 8)}`,
+            orderLinkId: partialOrder?.orderLinkId ?? sliceLink,
+            sleeve: active.sleeve,
+            side: active.side,
+            qty: active.filledQty,
+            fillPrice: avgFillPrice,
+            benchmarkPrice: active.benchmarkPrice,
+            stopLoss: active.stopLoss,
+            takeProfit: active.takeProfit,
+            trailingStopPrice: active.trailingStopPrice,
+            slDistance: active.slDistance,
+            effectiveLeverage: active.effectiveLeverage,
+            orderType: 'TWAP_SLICE',
+            statusOverride: 'PARTIALLY_FILLED',
+            isMaker: false,
+            sliceIndex: active.nextSliceIdx,
+            sliceTotal: active.slices.length,
+            reduceOnly: active.reduceOnly,
+            timestamp: Date.now(),
+            isReplay: false,
+          });
+          await this.resyncSymbolPartialStops(active.sleeve.symbol);
+        }
         this.onStateChanged?.();
       }
     };
@@ -2050,16 +2169,89 @@ export class ExecutionService {
       return;
     }
 
+    let cancelFailed = false;
     try {
       await this.bybit.cancelOrder({
         symbol: currentOrder.symbol,
         orderId: currentOrder.exchangeOrderId,
       });
     } catch {
-      // Order may have already filled or cancelled in flight
+      cancelFailed = true;
     }
 
-    if (decision.action === 'CANCEL_ONLY') {
+    // Re-verify exchange fill state after cancel (prevents double-fill if order filled in flight before cancel)
+    if (cancelFailed || decision.action === 'CANCEL_AND_MARKET_FALLBACK') {
+      try {
+        const postCancelOrders = await this.bybit.fetchRealtimeOrders({
+          symbol: currentOrder.symbol,
+          orderId: currentOrder.exchangeOrderId,
+        });
+        const liveAfterCancel = postCancelOrders[0];
+        if (liveAfterCancel) {
+          const mappedAfter = mapBybitOrderStatus(liveAfterCancel.orderStatus);
+          this.execRepo.updateOrderState(currentOrder.id, {
+            status: mappedAfter,
+            filledQty: liveAfterCancel.cumExecQty,
+            remainingQty: liveAfterCancel.leavesQty,
+            avgFillPrice: liveAfterCancel.avgPrice ?? currentOrder.avgFillPrice,
+          });
+          currentOrder = this.execRepo.getOrderById(currentOrder.id) ?? currentOrder;
+          if (mappedAfter === 'FILLED' || (liveAfterCancel.cumExecQty >= currentOrder.qty - inst.qtyStep * 0.5 && liveAfterCancel.leavesQty <= 0)) {
+            const fillPrice =
+              liveAfterCancel.avgPrice ??
+              currentOrder.avgFillPrice ??
+              currentOrder.price ??
+              this.marketData.getPrice(currentOrder.symbol);
+            this.finalizeFilledPosition({
+              orderId: currentOrder.id,
+              exchangeOrderId: currentOrder.exchangeOrderId,
+              orderLinkId: currentOrder.orderLinkId,
+              sleeve: ctx.sleeve,
+              side: ctx.side,
+              qty: liveAfterCancel.cumExecQty > 0 ? liveAfterCancel.cumExecQty : currentOrder.qty,
+              fillPrice,
+              benchmarkPrice: ctx.benchmarkPrice,
+              stopLoss: ctx.stopLoss,
+              takeProfit: ctx.takeProfit,
+              trailingStopPrice: ctx.trailingStopPrice,
+              slDistance: ctx.slDistance,
+              effectiveLeverage: ctx.effectiveLeverage,
+              orderType: ctx.isChase ? 'POST_ONLY_CHASE' : 'POST_ONLY_LIMIT',
+              isMaker: true,
+              chaseAttempts: ctx.chaseAttempts,
+              reduceOnly: ctx.reduceOnly,
+              timestamp: Date.now(),
+              isReplay: false,
+            });
+            if (ctx.needsNetStopResync) {
+              await this.resyncSymbolPartialStops(currentOrder.symbol);
+            }
+            this.onStateChanged?.();
+            return;
+          }
+        }
+      } catch {
+        if (cancelFailed && decision.action === 'CANCEL_AND_MARKET_FALLBACK') {
+          this.log(
+            'WARN',
+            'PostOnly',
+            `Aborted Post-Only timeout Market fallback for ${currentOrder.sleeveId}: cancel failed and order status could not be verified`
+          );
+          this.onStateChanged?.();
+          return;
+        }
+      }
+    }
+
+    const updatedDecision = evaluatePostOnlyTimeout({
+      status: currentOrder.status === 'CANCELLED' ? 'PARTIALLY_FILLED' : currentOrder.status,
+      remainingQty: Math.max(0, currentOrder.qty - currentOrder.filledQty),
+      minOrderQty: inst.minOrderQty,
+      qtyStep: inst.qtyStep,
+      fallbackPolicy: config.postOnlyFallback,
+    });
+
+    if (updatedDecision.action === 'CANCEL_ONLY' || decision.action === 'CANCEL_ONLY') {
       this.execRepo.updateOrderState(currentOrder.id, {
         status: currentOrder.filledQty > 0 ? 'FILLED' : 'CANCELLED',
         remainingQty: 0,
@@ -2091,22 +2283,31 @@ export class ExecutionService {
           timestamp: Date.now(),
           isReplay: false,
         });
+        if (ctx.needsNetStopResync) {
+          await this.resyncSymbolPartialStops(currentOrder.symbol);
+        }
       }
       this.onStateChanged?.();
       return;
     }
 
     // CANCEL_AND_MARKET_FALLBACK for the exact remaining unfilled quantity
+    const effectiveFallbackQty =
+      updatedDecision.action === 'CANCEL_AND_MARKET_FALLBACK'
+        ? updatedDecision.fallbackQty
+        : decision.fallbackQty;
     try {
       const fallbackLink = `${currentOrder.orderLinkId.slice(0, 26)}-fb`;
-      const bybitSide = ctx.side === 'LONG' ? 'Buy' : 'Sell';
       const fallbackRes = await this.bybit.placeOrder({
         symbol: currentOrder.symbol,
-        side: bybitSide,
+        side: ctx.bybitSide,
         orderType: 'Market',
-        qty: decision.fallbackQty,
+        qty: effectiveFallbackQty,
         stopLoss: ctx.attachPartialTpsl ? ctx.stopLoss : undefined,
         takeProfit: ctx.attachPartialTpsl ? ctx.takeProfit : undefined,
+        slTriggerBy: ctx.attachPartialTpsl ? ctx.slTriggerBy : undefined,
+        tpOrderType: ctx.attachPartialTpsl ? ctx.tpOrderType : undefined,
+        tpLimitPrice: ctx.attachPartialTpsl ? ctx.tpLimitPrice : undefined,
         tpslMode: 'Partial',
         reduceOnly: ctx.reduceOnly,
         orderLinkId: fallbackLink,
@@ -2117,11 +2318,11 @@ export class ExecutionService {
         {
           qty: currentOrder.qty,
           filledQty: currentOrder.filledQty,
-          remainingQty: decision.fallbackQty,
+          remainingQty: effectiveFallbackQty,
           avgFillPrice: currentOrder.avgFillPrice,
           status: currentOrder.status,
         },
-        decision.fallbackQty,
+        effectiveFallbackQty,
         marketPrice,
         inst.qtyStep
       );
@@ -2453,7 +2654,7 @@ export class ExecutionService {
       .filter((p) => p.symbol === symbol);
     const tpOrderType = this.defaultTpOrderTypeResolver();
     for (const pos of remaining) {
-      const activeStop = pos.trailingStopPrice ?? pos.stopLoss;
+      const activeStop = getEffectiveProtectiveStop(pos);
       if (!Number.isFinite(activeStop) || activeStop <= 0) {
         continue;
       }
@@ -2521,6 +2722,9 @@ export class ExecutionService {
           benchmarkPrice: ctx.benchmarkPrice,
           chaseAttempts: ctx.chaseAttempts,
         });
+        if (ctx.needsNetStopResync) {
+          void this.resyncSymbolPartialStops(order.symbol);
+        }
       }
     }
 
@@ -2588,17 +2792,36 @@ export class ExecutionService {
     }
 
     if (classified.kind === 'STOP_TRIGGER' && classified.exitReason) {
+      const now = Date.now();
+      for (const [k, rec] of this.handledStopTriggerOrders.entries()) {
+        if (now - rec.updatedAt > 10 * 60_000) {
+          this.handledStopTriggerOrders.delete(k);
+        }
+      }
+
+      const stopOrderKey = ev.orderId || '';
+      const trackedStop = stopOrderKey ? this.handledStopTriggerOrders.get(stopOrderKey) : undefined;
+      if (trackedStop?.completed) {
+        // Multi-fill stop execution already closed its matched sleeve; do not erroneously close a sibling sleeve
+        return;
+      }
+
       const openSymbolPositions = this.execRepo
         .getPositions((sym) => this.marketData.getPrice(sym))
         .filter((p) => p.symbol === ev.symbol);
 
       // Match closing side (Sell closes LONG, Buy closes SHORT) and closest sleeve qty/stop price
       const closingPosSide: PositionSide = ev.side === 'Sell' ? 'LONG' : 'SHORT';
-      const candidates = openSymbolPositions
-        .filter((p) => p.side === closingPosSide)
-        .sort((a, b) => Math.abs(a.qty - ev.execQty) - Math.abs(b.qty - ev.execQty));
+      let matched: Position | undefined;
+      if (trackedStop) {
+        matched = openSymbolPositions.find((p) => p.sleeveId === trackedStop.sleeveId);
+      } else {
+        const candidates = openSymbolPositions
+          .filter((p) => p.side === closingPosSide)
+          .sort((a, b) => Math.abs(a.qty - ev.execQty) - Math.abs(b.qty - ev.execQty));
+        matched = candidates[0];
+      }
 
-      const matched = candidates[0];
       if (matched) {
         this.execRepo.recordFill({
           id: crypto.randomUUID(),
@@ -2614,14 +2837,41 @@ export class ExecutionService {
           filledAt: ev.execTime,
         });
 
-        await this.closeSleevePosition({
-          position: matched,
-          exitPrice: ev.execPrice,
-          reason: classified.exitReason,
-          timestamp: ev.execTime,
-          skipExchangeOrder: true,
-          actualExitFeeUsdt: Math.abs(ev.execFee),
-        });
+        const prevFilled = trackedStop?.filledQty ?? 0;
+        const prevWeighted = trackedStop?.weightedPriceSum ?? 0;
+        const prevFee = trackedStop?.totalFee ?? 0;
+        const nextFilled = prevFilled + Math.max(0, ev.execQty);
+        const nextWeighted = prevWeighted + Math.max(0, ev.execQty) * ev.execPrice;
+        const nextFee = prevFee + Math.abs(ev.execFee);
+        const expectedQty = trackedStop?.expectedQty ?? matched.qty;
+        const isComplete =
+          ev.execQty <= 0 ||
+          nextFilled >= expectedQty * 0.995 ||
+          ev.closedSize >= expectedQty * 0.995;
+
+        if (stopOrderKey) {
+          this.handledStopTriggerOrders.set(stopOrderKey, {
+            sleeveId: matched.sleeveId,
+            expectedQty,
+            filledQty: nextFilled,
+            weightedPriceSum: nextWeighted,
+            totalFee: nextFee,
+            completed: isComplete,
+            updatedAt: now,
+          });
+        }
+
+        if (isComplete) {
+          const vwapExit = nextFilled > 0 ? nextWeighted / nextFilled : ev.execPrice;
+          await this.closeSleevePosition({
+            position: matched,
+            exitPrice: vwapExit,
+            reason: classified.exitReason,
+            timestamp: ev.execTime,
+            skipExchangeOrder: true,
+            actualExitFeeUsdt: nextFee,
+          });
+        }
       }
       return;
     }
@@ -2782,6 +3032,9 @@ export class ExecutionService {
           timestamp: ev.execTime,
           isReplay: false,
         });
+        if (ctx.needsNetStopResync) {
+          await this.resyncSymbolPartialStops(ev.symbol);
+        }
       }
     }
 
@@ -2891,24 +3144,31 @@ export class ExecutionService {
           instrument.tickSize
         );
         if (nextTrail !== pos.trailingStopPrice) {
+          const prevEffectiveStop = getEffectiveProtectiveStop(pos);
           this.execRepo.upsertPosition({ ...pos, markPrice: price, trailingStopPrice: nextTrail });
           pos.trailingStopPrice = nextTrail;
+          const nextEffectiveStop = getEffectiveProtectiveStop(pos);
 
-          // Push updated Trailing ATR stop directly to Bybit V5 in live modes (throttled per sleeve)
-          if (config.mode !== 'PAPER') {
+          // Push updated Trailing ATR stop to Bybit V5 only once it strictly tightens beyond the hard stop-loss
+          const strictlyTighter =
+            pos.side === 'LONG'
+              ? nextEffectiveStop > prevEffectiveStop
+              : nextEffectiveStop < prevEffectiveStop;
+          if (config.mode !== 'PAPER' && strictlyTighter) {
             const now = Date.now();
             const lastPush = this.lastTrailPushAt.get(pos.sleeveId) ?? 0;
             if (now - lastPush >= TRAIL_PUSH_THROTTLE_MS) {
               this.lastTrailPushAt.set(pos.sleeveId, now);
               try {
-                await this.bybit.setTradingStop(pos.symbol, nextTrail, null, {
+                await this.bybit.setTradingStop(pos.symbol, nextEffectiveStop, pos.takeProfit, {
                   tpslMode: 'Partial',
                   size: pos.qty,
+                  slTriggerBy: 'MarkPrice',
                 });
                 this.log(
                   'TRADE',
                   'TrailingStop',
-                  `Ratcheted live Bybit Partial trailing stop for ${pos.sleeveId} (${pos.symbol}) -> ${nextTrail}`
+                  `Ratcheted live Bybit Partial trailing stop for ${pos.sleeveId} (${pos.symbol}) -> ${nextEffectiveStop}`
                 );
               } catch (err) {
                 this.log(
@@ -3351,7 +3611,7 @@ export class ExecutionService {
           const tpOrderType = this.defaultTpOrderTypeResolver();
           if (matchingLocals.length > 0) {
             for (const local of matchingLocals) {
-              const activeStop = local.trailingStopPrice ?? local.stopLoss;
+              const activeStop = getEffectiveProtectiveStop(local);
               if (!Number.isFinite(activeStop) || activeStop <= 0) {
                 continue;
               }
@@ -3632,12 +3892,9 @@ export class ExecutionService {
     const livePrice = this.marketData.getPrice(pos.symbol) || pos.markPrice;
     const roundedExit = roundToTickSize(livePrice, inst.tickSize);
 
-    const stepDecimals = Math.max(0, Math.round(-Math.log10(inst.qtyStep)));
-    const roundQty = (q: number): number =>
-      Number((Math.floor(q / inst.qtyStep + 1e-12) * inst.qtyStep).toFixed(stepDecimals));
-
-    const closeQty = roundQty(pos.qty * (params.closePct / 100));
-    const remainingQty = Number((pos.qty - closeQty).toFixed(stepDecimals));
+    const stepDecimals = getStepDecimals(inst.qtyStep);
+    const closeQty = roundDownToStep(pos.qty * (params.closePct / 100), inst.qtyStep);
+    const remainingQty = Number(Math.max(0, pos.qty - closeQty).toFixed(stepDecimals));
 
     if (params.closePct >= 99.5 || closeQty >= pos.qty || remainingQty < inst.minOrderQty) {
       const trade = await this.closeSleevePosition({
@@ -3671,14 +3928,25 @@ export class ExecutionService {
       });
       exchangeOrderId = res.orderId;
       const tpOrderType = this.defaultTpOrderTypeResolver();
-      await this.bybit.setTradingStop(pos.symbol, pos.stopLoss, pos.takeProfit, {
-        tpslMode: 'Partial',
-        size: remainingQty,
-        slTriggerBy: 'MarkPrice',
-        tpOrderType: pos.takeProfit !== null ? tpOrderType : undefined,
-        tpLimitPrice:
-          pos.takeProfit !== null && tpOrderType === 'Limit' ? pos.takeProfit : undefined,
-      });
+      const activeStop = getEffectiveProtectiveStop(pos);
+      try {
+        await this.bybit.setTradingStop(pos.symbol, activeStop, pos.takeProfit, {
+          tpslMode: 'Partial',
+          size: remainingQty,
+          slTriggerBy: 'MarkPrice',
+          tpOrderType: pos.takeProfit !== null ? tpOrderType : undefined,
+          tpLimitPrice:
+            pos.takeProfit !== null && tpOrderType === 'Limit' ? pos.takeProfit : undefined,
+        });
+      } catch (err) {
+        this.log(
+          'WARN',
+          'PartialClose',
+          `Partial close filled on Bybit (${closeQty} ${pos.symbol}), but updating remaining stop-loss failed: ${
+            err instanceof Error ? err.message : 'unknown'
+          }`
+        );
+      }
     }
 
     this.execRepo.recordOrder({
@@ -3785,6 +4053,12 @@ export class ExecutionService {
     };
     this.execRepo.upsertPosition(remainingPosition);
 
+    if (config.mode === 'PAPER' && this.paperSpotOverlay?.enabled) {
+      this.paperSpotOverlay.usdtCash = Number((this.paperSpotOverlay.usdtCash + netPnl).toFixed(2));
+      this.persistSpotOverlayState();
+      this.execRepo.saveWalletSnapshot(this.getWalletSnapshot());
+    }
+
     this.log(
       'TRADE',
       'PartialClose',
@@ -3832,6 +4106,11 @@ export class ExecutionService {
     if (existing) {
       throw new Error(
         `Sleeve ${sleeve.id} already has an open ${existing.side} position — close it first`
+      );
+    }
+    if (this.hasInFlightOrderForSleeve(sleeve.id)) {
+      throw new Error(
+        `Sleeve ${sleeve.id} already has a pending Post-Only or TWAP order in flight`
       );
     }
 
@@ -3914,10 +4193,13 @@ export class ExecutionService {
     let exchangeOrderId = `paper-${orderId.slice(0, 8)}`;
 
     if (config.mode !== 'PAPER') {
-      await this.bybit.ensureIsolatedMarginAndLeverage(
-        sleeve.symbol,
-        Math.max(1, Math.ceil(sizing.effectiveLeverage))
-      );
+      const targetLeverage = Math.max(1, Math.ceil(sizing.effectiveLeverage));
+      const marginMode = this.defaultMarginModeResolver();
+      if (typeof this.bybit.ensureMarginModeAndLeverage === 'function') {
+        await this.bybit.ensureMarginModeAndLeverage(sleeve.symbol, targetLeverage, marginMode);
+      } else {
+        await this.bybit.ensureIsolatedMarginAndLeverage(sleeve.symbol, targetLeverage);
+      }
       const placed = await this.bybit.placeOrder({
         symbol: sleeve.symbol,
         side: params.side === 'LONG' ? 'Buy' : 'Sell',
@@ -3925,6 +4207,7 @@ export class ExecutionService {
         qty: sizing.qty,
         stopLoss: finalSl,
         takeProfit: finalTp ?? undefined,
+        slTriggerBy: 'MarkPrice',
         tpslMode: 'Partial',
         reduceOnly: false,
         orderLinkId,

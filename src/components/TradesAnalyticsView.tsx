@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Download } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, ChevronLeft, ChevronRight, Download, Search, Star, X } from 'lucide-react';
 import {
   AreaSeries,
   ColorType,
@@ -11,12 +11,17 @@ import {
   type DashboardState,
   type OrderMode,
   type PositionSide,
+  type TradeJournal,
+  type TradeRecord,
   type TradingSymbol,
+  type UpdateTradeJournalInput,
 } from '../../shared/schemas/trading';
+import type { FilteredTradesResponse, TradesQueryParams } from '../hooks/useTradingSocket';
 import { collectStrategyDrivenSymbols } from '../utils/strategySetup';
 import { downloadCsv } from '../utils/csvExport';
 import {
   formatDateTime,
+  formatOrderModeLabel,
   formatPct,
   formatPrice,
   formatUsdt,
@@ -30,6 +35,7 @@ import {
 import { computePerformanceAttribution } from '../utils/tradeAttribution';
 import { LiveParityPanel } from './LiveParityPanel';
 import { EmptyPanelState } from './StateViews';
+import { TradeJournalDrawer } from './TradeJournalDrawer';
 
 const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const FULL_MONTH_LABELS = [
@@ -48,27 +54,51 @@ const FULL_MONTH_LABELS = [
 ];
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+type DateRangePreset = 'ALL' | '7D' | '30D' | '90D' | 'MTD' | 'CUSTOM';
+
+function computeDateRangeBounds(
+  preset: DateRangePreset,
+  fromDate: string,
+  toDate: string
+): { startTs?: number; endTs?: number } {
+  const now = Date.now();
+  if (preset === '7D') return { startTs: now - 7 * 86_400_000 };
+  if (preset === '30D') return { startTs: now - 30 * 86_400_000 };
+  if (preset === '90D') return { startTs: now - 90 * 86_400_000 };
+  if (preset === 'MTD') {
+    const d = new Date();
+    return { startTs: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1, 0, 0, 0) };
+  }
+  if (preset === 'CUSTOM') {
+    const startTs = fromDate ? Date.parse(`${fromDate}T00:00:00.000Z`) : undefined;
+    const endTs = toDate ? Date.parse(`${toDate}T23:59:59.999Z`) : undefined;
+    return {
+      startTs: startTs !== undefined && Number.isFinite(startTs) ? startTs : undefined,
+      endTs: endTs !== undefined && Number.isFinite(endTs) ? endTs : undefined,
+    };
+  }
+  return {};
+}
+
 function formatOrderAlgo(
   mode: OrderMode,
   chaseAttempts?: number,
   sliceIndex?: number | null,
   sliceTotal?: number | null
 ): string {
-  if (mode === 'POST_ONLY_CHASE') {
-    return chaseAttempts && chaseAttempts > 0 ? `Chase (${chaseAttempts}x)` : 'Chase BBO';
-  }
-  if (mode === 'TWAP_SLICE') {
-    return sliceIndex && sliceTotal ? `TWAP ${sliceIndex}/${sliceTotal}` : 'TWAP Slice';
-  }
-  if (mode === 'POST_ONLY_LIMIT') {
-    return 'Post-Only';
-  }
-  return 'Market';
+  return formatOrderModeLabel(mode, { chaseAttempts, sliceIndex, sliceTotal });
 }
 
 interface TradesAnalyticsViewProps {
   state: DashboardState;
   onCancelOrder: (orderId: string, accountId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onFetchFilteredTrades?: (
+    query: TradesQueryParams
+  ) => Promise<{ ok: boolean; data?: FilteredTradesResponse; error?: string }>;
+  onSaveTradeJournal?: (
+    tradeId: string,
+    input: UpdateTradeJournalInput
+  ) => Promise<{ ok: boolean; data?: { journal: TradeJournal }; error?: string }>;
 }
 
 type LedgerTab = 'trades' | 'orders' | 'execution' | 'funding';
@@ -76,6 +106,8 @@ type LedgerTab = 'trades' | 'orders' | 'execution' | 'funding';
 export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
   state,
   onCancelOrder,
+  onFetchFilteredTrades,
+  onSaveTradeJournal,
 }) => {
   const {
     recentTrades,
@@ -99,6 +131,18 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
   const [accountFilter, setAccountFilter] = useState<string>('ALL');
   const [symbolFilter, setSymbolFilter] = useState<'ALL' | TradingSymbol>('ALL');
   const [sideFilter, setSideFilter] = useState<'ALL' | PositionSide>('ALL');
+  const [datePreset, setDatePreset] = useState<DateRangePreset>('ALL');
+  const [customFromDate, setCustomFromDate] = useState('');
+  const [customToDate, setCustomToDate] = useState('');
+  const [exitReasonFilter, setExitReasonFilter] = useState<string>('ALL');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'reviewed' | 'unreviewed'>('all');
+  const [tagFilter, setTagFilter] = useState<string>('ALL');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [includeUtaTrades, setIncludeUtaTrades] = useState<boolean>(true);
+  const [serverTrades, setServerTrades] = useState<TradeRecord[] | null>(null);
+  const [serverJournalTags, setServerJournalTags] = useState<string[]>([]);
+  const [loadingTrades, setLoadingTrades] = useState(false);
+  const [journalTrade, setJournalTrade] = useState<TradeRecord | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -126,46 +170,227 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
   ]);
 
   useEffect(() => {
-    if (!isConsolidated) {
+    if (!isConsolidated && accountFilter !== 'UTA_PORTFOLIO') {
       setAccountFilter('ALL');
     }
-  }, [isConsolidated]);
+  }, [isConsolidated, accountFilter]);
+
+  const dateBounds = useMemo(
+    () => computeDateRangeBounds(datePreset, customFromDate, customToDate),
+    [datePreset, customFromDate, customToDate]
+  );
+
+  // Query backend /api/trades so UTA 7-Engine trades, deep date ranges, and journal filters work across full history
+  const fetchSeqRef = useRef(0);
+  useEffect(() => {
+    if (!onFetchFilteredTrades) return;
+    const seq = ++fetchSeqRef.current;
+    const timer = window.setTimeout(() => {
+      setLoadingTrades(true);
+      const effectiveAccountId =
+        accountFilter === 'UTA_PORTFOLIO'
+          ? 'UTA_PORTFOLIO'
+          : isConsolidated
+            ? accountFilter
+            : state.selectedAccountId;
+      void onFetchFilteredTrades({
+        accountId: effectiveAccountId,
+        symbol: symbolFilter,
+        side: sideFilter,
+        exitReason: exitReasonFilter,
+        startTs: dateBounds.startTs,
+        endTs: dateBounds.endTs,
+        tag: tagFilter,
+        reviewed: reviewFilter,
+        search: searchQuery,
+        includeUta: accountFilter === 'UTA_PORTFOLIO' || (includeUtaTrades && effectiveAccountId === 'ALL'),
+        limit: 250,
+      }).then((res) => {
+        if (seq !== fetchSeqRef.current) return;
+        setLoadingTrades(false);
+        if (res.ok && res.data) {
+          setServerTrades(res.data.trades);
+          setServerJournalTags(res.data.journalTags);
+        }
+      });
+    }, searchQuery ? 180 : 0);
+    return () => window.clearTimeout(timer);
+  }, [
+    onFetchFilteredTrades,
+    accountFilter,
+    isConsolidated,
+    state.selectedAccountId,
+    symbolFilter,
+    sideFilter,
+    exitReasonFilter,
+    dateBounds.startTs,
+    dateBounds.endTs,
+    tagFilter,
+    reviewFilter,
+    searchQuery,
+    includeUtaTrades,
+    recentTrades.length,
+  ]);
+
+  const allJournalTags = useMemo(() => {
+    const set = new Set<string>(serverJournalTags);
+    for (const t of recentTrades) {
+      for (const tag of t.journal?.tags ?? []) set.add(tag);
+    }
+    return Array.from(set).sort();
+  }, [serverJournalTags, recentTrades]);
+
+  const exitReasonOptions = useMemo(() => {
+    const base = new Set<string>([
+      'STOP_LOSS',
+      'TRAILING_STOP',
+      'TAKE_PROFIT',
+      'SIGNAL_EXIT',
+      'TIME_STOP',
+      'FUNDING_EXIT',
+      'MANUAL_CLOSE',
+      'KILL_SWITCH',
+      'AUTO_DELEVERAGE',
+      'DELISTING_GUARD',
+    ]);
+    for (const t of serverTrades ?? recentTrades) {
+      if (t.exitReason) base.add(t.exitReason);
+    }
+    return Array.from(base);
+  }, [serverTrades, recentTrades]);
 
   const filteredTrades = useMemo(() => {
+    if (serverTrades !== null) return serverTrades;
+    const q = searchQuery.trim().toLowerCase();
     return recentTrades.filter((t) => {
-      if (isConsolidated && accountFilter !== 'ALL' && t.accountId !== accountFilter) return false;
+      if (accountFilter === 'UTA_PORTFOLIO' && t.tradeSource !== 'UTA') return false;
+      if (isConsolidated && accountFilter !== 'ALL' && accountFilter !== 'UTA_PORTFOLIO' && t.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && t.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && t.side !== sideFilter) return false;
+      if (exitReasonFilter !== 'ALL' && t.exitReason !== exitReasonFilter) return false;
+      if (dateBounds.startTs !== undefined && t.closedAt < dateBounds.startTs) return false;
+      if (dateBounds.endTs !== undefined && t.closedAt > dateBounds.endTs) return false;
+      if (reviewFilter === 'reviewed' && !t.journal?.reviewedAt) return false;
+      if (reviewFilter === 'unreviewed' && Boolean(t.journal?.reviewedAt)) return false;
+      if (tagFilter !== 'ALL' && !(t.journal?.tags ?? []).includes(tagFilter)) return false;
+      if (q) {
+        const hay = [
+          t.symbol,
+          t.sleeveId,
+          t.engine,
+          t.accountName ?? '',
+          t.exitReason,
+          t.journal?.notes ?? '',
+          ...(t.journal?.tags ?? []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [recentTrades, isConsolidated, accountFilter, symbolFilter, sideFilter]);
+  }, [
+    serverTrades,
+    recentTrades,
+    isConsolidated,
+    accountFilter,
+    symbolFilter,
+    sideFilter,
+    exitReasonFilter,
+    dateBounds.startTs,
+    dateBounds.endTs,
+    reviewFilter,
+    tagFilter,
+    searchQuery,
+  ]);
+
+  const handleSaveJournalEntry = useCallback(
+    async (tradeId: string, input: UpdateTradeJournalInput) => {
+      if (!onSaveTradeJournal) {
+        return { ok: false, error: 'Trade journal API unavailable.' };
+      }
+      const res = await onSaveTradeJournal(tradeId, input);
+      if (res.ok && res.data?.journal) {
+        const saved = res.data.journal;
+        const targetSource = input.tradeSource ?? 'ACCOUNT';
+        setServerTrades((prev) =>
+          prev
+            ? prev.map((t) =>
+                t.id === tradeId && (t.tradeSource ?? 'ACCOUNT') === targetSource
+                  ? { ...t, journal: saved }
+                  : t
+              )
+            : prev
+        );
+        setJournalTrade((prev) =>
+          prev && prev.id === tradeId && (prev.tradeSource ?? 'ACCOUNT') === targetSource
+            ? { ...prev, journal: saved }
+            : prev
+        );
+        if (saved.tags.length > 0) {
+          setServerJournalTags((prev) => Array.from(new Set([...prev, ...saved.tags])).sort());
+        }
+      }
+      return res;
+    },
+    [onSaveTradeJournal]
+  );
+
+  const resetAllFilters = () => {
+    setAccountFilter('ALL');
+    setSymbolFilter('ALL');
+    setSideFilter('ALL');
+    setDatePreset('ALL');
+    setCustomFromDate('');
+    setCustomToDate('');
+    setExitReasonFilter('ALL');
+    setReviewFilter('all');
+    setTagFilter('ALL');
+    setSearchQuery('');
+  };
+
+  const hasActiveTradeFilters =
+    accountFilter !== 'ALL' ||
+    symbolFilter !== 'ALL' ||
+    sideFilter !== 'ALL' ||
+    datePreset !== 'ALL' ||
+    exitReasonFilter !== 'ALL' ||
+    reviewFilter !== 'all' ||
+    tagFilter !== 'ALL' ||
+    searchQuery.trim().length > 0;
 
   const filteredOrders = useMemo(() => {
     return recentOrders.filter((o) => {
-      if (isConsolidated && accountFilter !== 'ALL' && o.accountId !== accountFilter) return false;
+      if (isConsolidated && accountFilter !== 'ALL' && accountFilter !== 'UTA_PORTFOLIO' && o.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && o.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && o.side !== sideFilter) return false;
+      if (dateBounds.startTs !== undefined && o.createdAt < dateBounds.startTs) return false;
+      if (dateBounds.endTs !== undefined && o.createdAt > dateBounds.endTs) return false;
       return true;
     });
-  }, [recentOrders, isConsolidated, accountFilter, symbolFilter, sideFilter]);
+  }, [recentOrders, isConsolidated, accountFilter, symbolFilter, sideFilter, dateBounds]);
 
   const filteredFills = useMemo(() => {
     return recentFills.filter((f) => {
-      if (isConsolidated && accountFilter !== 'ALL' && f.accountId !== accountFilter) return false;
+      if (isConsolidated && accountFilter !== 'ALL' && accountFilter !== 'UTA_PORTFOLIO' && f.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && f.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && f.side !== sideFilter) return false;
+      if (dateBounds.startTs !== undefined && f.filledAt < dateBounds.startTs) return false;
+      if (dateBounds.endTs !== undefined && f.filledAt > dateBounds.endTs) return false;
       return true;
     });
-  }, [recentFills, isConsolidated, accountFilter, symbolFilter, sideFilter]);
+  }, [recentFills, isConsolidated, accountFilter, symbolFilter, sideFilter, dateBounds]);
 
   const filteredFunding = useMemo(() => {
     return fundingEvents.filter((f) => {
-      if (isConsolidated && accountFilter !== 'ALL' && f.accountId !== accountFilter) return false;
+      if (isConsolidated && accountFilter !== 'ALL' && accountFilter !== 'UTA_PORTFOLIO' && f.accountId !== accountFilter) return false;
       if (symbolFilter !== 'ALL' && f.symbol !== symbolFilter) return false;
       if (sideFilter !== 'ALL' && f.side !== sideFilter) return false;
+      if (dateBounds.startTs !== undefined && f.timestamp < dateBounds.startTs) return false;
+      if (dateBounds.endTs !== undefined && f.timestamp > dateBounds.endTs) return false;
       return true;
     });
-  }, [fundingEvents, isConsolidated, accountFilter, symbolFilter, sideFilter]);
+  }, [fundingEvents, isConsolidated, accountFilter, symbolFilter, sideFilter, dateBounds]);
 
   const attribution = useMemo(
     () => computePerformanceAttribution(filteredTrades),
@@ -181,6 +406,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
         `apexsleeve-trades-${scopeSlug}-${dateSlug}.csv`,
         [
           'Closed UTC',
+          'Source',
           'Account',
           'Symbol',
           'Engine',
@@ -196,9 +422,13 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           'Net PnL (USDT)',
           'Exit Reason',
           'Order Algo',
+          'Journal Rating',
+          'Journal Tags',
+          'Journal Notes',
         ],
         filteredTrades.map((t) => [
           new Date(t.closedAt).toISOString(),
+          t.tradeSource ?? 'ACCOUNT',
           t.accountName ?? state.selectedAccountName,
           t.symbol,
           t.engine,
@@ -214,6 +444,9 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           t.netPnl,
           t.exitReason,
           t.orderType,
+          t.journal?.rating ?? '',
+          (t.journal?.tags ?? []).join('; '),
+          t.journal?.notes ?? '',
         ])
       );
       return;
@@ -631,7 +864,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                         shiftCalendarMonth(activeCalendarMonth.year, activeCalendarMonth.month, -1)
                       )
                     }
-                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-strong bg-surface text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
+                    className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded border border-border-strong bg-surface text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -646,7 +879,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                         shiftCalendarMonth(activeCalendarMonth.year, activeCalendarMonth.month, 1)
                       )
                     }
-                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-strong bg-surface text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
+                    className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded border border-border-strong bg-surface text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors"
                   >
                     <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -856,14 +1089,14 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                         {formatUsdt(row.netPnl, true)}
                       </span>
                     </div>
-                    <div className="grid grid-cols-4 gap-2 text-[11px] font-mono tabular-nums border-t border-border-subtle/60 pt-2">
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-[11px] font-mono tabular-nums border-t border-border-subtle/60 pt-2">
                       <div>
                         <span className="block font-sans text-[10px] text-text-muted">Trades</span>
                         <span className="text-text-secondary">
                           {row.trades} ({row.wins}W/{row.losses}L)
                         </span>
                       </div>
-                      <div>
+                      <div className="text-right">
                         <span className="block font-sans text-[10px] text-text-muted">Win Rate</span>
                         <span className="text-text-secondary">{row.winRatePct.toFixed(1)}%</span>
                       </div>
@@ -1056,27 +1289,29 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {isConsolidated && accounts.length > 1 && (
-              <select
-                aria-label="Filter ledger by account"
-                value={accountFilter}
-                onChange={(e) => setAccountFilter(e.target.value)}
-                className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs text-text-primary min-h-[44px] sm:min-h-[40px]"
-              >
-                <option value="ALL">All Accounts ({accounts.length})</option>
-                {accounts.map((a) => (
+            <select
+              aria-label="Filter ledger by source or account"
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+              className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs text-text-primary min-h-[40px]"
+            >
+              <option value="ALL">
+                {isConsolidated ? `All Sources (${accounts.length} Accts)` : state.selectedAccountName}
+              </option>
+              {isConsolidated &&
+                accounts.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.name}
                   </option>
                 ))}
-              </select>
-            )}
+              <option value="UTA_PORTFOLIO">UTA 7-Engine Portfolio</option>
+            </select>
 
             <select
               aria-label="Filter ledger by symbol"
               value={symbolFilter}
               onChange={(e) => setSymbolFilter(e.target.value as 'ALL' | TradingSymbol)}
-              className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono text-text-primary min-h-[44px] sm:min-h-[40px]"
+              className="rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-mono text-text-primary min-h-[40px]"
             >
               <option value="ALL">All Symbols</option>
               {activeSymbols.map((sym) => (
@@ -1092,7 +1327,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                   key={side}
                   type="button"
                   onClick={() => setSideFilter(side)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors min-h-[42px] sm:min-h-[36px] ${
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors min-h-[36px] ${
                     sideFilter === side
                       ? 'bg-accent-primary text-text-primary'
                       : 'text-text-muted hover:text-text-primary'
@@ -1106,7 +1341,7 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
             <button
               type="button"
               onClick={handleExportActiveLedgerCsv}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[40px]"
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[40px]"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Export CSV</span>
@@ -1116,12 +1351,140 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
               type="button"
               onClick={handleExportAccountingLedgerCsv}
               data-testid="export-accounting-csv-btn"
-              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-accent-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[44px] sm:min-h-[40px]"
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-accent-primary hover:bg-surface-hover transition-colors whitespace-nowrap min-h-[40px]"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Tax Ledger CSV</span>
             </button>
           </div>
+        </div>
+
+        {/* Date Range & Trade Review Filter Toolbar */}
+        <div
+          data-testid="trades-review-filter-bar"
+          className="rounded-md border border-border-subtle bg-surface p-2.5 flex flex-wrap items-center gap-2 text-xs"
+        >
+          <div className="inline-flex max-w-full overflow-x-auto no-scrollbar items-center rounded-md border border-border-strong bg-surface-elevated p-0.5">
+            {(['7D', '30D', '90D', 'MTD', 'ALL', 'CUSTOM'] as DateRangePreset[]).map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setDatePreset(preset)}
+                className={`rounded px-2.5 py-1 text-[11px] font-mono font-medium transition-colors whitespace-nowrap min-h-[38px] sm:min-h-[32px] ${
+                  datePreset === preset
+                    ? 'bg-accent-primary text-text-primary'
+                    : 'text-text-muted hover:text-text-primary'
+                }`}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+
+          {datePreset === 'CUSTOM' && (
+            <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+              <input
+                type="date"
+                aria-label="Filter trades from date"
+                value={customFromDate}
+                onChange={(e) => setCustomFromDate(e.target.value)}
+                className="flex-1 sm:flex-initial rounded-md border border-border-strong bg-surface-elevated px-2 py-1 text-[11px] font-mono text-text-primary min-h-[40px] sm:min-h-[34px]"
+              />
+              <span className="text-text-muted">to</span>
+              <input
+                type="date"
+                aria-label="Filter trades to date"
+                value={customToDate}
+                onChange={(e) => setCustomToDate(e.target.value)}
+                className="flex-1 sm:flex-initial rounded-md border border-border-strong bg-surface-elevated px-2 py-1 text-[11px] font-mono text-text-primary min-h-[40px] sm:min-h-[34px]"
+              />
+            </div>
+          )}
+
+          {ledgerTab === 'trades' && (
+            <>
+              <select
+                aria-label="Filter by exit reason"
+                value={exitReasonFilter}
+                onChange={(e) => setExitReasonFilter(e.target.value)}
+                className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-primary min-h-[40px] sm:min-h-[34px]"
+              >
+                <option value="ALL">All Exit Reasons</option>
+                {exitReasonOptions.map((reason) => (
+                  <option key={reason} value={reason}>
+                    {reason.replace(/_/g, ' ')}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by journal review status"
+                value={reviewFilter}
+                onChange={(e) => setReviewFilter(e.target.value as 'all' | 'reviewed' | 'unreviewed')}
+                className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-primary min-h-[40px] sm:min-h-[34px]"
+              >
+                <option value="all">Review: All</option>
+                <option value="reviewed">Reviewed Only</option>
+                <option value="unreviewed">Unreviewed Only</option>
+              </select>
+
+              <select
+                aria-label="Filter by journal tag"
+                value={tagFilter}
+                onChange={(e) => setTagFilter(e.target.value)}
+                className="rounded-md border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-primary min-h-[40px] sm:min-h-[34px]"
+              >
+                <option value="ALL">All Tags</option>
+                {allJournalTags.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </select>
+
+              <div className="relative w-full sm:w-auto sm:flex-1 sm:min-w-[160px] sm:max-w-[260px]">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  aria-label="Search trades, notes, or tags"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search symbol, notes, tags..."
+                  className="w-full rounded-md border border-border-strong bg-surface-elevated pl-8 pr-2.5 py-1 text-[11px] text-text-primary placeholder:text-text-muted min-h-[40px] sm:min-h-[34px]"
+                />
+              </div>
+
+              {accountFilter === 'ALL' && isConsolidated && (
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-text-secondary cursor-pointer select-none whitespace-nowrap min-h-[36px] sm:min-h-0">
+                  <input
+                    type="checkbox"
+                    checked={includeUtaTrades}
+                    onChange={(e) => setIncludeUtaTrades(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-accent-primary"
+                  />
+                  <span>Include UTA 7-Engine</span>
+                </label>
+              )}
+
+              {hasActiveTradeFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="inline-flex items-center gap-1 rounded border border-border-strong bg-surface-elevated px-2.5 py-1 text-[11px] text-text-muted hover:text-text-primary whitespace-nowrap min-h-[40px] sm:min-h-[34px]"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                  <span>Reset</span>
+                </button>
+              )}
+
+              {loadingTrades && (
+                <span className="font-mono text-[10px] text-text-muted ml-auto">Syncing...</span>
+              )}
+            </>
+          )}
         </div>
 
         {orderNotice && (
@@ -1142,51 +1505,162 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           filteredTrades.length === 0 ? (
             <EmptyPanelState
               title="No trades match these filters"
-              description="Adjust the account, symbol, or side filter above to inspect closed sleeve executions."
+              description="Adjust the date range, source, symbol, exit reason, tag, or search filters above to inspect closed executions."
               actionLabel="Reset Filters"
-              onAction={() => {
-                setAccountFilter('ALL');
-                setSymbolFilter('ALL');
-                setSideFilter('ALL');
-              }}
+              onAction={resetAllFilters}
             />
           ) : (
             <>
-              <div className="hidden md:block">
-                <table className="w-full table-fixed text-left border-collapse">
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full min-w-[880px] xl:min-w-0 table-fixed text-left border-collapse">
                   <thead>
                     <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
-                      <th className="py-2 pr-2 w-[14%]">Closed</th>
-                      <th className="py-2 px-2 w-[16%]">Sleeve</th>
-                      <th className="py-2 px-2 w-[8%]">Side</th>
-                      <th className="py-2 px-2 w-[12%] text-right">Entry</th>
-                      <th className="py-2 px-2 w-[12%] text-right">Exit</th>
-                      <th className="py-2 px-2 w-[9%] text-right">R-Mult</th>
-                      <th className="py-2 px-2 w-[8%] text-right">Fees</th>
-                      <th className="py-2 px-2 w-[11%] text-right">Net PnL</th>
-                      <th className="py-2 pl-2 w-[10%] text-right">Reason</th>
+                      <th className="py-2 pr-2 w-[13%]">Closed</th>
+                      <th className="py-2 px-2 w-[15%]">Sleeve</th>
+                      <th className="py-2 px-2 w-[7%]">Side</th>
+                      <th className="py-2 px-2 w-[11%] text-right">Entry</th>
+                      <th className="py-2 px-2 w-[11%] text-right">Exit</th>
+                      <th className="py-2 px-2 w-[8%] text-right">R-Mult</th>
+                      <th className="py-2 px-2 w-[7%] text-right">Fees</th>
+                      <th className="py-2 px-2 w-[10%] text-right">Net PnL</th>
+                      <th className="py-2 px-2 w-[9%] text-right">Reason</th>
+                      <th className="py-2 pl-2 w-[9%] text-right">Journal</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border-subtle/70 text-xs">
-                    {filteredTrades.slice(0, 50).map((t) => (
-                      <tr key={t.id} className="hover:bg-surface-hover/50 transition-colors">
-                        <td className="py-2.5 pr-2 font-mono text-[11px] text-text-muted truncate">
-                          {formatDateTime(t.closedAt)}
-                        </td>
-                        <td className="py-2.5 px-2 truncate">
-                          <div>
-                            <span className="font-semibold text-text-primary">{t.symbol}</span>
-                            <span className="text-text-muted ml-1.5 text-[11px]">
-                              {t.engine === 'KELTNER_BREAKOUT' ? 'KLT' : 'ST'}
+                    {filteredTrades.slice(0, 100).map((t) => {
+                      const hasJournal = Boolean(
+                        t.journal &&
+                          (t.journal.rating !== null ||
+                            t.journal.tags.length > 0 ||
+                            t.journal.notes.trim().length > 0)
+                      );
+                      return (
+                        <tr
+                          key={t.id}
+                          onClick={() => setJournalTrade(t)}
+                          className="hover:bg-surface-hover/50 transition-colors cursor-pointer"
+                        >
+                          <td className="py-2.5 pr-2 font-mono text-[11px] text-text-muted truncate">
+                            {formatDateTime(t.closedAt)}
+                          </td>
+                          <td className="py-2.5 px-2 truncate">
+                            <div>
+                              <span className="font-semibold text-text-primary">{t.symbol}</span>
+                              <span className="text-text-muted ml-1.5 text-[11px]">
+                                {t.tradeSource === 'UTA'
+                                  ? t.sleeveId
+                                  : t.engine === 'KELTNER_BREAKOUT'
+                                    ? 'KLT'
+                                    : 'ST'}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-text-muted truncate">
+                              {t.tradeSource === 'UTA'
+                                ? 'UTA 7-Engine'
+                                : isConsolidated && t.accountName
+                                  ? t.accountName
+                                  : ''}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-2 whitespace-nowrap">
+                            <span
+                              className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-semibold font-mono ${
+                                t.side === 'LONG'
+                                  ? 'bg-semantic-green-muted text-semantic-green'
+                                  : 'bg-semantic-red-muted text-semantic-red'
+                              }`}
+                            >
+                              {t.side}
                             </span>
-                          </div>
-                          {isConsolidated && t.accountName && (
-                            <div className="text-[10px] text-text-muted truncate">{t.accountName}</div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-2 whitespace-nowrap">
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary truncate">
+                            {formatPrice(t.symbol, t.entryPrice)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-primary truncate">
+                            {formatPrice(t.symbol, t.exitPrice)}
+                          </td>
+                          <td
+                            className={`py-2.5 px-2 text-right font-mono tabular-nums ${
+                              t.rMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                            }`}
+                          >
+                            {t.rMultiple >= 0 ? '+' : ''}
+                            {t.rMultiple.toFixed(2)}R
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-muted">
+                            ${t.fees.toFixed(2)}
+                          </td>
+                          <td
+                            className={`py-2.5 px-2 text-right font-mono font-semibold tabular-nums ${
+                              t.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
+                            }`}
+                          >
+                            {formatUsdt(t.netPnl, true)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right text-[11px] text-text-muted truncate">
+                            {t.exitReason.replace(/_/g, ' ')}
+                          </td>
+                          <td className="py-2.5 pl-2 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setJournalTrade(t);
+                              }}
+                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-mono transition-colors ${
+                                hasJournal
+                                  ? 'border-accent-primary/50 bg-accent-primary/15 text-accent-primary'
+                                  : 'border-border-subtle bg-surface text-text-muted hover:text-text-primary hover:border-border-strong'
+                              }`}
+                            >
+                              {t.journal?.rating ? (
+                                <>
+                                  <Star className="h-3 w-3 fill-semantic-amber text-semantic-amber" aria-hidden="true" />
+                                  <span>{t.journal.rating}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <BookOpen className="h-3 w-3" aria-hidden="true" />
+                                  <span>{hasJournal ? 'Notes' : 'Review'}</span>
+                                </>
+                              )}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="md:hidden space-y-2.5">
+                {filteredTrades.slice(0, 50).map((t) => {
+                  const hasJournal = Boolean(
+                    t.journal &&
+                      (t.journal.rating !== null ||
+                        t.journal.tags.length > 0 ||
+                        t.journal.notes.trim().length > 0)
+                  );
+                  return (
+                    <div
+                      key={t.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setJournalTrade(t)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setJournalTrade(t);
+                        }
+                      }}
+                      className="rounded-lg border border-border-subtle bg-surface p-3 space-y-2 cursor-pointer hover:border-border-strong"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-sm font-semibold text-text-primary">{t.symbol}</span>
                           <span
-                            className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-semibold font-mono ${
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold font-mono ${
                               t.side === 'LONG'
                                 ? 'bg-semantic-green-muted text-semantic-green'
                                 : 'bg-semantic-red-muted text-semantic-red'
@@ -1194,90 +1668,47 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
                           >
                             {t.side}
                           </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-secondary truncate">
-                          {formatPrice(t.symbol, t.entryPrice)}
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-primary truncate">
-                          {formatPrice(t.symbol, t.exitPrice)}
-                        </td>
-                        <td
-                          className={`py-2.5 px-2 text-right font-mono tabular-nums ${
-                            t.rMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                          }`}
-                        >
-                          {t.rMultiple >= 0 ? '+' : ''}
-                          {t.rMultiple.toFixed(2)}R
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-text-muted">
-                          ${t.fees.toFixed(2)}
-                        </td>
-                        <td
-                          className={`py-2.5 px-2 text-right font-mono font-semibold tabular-nums ${
+                          <span className="text-[11px] text-text-muted truncate">
+                            {t.tradeSource === 'UTA'
+                              ? `UTA · ${t.sleeveId}`
+                              : t.engine === 'KELTNER_BREAKOUT'
+                                ? 'Keltner'
+                                : 'Supertrend'}
+                          </span>
+                        </div>
+                        <span
+                          className={`text-sm font-mono font-semibold tabular-nums ${
                             t.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
                           }`}
                         >
                           {formatUsdt(t.netPnl, true)}
-                        </td>
-                        <td className="py-2.5 pl-2 text-right text-[11px] text-text-muted truncate">
-                          {t.exitReason.replace('_', ' ')}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="md:hidden space-y-2.5">
-                {filteredTrades.slice(0, 30).map((t) => (
-                  <div
-                    key={t.id}
-                    className="rounded-lg border border-border-subtle bg-surface p-3 space-y-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-sm font-semibold text-text-primary">{t.symbol}</span>
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold font-mono ${
-                            t.side === 'LONG'
-                              ? 'bg-semantic-green-muted text-semantic-green'
-                              : 'bg-semantic-red-muted text-semantic-red'
-                          }`}
-                        >
-                          {t.side}
-                        </span>
-                        <span className="text-[11px] text-text-muted">
-                          {t.engine === 'KELTNER_BREAKOUT' ? 'Keltner' : 'Supertrend'}
                         </span>
                       </div>
-                      <span
-                        className={`text-sm font-mono font-semibold tabular-nums ${
-                          t.netPnl >= 0 ? 'text-semantic-green' : 'text-semantic-red'
-                        }`}
-                      >
-                        {formatUsdt(t.netPnl, true)}
-                      </span>
+                      <div className="flex items-center justify-between text-xs font-mono tabular-nums text-text-secondary">
+                        <span>
+                          {formatPrice(t.symbol, t.entryPrice)} → {formatPrice(t.symbol, t.exitPrice)}
+                        </span>
+                        <span className={t.rMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'}>
+                          {t.rMultiple >= 0 ? '+' : ''}
+                          {t.rMultiple.toFixed(2)}R
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-text-muted">
+                        <span className="truncate">
+                          {isConsolidated && t.accountName ? `${t.accountName} · ` : ''}
+                          {formatDateTime(t.closedAt)}
+                        </span>
+                        <span className="shrink-0 font-mono">
+                          {hasJournal
+                            ? `${t.journal?.rating ? `★${t.journal.rating}` : 'Reviewed'}${
+                                t.journal?.tags.length ? ` · ${t.journal.tags[0]}` : ''
+                              }`
+                            : 'Tap to review'}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between text-xs font-mono tabular-nums text-text-secondary">
-                      <span>
-                        {formatPrice(t.symbol, t.entryPrice)} → {formatPrice(t.symbol, t.exitPrice)}
-                      </span>
-                      <span className={t.rMultiple >= 0 ? 'text-semantic-green' : 'text-semantic-red'}>
-                        {t.rMultiple >= 0 ? '+' : ''}
-                        {t.rMultiple.toFixed(2)}R
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-text-muted">
-                      <span className="truncate">
-                        {isConsolidated && t.accountName ? `${t.accountName} · ` : ''}
-                        {formatDateTime(t.closedAt)}
-                      </span>
-                      <span className="shrink-0">
-                        {t.exitReason.replace('_', ' ')} · Fee ${t.fees.toFixed(2)}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </>
           )
@@ -1292,8 +1723,8 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
             />
           ) : (
             <>
-              <div className="hidden md:block">
-                <table className="w-full table-fixed text-left border-collapse">
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full min-w-[820px] xl:min-w-0 table-fixed text-left border-collapse">
                   <thead>
                     <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                       <th className="py-2 pr-2 w-[14%]">Time</th>
@@ -1542,8 +1973,8 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
               />
             ) : (
               <>
-                <div className="hidden md:block">
-                  <table className="w-full table-fixed text-left border-collapse">
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full min-w-[820px] xl:min-w-0 table-fixed text-left border-collapse">
                     <thead>
                       <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                         <th className="py-2 pr-2 w-[14%]">Filled</th>
@@ -1669,8 +2100,8 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
             />
           ) : (
             <>
-              <div className="hidden md:block">
-                <table className="w-full table-fixed text-left border-collapse">
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full min-w-[760px] lg:min-w-0 table-fixed text-left border-collapse">
                   <thead>
                     <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                       <th className="py-2 pr-2 w-[16%]">Settled</th>
@@ -1751,6 +2182,13 @@ export const TradesAnalyticsView: React.FC<TradesAnalyticsViewProps> = ({
           )
         )}
       </section>
+
+      <TradeJournalDrawer
+        trade={journalTrade}
+        availableTags={allJournalTags}
+        onClose={() => setJournalTrade(null)}
+        onSaveJournal={handleSaveJournalEntry}
+      />
     </div>
   );
 };

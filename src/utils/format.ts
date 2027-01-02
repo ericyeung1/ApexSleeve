@@ -1,4 +1,34 @@
-import type { TradingSymbol } from '../../shared/schemas/trading';
+import type { OrderMode, TradingSymbol } from '../../shared/schemas/trading';
+
+export function formatOrderModeLabel(
+  mode?: OrderMode,
+  opts?: {
+    chaseAttempts?: number;
+    sliceIndex?: number | null;
+    sliceTotal?: number | null;
+  }
+): string {
+  switch (mode) {
+    case 'POST_ONLY_CHASE':
+      return opts?.chaseAttempts && opts.chaseAttempts > 0
+        ? `Chase (${opts.chaseAttempts}x)`
+        : 'Chase BBO';
+    case 'TWAP_SLICE':
+      return opts?.sliceIndex && opts?.sliceTotal
+        ? `TWAP ${opts.sliceIndex}/${opts.sliceTotal}`
+        : 'TWAP Slice';
+    case 'POST_ONLY_LIMIT':
+      return 'Post-Only';
+    case 'MARKET':
+    default:
+      return 'Market';
+  }
+}
+
+export function formatProfitFactor(pf: number): string {
+  if (!Number.isFinite(pf) || pf >= 99.9) return '99.9+';
+  return pf.toFixed(2);
+}
 
 export function formatUsdt(value: number, showSign: boolean = false): string {
   const abs = Math.abs(value);

@@ -10,6 +10,7 @@ import {
   UtaLabRunRequestSchema,
   type UtaLabRunDetail,
 } from '../../../shared/schemas/utaPortfolioSpec';
+import { escapeCsvCell, sanitizeFilename } from '../../../shared/utils/csv';
 import type { AuthService } from '../../middleware/auth';
 import { UtaCorruptConfigError } from './utaPortfolioRepo';
 import { UtaProtectedAccountError, type UtaPortfolioService } from './utaPortfolioService';
@@ -27,12 +28,6 @@ const PremFetchRequestSchema = z
   })
   .strict();
 
-function escapeCsvCell(value: unknown): string {
-  const raw = value === null || value === undefined ? '' : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-}
-
 function safeIsoTimestamp(ts: number): string {
   return Number.isFinite(ts) ? new Date(ts).toISOString() : '';
 }
@@ -44,10 +39,6 @@ function sendError(res: Response, status: number, err: unknown, fallback: string
     return;
   }
   res.status(status).json({ error: err instanceof Error ? err.message : fallback });
-}
-
-function sanitizeFilename(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
 function resolveLabRunParam(
@@ -264,6 +255,23 @@ export function createUtaPortfolioRoutes({
         return;
       }
       sendError(res, 400, err, 'Failed to evaluate UTA paper snapshot');
+    }
+  });
+
+  router.post('/run-cycle', auth.requireAuth, async (_req, res) => {
+    try {
+      const outcome = await utaService.triggerManualRemoteCycle();
+      res.status(200).json(outcome);
+    } catch (err) {
+      if (err instanceof UtaCorruptConfigError) {
+        res.status(409).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof UtaProtectedAccountError) {
+        sendError(res, 403, err, 'UTA execution cycle refused');
+        return;
+      }
+      sendError(res, 400, err, 'Failed to execute UTA remote cycle');
     }
   });
 

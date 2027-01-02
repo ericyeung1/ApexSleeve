@@ -339,10 +339,11 @@ export type UpdateUtaConfigPatch = z.infer<typeof UpdateUtaConfigPatchSchema>;
 
 export const BindUtaSubaccountInputSchema = z
   .object({
-    dedicatedSubaccountId: z.string().trim().min(2).max(120),
-    subaccountLabel: z.string().trim().min(2).max(120),
+    dedicatedSubaccountId: z.string().trim().max(120).optional().default(''),
+    subaccountLabel: z.string().trim().max(120).optional().default(''),
     bybitUid: z.string().trim().max(80).optional().default(''),
     linkedApexAccountId: z.string().trim().max(120).nullable().optional().default(null),
+    useLinkedAccountCredentials: z.boolean().optional().default(false),
     apiKey: z.string().trim().min(6).max(200).optional(),
     apiSecret: z.string().trim().min(6).max(200).optional(),
     recvWindow: z.number().int().min(1000).max(60000).optional().default(5000),
@@ -351,8 +352,16 @@ export const BindUtaSubaccountInputSchema = z
   .refine((v) => Boolean(v.apiKey) === Boolean(v.apiSecret), {
     message: 'apiKey and apiSecret must both be provided together or both omitted',
     path: ['apiSecret'],
-  });
-export type BindUtaSubaccountInput = z.infer<typeof BindUtaSubaccountInputSchema>;
+  })
+  .refine(
+    (v) => Boolean(v.linkedApexAccountId) || (v.dedicatedSubaccountId.length >= 2 && v.subaccountLabel.length >= 2),
+    {
+      message:
+        'Provide dedicatedSubaccountId and subaccountLabel (min 2 chars each), or select an eligible existing account',
+      path: ['dedicatedSubaccountId'],
+    }
+  );
+export type BindUtaSubaccountInput = z.input<typeof BindUtaSubaccountInputSchema>;
 
 export const UtaLabRunRequestSchema = z
   .object({
@@ -573,6 +582,8 @@ export interface UtaPortfolioStateResponse {
     mode: string;
     bybitUid: string;
     blockedReason: string | null;
+    hasCredentials?: boolean;
+    apiKeyMasked?: string;
   }>;
 }
 

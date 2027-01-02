@@ -649,6 +649,77 @@ const MIGRATIONS: Migration[] = [
         ON strategy_action_history(account_id, symbol, timestamp DESC);
     `,
   },
+  {
+    id: 13,
+    name: 'v13_market_data_prefs',
+    sql: `
+      CREATE TABLE IF NOT EXISTS market_data_prefs (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        preferred_feed TEXT NOT NULL DEFAULT 'AUTO',
+        updated_at INTEGER NOT NULL
+      );
+    `,
+  },
+  {
+    id: 14,
+    name: 'v14_notifications_ai_schedule_and_trade_journals',
+    sql: `
+      CREATE TABLE IF NOT EXISTS notification_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        telegram_credentials_enc TEXT,
+        telegram_bot_token_masked TEXT NOT NULL DEFAULT '',
+        telegram_chat_id_masked TEXT NOT NULL DEFAULT '',
+        telegram_enabled INTEGER NOT NULL DEFAULT 0,
+        uta_discord_webhook_url TEXT NOT NULL DEFAULT '',
+        share_with_uta INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        account_name TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        symbol TEXT,
+        meta_json TEXT,
+        read_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_notifications_created_at
+        ON notifications(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_notifications_read_at
+        ON notifications(read_at, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS ai_desk_schedules (
+        account_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        cadence TEXT NOT NULL DEFAULT 'DAILY_UTC',
+        utc_hour INTEGER NOT NULL DEFAULT 0,
+        include_uta INTEGER NOT NULL DEFAULT 1,
+        auto_dispatch_alerts INTEGER NOT NULL DEFAULT 0,
+        last_run_at INTEGER,
+        next_run_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS trade_journals (
+        trade_source TEXT NOT NULL DEFAULT 'ACCOUNT',
+        trade_id TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        rating INTEGER,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        reviewed_at INTEGER,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (trade_source, trade_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_trade_journals_updated_at
+        ON trade_journals(updated_at DESC);
+    `,
+  },
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

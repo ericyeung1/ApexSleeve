@@ -23,6 +23,7 @@ import {
 import type { AuthService } from '../../middleware/auth';
 import { CONSOLIDATED_ACCOUNT_ID, type AccountManager } from '../accounts/accountManager';
 import { collectPhase2Notices } from '../strategy-engine/strategyRoutes';
+import { isAccountBoundToUta } from '../uta-portfolio/utaPortfolioService';
 import {
   LabDataService,
   type SyncDatasetsResult,
@@ -762,6 +763,13 @@ export function createStrategyLabRoutes(deps: {
       runtime = accountManager.getRuntime(accountId);
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Target account not found' });
+      return;
+    }
+
+    if (isAccountBoundToUta(accountId)) {
+      res.status(409).json({
+        error: `Account "${runtime.record.name}" is currently bound to the isolated UTA 7-Engine Portfolio. Unbind it in Multi-Sleeve Portfolios before deploying a single strategy.`,
+      });
       return;
     }
 

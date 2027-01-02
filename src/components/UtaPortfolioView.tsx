@@ -41,6 +41,7 @@ import {
   type BotHealthActionId,
   type BotHealthLevel,
 } from '../utils/botHealth';
+import { escapeCsvCell as escapeCsvCellClient } from '../utils/csvExport';
 import { formatDailyRebalanceWindow, formatUtcAndEtTime } from '../utils/format';
 import { BotHealthBanner } from './BotHealthBanner';
 import { UtaActionHistoryPanel } from './UtaActionHistoryPanel';
@@ -83,6 +84,8 @@ interface UtaPortfolioViewProps {
   onHealthChange?: (level: BotHealthLevel) => void;
   customStrategies?: readonly CustomStrategySummary[];
   onSwitchToSingleStrategy?: () => void;
+  liveUtaState?: UtaPortfolioStateResponse | null;
+  utaActionSeq?: number;
 }
 
 const SLEEVE_ORDER: UtaSleeveId[] = [
@@ -161,11 +164,6 @@ function deriveRunSymbolCount(run: UtaLabRunDetail): number | null {
   return null;
 }
 
-function escapeCsvCellClient(value: unknown): string {
-  const raw = value === null || value === undefined ? '' : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-}
 
 function getSleeveSummaryText(sleeveId: UtaSleeveId): string {
   switch (sleeveId) {
@@ -193,6 +191,8 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   onOpenAuth,
   initialSubTab = 'monitor',
   onHealthChange,
+  liveUtaState,
+  utaActionSeq = 0,
 }) => {
   const [subTab, setSubTab] = useState<UnifiedStrategyTabId>(() =>
     normalizeInitialSubTab(initialSubTab)
@@ -263,6 +263,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
 
   // Utility & danger zone state
   const [evaluatingPaper, setEvaluatingPaper] = useState(false);
+  const [runningLiveCycle, setRunningLiveCycle] = useState(false);
   const [fetchingPrem, setFetchingPrem] = useState(false);
   const [flattening, setFlattening] = useState(false);
   const [flattenIncludeSpotBtc, setFlattenIncludeSpotBtc] = useState(false);
@@ -458,6 +459,24 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
   useEffect(() => {
     void fetchUtaState();
   }, [fetchUtaState]);
+
+  // Apply live WebSocket UTA state updates without clobbering dirty form drafts
+  useEffect(() => {
+    if (!liveUtaState || needsAuth) return;
+    setState(liveUtaState);
+    syncDraftsFromState(liveUtaState);
+    setLoading(false);
+    if (onHealthChange) {
+      onHealthChange(evaluateUtaPortfolioHealth(liveUtaState, false).level);
+    }
+  }, [liveUtaState, needsAuth, syncDraftsFromState, onHealthChange]);
+
+  // Trigger live refresh of UTA action history panel on uta:action WS events
+  useEffect(() => {
+    if (utaActionSeq > 0) {
+      setHistoryRefreshSignal((n) => n + 1);
+    }
+  }, [utaActionSeq]);
 
   const draftGrossTarget = useMemo(() => {
     return SLEEVE_ORDER.reduce((sum, id) => {
@@ -863,6 +882,36 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
     }
   };
 
+  const handleRunLiveCycle = async () => {
+    setRunningLiveCycle(true);
+    setStatusNotice(null);
+    const res = await onAuthorizedRequest<{
+      result: {
+        ran4h: boolean;
+        ran1d: boolean;
+        reconciledCount: number;
+        ordersPlaced: number;
+        errors: string[];
+      };
+      state: UtaPortfolioStateResponse;
+    }>('/api/uta-portfolio/run-cycle', 'POST');
+    setRunningLiveCycle(false);
+    if (res.ok && res.data) {
+      setState(res.data.state);
+      setHistoryRefreshSignal((v) => v + 1);
+      const r = res.data.result;
+      setStatusNotice({
+        type: r.errors.length > 0 ? 'error' : 'ok',
+        text:
+          r.errors.length > 0
+            ? `${res.data.state.spec.mode} cycle completed with error: ${r.errors[0]}`
+            : `${res.data.state.spec.mode} cycle complete (4h=${String(r.ran4h)}, 1d=${String(r.ran1d)}, reconciled=${r.reconciledCount}, orders=${r.ordersPlaced}).`,
+      });
+    } else if (!res.needsAuth) {
+      setStatusNotice({ type: 'error', text: res.error ?? 'Remote execution cycle failed' });
+    }
+  };
+
   const handleRefreshPrem4h = async () => {
     setFetchingPrem(true);
     setStatusNotice(null);
@@ -1142,7 +1191,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
 
       {/* Explicit Isolation / Subaccount Scope Bar (matches Single-Strategy scope notice) */}
       <div className="rounded-lg border border-border-subtle bg-surface-elevated px-4 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-        <div className="text-text-secondary min-w-0 truncate">
+        <div className="text-text-secondary min-w-0 sm:truncate">
           Dedicated subaccount:{' '}
           <span className="font-mono font-semibold text-text-primary">
             {spec.subaccount.dedicatedSubaccountId
@@ -1196,7 +1245,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
               <button
                 type="button"
                 onClick={() => setSubTab('setup')}
-                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[34px] whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover min-h-[40px] sm:min-h-[34px] whitespace-nowrap"
               >
                 <Sliders className="h-3.5 w-3.5 text-accent-primary" aria-hidden="true" />
                 <span>Edit Setup</span>
@@ -1442,6 +1491,25 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                           {formatUsd(pos.unrealizedPnlUsdt)}
                         </span>
                       </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] tabular-nums text-text-muted border-t border-border-subtle/60 pt-1.5">
+                        <span>
+                          Entry {pos.entryPrice.toFixed(pos.entryPrice >= 100 ? 2 : 4)} → Mark{' '}
+                          <span className="text-text-secondary">
+                            {pos.markPrice.toFixed(pos.markPrice >= 100 ? 2 : 4)}
+                          </span>
+                        </span>
+                        <span>
+                          SL{' '}
+                          <span className="text-semantic-red">
+                            {pos.stopLoss ? pos.stopLoss.toFixed(pos.stopLoss >= 100 ? 2 : 4) : '—'}
+                          </span>
+                          {' / '}
+                          TP{' '}
+                          <span className="text-semantic-green">
+                            {pos.takeProfit ? pos.takeProfit.toFixed(pos.takeProfit >= 100 ? 2 : 4) : '—'}
+                          </span>
+                        </span>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1469,8 +1537,8 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
               </button>
             </div>
 
-            <div className="hidden md:block">
-              <table className="w-full table-fixed text-left border-collapse">
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[780px] lg:min-w-0 table-fixed text-left border-collapse">
                 <thead>
                   <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                     <th className="py-2 pr-2 w-[28%]">Sleeve</th>
@@ -1806,20 +1874,35 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
               )}
 
               <div className="pt-2 border-t border-border-subtle flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={evaluatingPaper || isRemoteMode}
-                  title={
-                    isRemoteMode
-                      ? `Disabled in ${spec.mode} mode to protect tracked positions and bar cursors`
-                      : 'Run isolated paper evaluation snapshot'
-                  }
-                  onClick={() => void handleRunPaperEval()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[38px]"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 text-accent-primary ${evaluatingPaper ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  <span>{evaluatingPaper ? 'Evaluating...' : 'Run Paper Eval'}</span>
-                </button>
+                {isRemoteMode ? (
+                  <button
+                    type="button"
+                    disabled={runningLiveCycle || !spec.enabled}
+                    data-testid="uta-run-remote-cycle-btn"
+                    title={
+                      spec.enabled
+                        ? `Trigger an immediate ${spec.mode} reconciliation & closed-bar cycle`
+                        : `Enable ${spec.mode} runtime and save config first`
+                    }
+                    onClick={() => void handleRunLiveCycle()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[38px]"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 text-accent-primary ${runningLiveCycle ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>{runningLiveCycle ? 'Running Cycle...' : `Run ${spec.mode} Cycle`}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={evaluatingPaper}
+                    data-testid="uta-run-paper-eval-btn"
+                    title="Run isolated paper evaluation snapshot"
+                    onClick={() => void handleRunPaperEval()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[38px]"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 text-accent-primary ${evaluatingPaper ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>{evaluatingPaper ? 'Evaluating...' : 'Run Paper Eval'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={fetchingPrem}
@@ -2128,8 +2211,8 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
               </span>
             </div>
 
-            <div className="hidden md:block">
-              <table className="w-full table-fixed text-left border-collapse">
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[780px] lg:min-w-0 table-fixed text-left border-collapse">
                 <thead>
                   <tr className="border-b border-border-subtle text-[11px] font-medium text-text-muted">
                     <th className="py-2 pr-2 w-[30%]">Sleeve</th>
@@ -2333,23 +2416,25 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   {state.recentLogs.map((entry) => (
                     <div
                       key={entry.id}
-                      className="px-3 py-1.5 text-[11px] font-mono flex items-start gap-2"
+                      className="px-3 py-1.5 text-[11px] font-mono flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-2"
                     >
-                      <span className="text-text-muted shrink-0">
-                        {formatUtcAndEtTime(entry.timestamp)}
-                      </span>
-                      <span
-                        className={`shrink-0 font-semibold ${
-                          entry.level === 'RISK' || entry.level === 'ERROR'
-                            ? 'text-semantic-red'
-                            : entry.level === 'WARN'
-                              ? 'text-semantic-amber'
-                              : 'text-text-secondary'
-                        }`}
-                      >
-                        [{entry.component}]
-                      </span>
-                      <span className="text-text-secondary break-words">{entry.message}</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-text-muted shrink-0">
+                          {formatUtcAndEtTime(entry.timestamp)}
+                        </span>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            entry.level === 'RISK' || entry.level === 'ERROR'
+                              ? 'text-semantic-red'
+                              : entry.level === 'WARN'
+                                ? 'text-semantic-amber'
+                                : 'text-text-secondary'
+                          }`}
+                        >
+                          [{entry.component}]
+                        </span>
+                      </div>
+                      <span className="text-text-secondary min-w-0 break-all sm:break-words">{entry.message}</span>
                     </div>
                   ))}
                 </div>
@@ -2613,7 +2698,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                   <h4 className="text-sm font-semibold text-text-primary">Per-Sleeve Attribution</h4>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-xs">
+                  <table className="w-full min-w-[680px] whitespace-nowrap text-xs">
                     <thead className="border-b border-border-subtle text-text-muted">
                       <tr>
                         <th className="px-4 py-2.5 text-left font-medium">Sleeve</th>
@@ -2680,7 +2765,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
           }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
         >
-          <div className="w-full max-w-md rounded-lg border border-semantic-red/60 bg-surface-elevated p-5 shadow-xl space-y-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-lg border border-semantic-red/60 bg-surface-elevated p-5 shadow-xl space-y-4">
             <div className="flex items-start gap-3">
               <ShieldAlert className="h-5 w-5 text-semantic-red shrink-0 mt-0.5" aria-hidden="true" />
               <div className="space-y-1">
@@ -2716,7 +2801,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                 type="button"
                 disabled={flattening}
                 onClick={() => setFlattenConfirmOpen(false)}
-                className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[36px]"
+                className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 min-h-[44px] sm:min-h-[38px]"
               >
                 Cancel
               </button>
@@ -2725,7 +2810,7 @@ export const UtaPortfolioView: React.FC<UtaPortfolioViewProps> = ({
                 disabled={flattening}
                 data-testid="uta-flatten-confirm-submit-btn"
                 onClick={() => void handleEmergencyFlatten()}
-                className="rounded-md bg-semantic-red px-3.5 py-2 text-xs font-semibold text-white hover:bg-semantic-red/90 disabled:opacity-50 min-h-[36px]"
+                className="rounded-md bg-semantic-red px-3.5 py-2 text-xs font-semibold text-white hover:bg-semantic-red/90 disabled:opacity-50 min-h-[44px] sm:min-h-[38px]"
               >
                 {flattening ? 'Flattening...' : 'Confirm Flatten'}
               </button>

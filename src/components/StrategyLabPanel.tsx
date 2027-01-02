@@ -39,11 +39,13 @@ import {
   type Timeframe,
   type TradingSymbol,
 } from '../../shared/schemas/trading';
+import { SUPPORTED_TIMEFRAMES } from '../../shared/utils/timeframes';
 import type { MutationResult } from '../hooks/useTradingSocket';
 import { formatPct, getChartPalette } from '../utils/format';
 import {
   applySpecToSetupDraft,
   createDefaultSetupDraft,
+  dateInputToUtcMs,
   draftToLabRunPayload,
   summarizeCoverageForTimeframe,
   type StrategySetupDraft,
@@ -89,7 +91,7 @@ interface StrategyLabPanelProps {
   onDeployedToAccount?: (accountId: string, provisioning?: AccountProvisionResult) => void;
 }
 
-const TIMEFRAMES: Timeframe[] = ['1H', '2H', '4H', '12H', '1D'];
+const TIMEFRAMES = SUPPORTED_TIMEFRAMES;
 
 function formatDateShort(ts: number | null): string {
   if (!ts) return '—';
@@ -100,17 +102,8 @@ function toDateInputValue(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
-function dateInputToUtcStart(val: string): number | null {
-  if (!val.trim()) return null;
-  const ms = Date.parse(`${val.trim()}T00:00:00.000Z`);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-function dateInputToUtcEnd(val: string): number | null {
-  if (!val.trim()) return null;
-  const ms = Date.parse(`${val.trim()}T23:59:59.999Z`);
-  return Number.isFinite(ms) ? ms : null;
-}
+const dateInputToUtcStart = (val: string): number | null => dateInputToUtcMs(val, false);
+const dateInputToUtcEnd = (val: string): number | null => dateInputToUtcMs(val, true);
 
 export const StrategyLabPanel: React.FC<StrategyLabPanelProps> = ({
   accounts,

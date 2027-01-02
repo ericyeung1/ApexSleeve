@@ -196,36 +196,6 @@ function calculateSMA(values: readonly number[], period: number): Array<number |
   return out;
 }
 
-function calculateSafeEMA(values: readonly number[], period: number): Array<number | null> {
-  if (values.every((v) => Number.isFinite(v))) {
-    return calculateEMA(values, period);
-  }
-  const out: Array<number | null> = new Array(values.length).fill(null);
-  if (period <= 0) return out;
-  let warmupSum = 0;
-  let warmupCount = 0;
-  let prevEma: number | null = null;
-  const k = 2 / (period + 1);
-  for (let i = 0; i < values.length; i += 1) {
-    const v = values[i];
-    if (!Number.isFinite(v)) {
-      out[i] = null;
-      continue;
-    }
-    if (prevEma === null) {
-      warmupSum += v;
-      warmupCount += 1;
-      if (warmupCount === period) {
-        prevEma = warmupSum / period;
-        out[i] = prevEma;
-      }
-    } else {
-      prevEma = (v - prevEma) * k + prevEma;
-      out[i] = prevEma;
-    }
-  }
-  return out;
-}
 
 function calculateRSI(closes: readonly number[], period: number): Array<number | null> {
   const out: Array<number | null> = new Array(closes.length).fill(null);
@@ -356,7 +326,7 @@ function computeIndicatorSeries(
 ): Array<number | null> {
   switch (def.type) {
     case 'EMA':
-      return calculateSafeEMA(
+      return calculateEMA(
         candles.map((c) => extractOhlcField(c, def.field)),
         def.period
       );

@@ -3,6 +3,7 @@ import {
   SUPPORTED_TRADING_SYMBOLS,
   type Candle,
   type InstrumentInfo,
+  type MarketFeedPreference,
   type OrderbookQuote,
   type TickerPrice,
   type Timeframe,
@@ -11,12 +12,19 @@ import {
   type WsHealth,
 } from '../../../shared/schemas/trading';
 import type { StrategyRankBy } from '../../../shared/schemas/strategySpec';
+import { createSeededRng } from '../../../shared/utils/math';
+import { timeframeToMs } from '../../../shared/utils/timeframes';
+export { timeframeToMs };
 import {
   BybitV5Client,
   type BybitFundingHistoryPoint,
   type BybitOrderbookL1Event,
 } from './bybitClient';
 import { DEFAULT_BYBIT_INSTRUMENTS, MarketDataRepository } from './marketDataRepository';
+import {
+  isBybitGeoBlockedError,
+  OkxPublicFallbackClient,
+} from './okxPublicFallback';
 
 export const TRACKED_SYMBOLS: readonly TradingSymbol[] = DEFAULT_TRADING_SYMBOLS;
 
@@ -66,31 +74,6 @@ function getFallbackPriceConfig(symbol: TradingSymbol): { price: number; vol: nu
   return { price, vol: 0.025, change24h };
 }
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-export function timeframeToMs(timeframe: Timeframe): number {
-  switch (timeframe) {
-    case '1H':
-      return 1 * 3600 * 1000;
-    case '2H':
-      return 2 * 3600 * 1000;
-    case '4H':
-      return 4 * 3600 * 1000;
-    case '12H':
-      return 12 * 3600 * 1000;
-    case '1D':
-      return 24 * 3600 * 1000;
-  }
-}
 
 function timeframeSeedOffset(timeframe: Timeframe): number {
   switch (timeframe) {
@@ -118,7 +101,7 @@ function generateDeterministicCandles(
   const seedBase =
     symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17) +
     timeframeSeedOffset(timeframe);
-  const rand = mulberry32(seedBase);
+  const rand = createSeededRng(seedBase);
   const cfg = getFallbackPriceConfig(symbol);
 
   // Build trend waves + pullbacks so both Keltner breakouts and Supertrend regimes appear cleanly
@@ -245,18 +228,27 @@ export class MarketDataService {
   private readonly fundingSnapshots = new Map<TradingSymbol, SymbolFundingSnapshot>();
   private readonly wsHealth: WsHealth;
   private fallbackTimer: NodeJS.Timeout | null = null;
+  private okxPollTimer: NodeJS.Timeout | null = null;
+  private okxPollInFlight = false;
+  private okxPromotionInFlight = false;
+  private currentMode: TradingMode;
+  private preferredFeed: MarketFeedPreference;
   private readonly lastClosedOpenTime = new Map<string, number>();
   private readonly hydratedRealCandleKeys = new Set<string>();
   private readonly deliveryTimeBySymbol = new Map<TradingSymbol, number>();
 
   private readonly activeSymbols = new Set<TradingSymbol>(DEFAULT_TRADING_SYMBOLS);
+  private readonly activeTimeframes = new Set<Timeframe>(['4H', '1D']);
 
   constructor(
     private readonly repo: MarketDataRepository,
     private readonly bybit: BybitV5Client,
     private readonly listeners: MarketDataListeners,
-    initialMode: TradingMode
+    initialMode: TradingMode,
+    private readonly okxFallback: OkxPublicFallbackClient = new OkxPublicFallbackClient()
   ) {
+    this.currentMode = initialMode;
+    this.preferredFeed = this.repo.getPreferredMarketFeed();
     const now = Date.now();
     this.tickers = {} as Record<TradingSymbol, TickerPrice>;
     this.orderbooks = {} as Record<TradingSymbol, OrderbookQuote>;
@@ -281,7 +273,11 @@ export class MarketDataService {
       publicWsConnected: false,
       privateWsConnected: false,
       privateWsAuthenticated: false,
-      feedSource: resolveFeedSourceForMode(initialMode),
+      preferredFeed: this.preferredFeed,
+      feedSource:
+        this.preferredFeed === 'OKX'
+          ? 'OKX_PUBLIC_FALLBACK'
+          : resolveFeedSourceForMode(initialMode),
       lastTickAt: null,
       lastPrivateEventAt: null,
       clockSkewMs: 0,
@@ -289,6 +285,18 @@ export class MarketDataService {
       privateReconnectCount: 0,
       latencyMs: 0,
     };
+  }
+
+  public getPreferredFeed(): MarketFeedPreference {
+    return this.preferredFeed;
+  }
+
+  public async setPreferredFeed(preferredFeed: MarketFeedPreference): Promise<WsHealth> {
+    this.preferredFeed = preferredFeed;
+    this.wsHealth.preferredFeed = preferredFeed;
+    this.repo.setPreferredMarketFeed(preferredFeed);
+    await this.bootstrap(this.currentMode);
+    return this.getWsHealth();
   }
 
   public getTickers(): Record<TradingSymbol, TickerPrice> {
@@ -363,7 +371,9 @@ export class MarketDataService {
     knownIntervalHour?: number
   ): Promise<SymbolFundingSnapshot | null> {
     try {
-      const history = await this.bybit.fetchFundingHistory(symbol, 30);
+      const history = this.isUsingOkxFallback()
+        ? await this.okxFallback.fetchFundingHistory(symbol, 30)
+        : await this.bybit.fetchFundingHistory(symbol, 30);
       const now = Date.now();
       const cutoff24h = now - 24 * 3600 * 1000;
       const recent24h = history.filter((p) => p.fundingTime > cutoff24h && p.fundingTime <= now);
@@ -481,10 +491,15 @@ export class MarketDataService {
     const now = Date.now();
 
     try {
-      const [instruments, tickers] = await Promise.all([
-        this.bybit.fetchAllLinearInstruments({ excludeTradFi }),
-        this.bybit.fetchAllLinearTickers(),
-      ]);
+      const [instruments, tickers] = this.isUsingOkxFallback()
+        ? await Promise.all([
+            this.okxFallback.fetchAllLinearInstruments({ excludeTradFi }),
+            this.okxFallback.fetchAllLinearTickers(),
+          ])
+        : await Promise.all([
+            this.bybit.fetchAllLinearInstruments({ excludeTradFi }),
+            this.bybit.fetchAllLinearTickers(),
+          ]);
 
       const instBySymbol = new Map(instruments.map((inst) => [inst.symbol, inst]));
       const candidates: DynamicScanCandidate[] = [];
@@ -615,8 +630,17 @@ export class MarketDataService {
     return Array.from(this.activeSymbols);
   }
 
+  private isUsingOkxFallback(): boolean {
+    return this.wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK';
+  }
+
   public syncPublicWsSubscriptions(desiredSymbols: readonly TradingSymbol[]): void {
-    if (this.wsHealth.feedSource === 'SIMULATED_FALLBACK') return;
+    if (
+      this.wsHealth.feedSource === 'SIMULATED_FALLBACK' ||
+      this.wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK'
+    ) {
+      return;
+    }
     const desired = new Set<TradingSymbol>([...TRACKED_SYMBOLS, ...desiredSymbols]);
     this.bybit.subscribePublicSymbols(Array.from(desired));
     const current = this.bybit.getSubscribedPublicSymbols();
@@ -642,6 +666,11 @@ export class MarketDataService {
     const now = Date.now();
     const barLimit = Math.max(200, Math.min(300, minBars));
 
+    this.activeTimeframes.add(timeframe);
+    if (typeof this.bybit.subscribePublicTimeframe === 'function') {
+      this.bybit.subscribePublicTimeframe(timeframe);
+    }
+
     for (const sym of unique) {
       this.activeSymbols.add(sym);
     }
@@ -657,17 +686,24 @@ export class MarketDataService {
       return { hydrated, failed };
     }
 
+    const useOkx = this.isUsingOkxFallback();
     const step = Math.max(1, Math.floor(concurrency));
     for (let i = 0; i < unique.length; i += step) {
       const chunk = unique.slice(i, i + step);
       await Promise.all(
         chunk.map(async (sym) => {
           try {
-            const [insts, candlesTf, obL1] = await Promise.all([
-              this.bybit.fetchInstrumentsInfo([sym]).catch(() => []),
-              this.bybit.fetchKlines(sym, timeframe, barLimit),
-              this.bybit.fetchOrderbookL1(sym).catch(() => null),
-            ]);
+            const [insts, candlesTf, obL1] = useOkx
+              ? await Promise.all([
+                  this.okxFallback.fetchInstrumentsInfo([sym]).catch(() => []),
+                  this.okxFallback.fetchKlines(sym, timeframe, barLimit),
+                  this.okxFallback.fetchOrderbookL1(sym).catch(() => null),
+                ])
+              : await Promise.all([
+                  this.bybit.fetchInstrumentsInfo([sym]).catch(() => []),
+                  this.bybit.fetchKlines(sym, timeframe, barLimit),
+                  this.bybit.fetchOrderbookL1(sym).catch(() => null),
+                ]);
             if (insts.length > 0) this.repo.upsertInstruments(insts);
             if (candlesTf.length > 0) {
               this.repo.upsertCandles(candlesTf);
@@ -705,7 +741,9 @@ export class MarketDataService {
       );
     }
 
-    this.bybit.subscribePublicSymbols(unique);
+    if (!useOkx) {
+      this.bybit.subscribePublicSymbols(unique);
+    }
     return { hydrated, failed };
   }
 
@@ -718,6 +756,10 @@ export class MarketDataService {
     timeframe: Timeframe = '4H'
   ): void {
     const now = Date.now();
+    this.activeTimeframes.add(timeframe);
+    if (typeof this.bybit.subscribePublicTimeframe === 'function') {
+      this.bybit.subscribePublicTimeframe(timeframe);
+    }
     const needsLiveHydration: TradingSymbol[] = [];
     for (const sym of symbols) {
       const wasActive = this.activeSymbols.has(sym);
@@ -762,18 +804,30 @@ export class MarketDataService {
     }
 
     if (needsLiveHydration.length > 0 && this.wsHealth.feedSource !== 'SIMULATED_FALLBACK') {
-      this.bybit.subscribePublicSymbols(needsLiveHydration);
+      const useOkx = this.isUsingOkxFallback();
+      if (!useOkx) {
+        this.bybit.subscribePublicSymbols(needsLiveHydration);
+      }
       void Promise.all(
         needsLiveHydration.map(async (sym) => {
           try {
-            const [insts, candles4h, candlesTf, obL1] = await Promise.all([
-              this.bybit.fetchInstrumentsInfo([sym]),
-              this.bybit.fetchKlines(sym, '4H', 260),
-              timeframe !== '4H'
-                ? this.bybit.fetchKlines(sym, timeframe, 260)
-                : Promise.resolve<Candle[]>([]),
-              this.bybit.fetchOrderbookL1(sym).catch(() => null),
-            ]);
+            const [insts, candles4h, candlesTf, obL1] = useOkx
+              ? await Promise.all([
+                  this.okxFallback.fetchInstrumentsInfo([sym]).catch(() => []),
+                  this.okxFallback.fetchKlines(sym, '4H', 260),
+                  timeframe !== '4H'
+                    ? this.okxFallback.fetchKlines(sym, timeframe, 260)
+                    : Promise.resolve<Candle[]>([]),
+                  this.okxFallback.fetchOrderbookL1(sym).catch(() => null),
+                ])
+              : await Promise.all([
+                  this.bybit.fetchInstrumentsInfo([sym]),
+                  this.bybit.fetchKlines(sym, '4H', 260),
+                  timeframe !== '4H'
+                    ? this.bybit.fetchKlines(sym, timeframe, 260)
+                    : Promise.resolve<Candle[]>([]),
+                  this.bybit.fetchOrderbookL1(sym).catch(() => null),
+                ]);
             if (insts.length > 0) this.repo.upsertInstruments(insts);
             if (candles4h.length > 0) {
               this.repo.upsertCandles(candles4h);
@@ -793,7 +847,73 @@ export class MarketDataService {
   }
 
   public updateWsHealth(patch: Partial<WsHealth>): void {
+    const wasOkxFallback =
+      this.wsHealth.feedSource === 'OKX_PUBLIC_FALLBACK' && this.okxPollTimer !== null;
+
+    // If Bybit Public WS reconnects while running on OKX fallback in AUTO mode, hand back cleanly to Bybit WS
+    if (patch.publicWsConnected === true && wasOkxFallback && this.preferredFeed !== 'OKX') {
+      this.stopFallbackFeed();
+      Object.assign(this.wsHealth, patch, {
+        preferredFeed: this.preferredFeed,
+        feedSource: resolveFeedSourceForMode(this.currentMode),
+        publicWsConnected: true,
+      });
+      this.listeners.onLog(
+        'INFO',
+        'MarketData',
+        `Bybit Public WS reconnected; switched back from OKX fallback to ${this.wsHealth.feedSource}`
+      );
+      return;
+    }
+
     Object.assign(this.wsHealth, patch);
+    this.wsHealth.preferredFeed = this.preferredFeed;
+
+    // While live OKX fallback is actively streaming, ignore Bybit WS background disconnect flaps
+    if (wasOkxFallback && patch.publicWsConnected === false) {
+      this.wsHealth.publicWsConnected = true;
+      return;
+    }
+
+    // In AUTO mode only: if Bybit Public WS fails repeatedly at runtime, promote to live OKX V5 fallback polling
+    if (
+      this.preferredFeed === 'AUTO' &&
+      this.wsHealth.feedSource !== 'OKX_PUBLIC_FALLBACK' &&
+      this.wsHealth.feedSource !== 'SIMULATED_FALLBACK' &&
+      !this.wsHealth.publicWsConnected &&
+      this.wsHealth.reconnectCount >= 2 &&
+      !this.okxPromotionInFlight
+    ) {
+      void this.promoteToOkxFallbackOnWsFailure();
+    }
+  }
+
+  private async promoteToOkxFallbackOnWsFailure(): Promise<void> {
+    if (this.okxPromotionInFlight || this.okxPollTimer !== null) return;
+    this.okxPromotionInFlight = true;
+    try {
+      const timeInfo = await this.okxFallback.syncServerTime();
+      // Abort promotion if Bybit WS already recovered while probing OKX
+      if (this.wsHealth.publicWsConnected && this.wsHealth.feedSource !== 'OKX_PUBLIC_FALLBACK') {
+        return;
+      }
+      this.wsHealth.feedSource = 'OKX_PUBLIC_FALLBACK';
+      this.wsHealth.publicWsConnected = true;
+      this.wsHealth.clockSkewMs = timeInfo.clockSkewMs;
+      this.wsHealth.latencyMs = timeInfo.latencyMs;
+      this.wsHealth.lastTickAt = Date.now();
+      this.startOkxLivePollLoop();
+      await this.pollOkxLiveTick();
+      this.listeners.onLog(
+        'INFO',
+        'MarketData',
+        `Bybit Public WS disconnected (${this.wsHealth.reconnectCount} reconnects); activated live OKX V5 USDT-Perp fallback feed`
+      );
+    } catch {
+      // OKX probe failed; keep existing Bybit WS reconnect loop active
+    } finally {
+      this.okxPromotionInFlight = false;
+    }
   }
 
   public setDeliveryTime(symbol: TradingSymbol, deliveryTimeMs: number): void {
@@ -877,84 +997,224 @@ export class MarketDataService {
   }
 
   public async bootstrap(mode: TradingMode): Promise<void> {
+    this.currentMode = mode;
+    this.wsHealth.preferredFeed = this.preferredFeed;
     this.stopFallbackFeed();
     this.bybit.setMode(mode);
 
     let liveSuccess = false;
-    try {
-      await this.bybit.syncServerTime();
-      const instruments = await this.bybit.fetchInstrumentsInfo(TRACKED_SYMBOLS);
+    let bybitErr: unknown = null;
+
+    const connectOkxLive = async (explicitUserSelection: boolean): Promise<boolean> => {
+      if (typeof this.bybit.disconnectPublicWs === 'function') {
+        this.bybit.disconnectPublicWs();
+      }
+      const timeInfo = await this.okxFallback.syncServerTime();
+      const [instruments, allTickers] = await Promise.all([
+        this.okxFallback.fetchInstrumentsInfo(TRACKED_SYMBOLS).catch(() => []),
+        this.okxFallback.fetchAllLinearTickers(),
+      ]);
+
       if (instruments.length > 0) {
         this.repo.upsertInstruments(instruments);
       } else {
         this.repo.upsertInstruments(Object.values(DEFAULT_BYBIT_INSTRUMENTS));
       }
 
-      const liveTickers = await this.bybit.fetchTickers(TRACKED_SYMBOLS);
-      for (const t of liveTickers) {
-        this.tickers[t.symbol] = {
-          symbol: t.symbol,
-          price: t.lastPrice,
-          change24hPct: Number(t.price24hPcnt.toFixed(2)),
-          updatedAt: t.timestamp,
-        };
-        if (t.fundingRate !== undefined) {
-          this.updateFundingFromTicker(t.symbol, t.fundingRate, t.fundingIntervalHour);
-        }
+      const tickerBySymbol = new Map(allTickers.map((t) => [t.symbol, t]));
+      const matchedCount = TRACKED_SYMBOLS.filter((sym) => tickerBySymbol.has(sym)).length;
+      if (matchedCount === 0) {
+        throw new Error('OKX returned no matching USDT perpetual tickers');
       }
 
-      for (const symbol of TRACKED_SYMBOLS) {
-        const [candles4h, candles1d, obL1] = await Promise.all([
-          this.bybit.fetchKlines(symbol, '4H', 260),
-          this.bybit.fetchKlines(symbol, '1D', 260),
-          this.bybit.fetchOrderbookL1(symbol).catch(() => null),
-        ]);
-        void this.refreshFundingSnapshot(symbol);
-        if (candles4h.length > 0) {
-          this.repo.upsertCandles(candles4h);
-          this.hydratedRealCandleKeys.add(`${symbol}:4H`);
-        }
-        if (candles1d.length > 0) {
-          this.repo.upsertCandles(candles1d);
-          this.hydratedRealCandleKeys.add(`${symbol}:1D`);
-        }
-        if (obL1) {
-          this.handleIncomingOrderbook(obL1);
-        }
-        const lastConfirmed4h = candles4h.filter((c) => c.confirmed).at(-1);
-        if (lastConfirmed4h) {
-          this.lastClosedOpenTime.set(`${symbol}:4H`, lastConfirmed4h.openTime);
-        }
-        const lastConfirmed1d = candles1d.filter((c) => c.confirmed).at(-1);
-        if (lastConfirmed1d) {
-          this.lastClosedOpenTime.set(`${symbol}:1D`, lastConfirmed1d.openTime);
-        }
+      for (const sym of TRACKED_SYMBOLS) {
+        const t = tickerBySymbol.get(sym);
+        if (!t) continue;
+        this.tickers[sym] = {
+          symbol: sym,
+          price: t.lastPrice,
+          change24hPct: Number(t.price24hPct.toFixed(2)),
+          updatedAt: t.timestamp,
+        };
+        this.handleIncomingOrderbook({
+          symbol: sym,
+          bidPrice: t.bidPrice,
+          bidSize: t.bidSize,
+          askPrice: t.askPrice,
+          askSize: t.askSize,
+          timestamp: t.timestamp,
+        });
       }
-      const btc12h = await this.bybit.fetchKlines('BTCUSDT', '12H', 260);
+
+      await Promise.all(
+        TRACKED_SYMBOLS.map(async (symbol) => {
+          const [candles4h, candles1d] = await Promise.all([
+            this.okxFallback.fetchKlines(symbol, '4H', 260),
+            this.okxFallback.fetchKlines(symbol, '1D', 260),
+          ]);
+          if (candles4h.length > 0) {
+            this.repo.upsertCandles(candles4h);
+            this.hydratedRealCandleKeys.add(`${symbol}:4H`);
+            const lastConfirmed4h = candles4h.filter((c) => c.confirmed).at(-1);
+            if (lastConfirmed4h) {
+              this.lastClosedOpenTime.set(`${symbol}:4H`, lastConfirmed4h.openTime);
+            }
+          }
+          if (candles1d.length > 0) {
+            this.repo.upsertCandles(candles1d);
+            this.hydratedRealCandleKeys.add(`${symbol}:1D`);
+            const lastConfirmed1d = candles1d.filter((c) => c.confirmed).at(-1);
+            if (lastConfirmed1d) {
+              this.lastClosedOpenTime.set(`${symbol}:1D`, lastConfirmed1d.openTime);
+            }
+          }
+        })
+      );
+
+      const btc12h = await this.okxFallback.fetchKlines('BTCUSDT', '12H', 260).catch(() => []);
       if (btc12h.length > 0) {
         this.repo.upsertCandles(btc12h);
         this.hydratedRealCandleKeys.add('BTCUSDT:12H');
-      }
-      const lastBtc12h = btc12h.filter((c) => c.confirmed).at(-1);
-      if (lastBtc12h) {
-        this.lastClosedOpenTime.set('BTCUSDT:12H', lastBtc12h.openTime);
+        const lastBtc12h = btc12h.filter((c) => c.confirmed).at(-1);
+        if (lastBtc12h) {
+          this.lastClosedOpenTime.set('BTCUSDT:12H', lastBtc12h.openTime);
+        }
       }
 
-      this.wsHealth.feedSource = resolveFeedSourceForMode(mode);
+      this.wsHealth.preferredFeed = this.preferredFeed;
+      this.wsHealth.feedSource = 'OKX_PUBLIC_FALLBACK';
+      this.wsHealth.publicWsConnected = true;
       this.wsHealth.lastTickAt = Date.now();
-      this.bybit.connectPublicWs(TRACKED_SYMBOLS);
-      liveSuccess = true;
-      this.listeners.onLog(
-        'INFO',
-        'MarketData',
-        `Loaded live Bybit V5 instruments & 260 closed candles per sleeve (${this.wsHealth.feedSource})`
-      );
-    } catch (err) {
-      this.listeners.onLog(
-        'WARN',
-        'MarketData',
-        `Bybit V5 unreachable (${err instanceof Error ? err.message : 'network error'}); using cached/deterministic fallback feed for PAPER engine`
-      );
+      this.wsHealth.latencyMs = timeInfo.latencyMs;
+      this.wsHealth.clockSkewMs = timeInfo.clockSkewMs;
+      for (const symbol of TRACKED_SYMBOLS) {
+        void this.refreshFundingSnapshot(symbol);
+      }
+      this.startOkxLivePollLoop();
+      if (explicitUserSelection) {
+        this.listeners.onLog(
+          'INFO',
+          'MarketData',
+          'Connected directly to live OKX V5 USDT-Perp market feed (selected by operator)'
+        );
+      } else {
+        const reason = isBybitGeoBlockedError(bybitErr)
+          ? 'Bybit V5 public market feed is region-restricted here'
+          : 'Bybit V5 public market feed unavailable';
+        this.listeners.onLog(
+          'INFO',
+          'MarketData',
+          `${reason}; connected to live OKX V5 USDT-Perp market feed (260 real candles per sleeve)`
+        );
+      }
+      return true;
+    };
+
+    if (this.preferredFeed === 'OKX') {
+      try {
+        liveSuccess = await connectOkxLive(true);
+      } catch (okxErr) {
+        this.listeners.onLog(
+          mode === 'PAPER' ? 'INFO' : 'WARN',
+          'MarketData',
+          `Selected OKX V5 public market feed unavailable (${okxErr instanceof Error ? okxErr.message : 'OKX error'}); using cached/deterministic offline feed for ${mode} engine`
+        );
+      }
+    } else {
+      try {
+        await this.bybit.syncServerTime();
+        const instruments = await this.bybit.fetchInstrumentsInfo(TRACKED_SYMBOLS);
+        if (instruments.length > 0) {
+          this.repo.upsertInstruments(instruments);
+        } else {
+          this.repo.upsertInstruments(Object.values(DEFAULT_BYBIT_INSTRUMENTS));
+        }
+
+        const liveTickers = await this.bybit.fetchTickers(TRACKED_SYMBOLS);
+        for (const t of liveTickers) {
+          this.tickers[t.symbol] = {
+            symbol: t.symbol,
+            price: t.lastPrice,
+            change24hPct: Number(t.price24hPcnt.toFixed(2)),
+            updatedAt: t.timestamp,
+          };
+          if (t.fundingRate !== undefined) {
+            this.updateFundingFromTicker(t.symbol, t.fundingRate, t.fundingIntervalHour);
+          }
+        }
+
+        for (const symbol of TRACKED_SYMBOLS) {
+          const [candles4h, candles1d, obL1] = await Promise.all([
+            this.bybit.fetchKlines(symbol, '4H', 260),
+            this.bybit.fetchKlines(symbol, '1D', 260),
+            this.bybit.fetchOrderbookL1(symbol).catch(() => null),
+          ]);
+          void this.refreshFundingSnapshot(symbol);
+          if (candles4h.length > 0) {
+            this.repo.upsertCandles(candles4h);
+            this.hydratedRealCandleKeys.add(`${symbol}:4H`);
+          }
+          if (candles1d.length > 0) {
+            this.repo.upsertCandles(candles1d);
+            this.hydratedRealCandleKeys.add(`${symbol}:1D`);
+          }
+          if (obL1) {
+            this.handleIncomingOrderbook(obL1);
+          }
+          const lastConfirmed4h = candles4h.filter((c) => c.confirmed).at(-1);
+          if (lastConfirmed4h) {
+            this.lastClosedOpenTime.set(`${symbol}:4H`, lastConfirmed4h.openTime);
+          }
+          const lastConfirmed1d = candles1d.filter((c) => c.confirmed).at(-1);
+          if (lastConfirmed1d) {
+            this.lastClosedOpenTime.set(`${symbol}:1D`, lastConfirmed1d.openTime);
+          }
+        }
+        const btc12h = await this.bybit.fetchKlines('BTCUSDT', '12H', 260);
+        if (btc12h.length > 0) {
+          this.repo.upsertCandles(btc12h);
+          this.hydratedRealCandleKeys.add('BTCUSDT:12H');
+        }
+        const lastBtc12h = btc12h.filter((c) => c.confirmed).at(-1);
+        if (lastBtc12h) {
+          this.lastClosedOpenTime.set('BTCUSDT:12H', lastBtc12h.openTime);
+        }
+
+        this.wsHealth.preferredFeed = this.preferredFeed;
+        this.wsHealth.feedSource = resolveFeedSourceForMode(mode);
+        this.wsHealth.lastTickAt = Date.now();
+        this.bybit.connectPublicWs(TRACKED_SYMBOLS);
+        liveSuccess = true;
+        this.listeners.onLog(
+          'INFO',
+          'MarketData',
+          `Loaded live Bybit V5 instruments & 260 closed candles per sleeve (${this.wsHealth.feedSource})`
+        );
+      } catch (err) {
+        bybitErr = err;
+        if (this.preferredFeed === 'AUTO') {
+          try {
+            liveSuccess = await connectOkxLive(false);
+          } catch (okxErr) {
+            this.listeners.onLog(
+              mode === 'PAPER' ? 'INFO' : 'WARN',
+              'MarketData',
+              `Live public market feeds unavailable (${bybitErr instanceof Error ? bybitErr.message : 'Bybit error'}; ${okxErr instanceof Error ? okxErr.message : 'OKX error'}); using cached/deterministic offline feed for ${mode} engine`
+            );
+          }
+        } else {
+          // Operator pinned public WS to BYBIT: do NOT auto-switch to OKX
+          this.wsHealth.preferredFeed = 'BYBIT';
+          this.wsHealth.feedSource = resolveFeedSourceForMode(mode);
+          this.wsHealth.publicWsConnected = false;
+          this.listeners.onLog(
+            'WARN',
+            'MarketData',
+            `Bybit V5 public feed unreachable while pinned to Bybit WS (${bybitErr instanceof Error ? bybitErr.message : 'network error'}). Switch feed to Auto or OKX Live for real-time prices.`
+          );
+          this.bybit.connectPublicWs(TRACKED_SYMBOLS);
+        }
+      }
     }
 
     if (!liveSuccess) {
@@ -997,11 +1257,68 @@ export class MarketDataService {
         this.repo.upsertCandles(generateDeterministicCandles('BTCUSDT', '12H', 260, now));
       }
 
-      this.wsHealth.feedSource = 'SIMULATED_FALLBACK';
+      if (this.preferredFeed !== 'BYBIT') {
+        this.wsHealth.feedSource = 'SIMULATED_FALLBACK';
+        this.wsHealth.publicWsConnected = true;
+        this.wsHealth.lastTickAt = now;
+        this.wsHealth.latencyMs = 18;
+        this.startFallbackFeed();
+      }
+    }
+  }
+
+  private startOkxLivePollLoop(): void {
+    this.stopFallbackFeed();
+    this.okxPollTimer = setInterval(() => {
+      if (this.okxPollInFlight) return;
+      this.okxPollInFlight = true;
+      void this.pollOkxLiveTick().finally(() => {
+        this.okxPollInFlight = false;
+      });
+    }, 4000);
+  }
+
+  private async pollOkxLiveTick(): Promise<void> {
+    try {
+      const t0 = Date.now();
+      const allTickers = await this.okxFallback.fetchAllLinearTickers();
+      const now = Date.now();
+      this.wsHealth.latencyMs = Math.max(1, now - t0);
       this.wsHealth.publicWsConnected = true;
-      this.wsHealth.lastTickAt = now;
-      this.wsHealth.latencyMs = 18;
-      this.startFallbackFeed();
+
+      const bySym = new Map(allTickers.map((t) => [t.symbol, t]));
+      for (const sym of this.activeSymbols) {
+        const t = bySym.get(sym);
+        if (!t) continue;
+        this.handleIncomingOrderbook({
+          symbol: sym,
+          bidPrice: t.bidPrice,
+          bidSize: t.bidSize,
+          askPrice: t.askPrice,
+          askSize: t.askSize,
+          timestamp: t.timestamp,
+        });
+        this.handleIncomingTicker(sym, t.lastPrice, Number(t.price24hPct.toFixed(2)));
+      }
+
+      // Detect newly closed bars across all active timeframes (1H, 2H, 4H, 12H, 1D) and emit confirmed candles
+      const checkTimeframes = Array.from(this.activeTimeframes);
+      for (const tf of checkTimeframes) {
+        const intervalMs = timeframeToMs(tf);
+        const expectedLatestClosedOpen = Math.floor(now / intervalMs) * intervalMs - intervalMs;
+        for (const sym of this.activeSymbols) {
+          const key = `${sym}:${tf}`;
+          const prevClosedOpen = this.lastClosedOpenTime.get(key) ?? 0;
+          if (prevClosedOpen > 0 && expectedLatestClosedOpen > prevClosedOpen) {
+            const recent = await this.okxFallback.fetchKlines(sym, tf, 3).catch(() => []);
+            for (const c of recent) {
+              this.handleIncomingKline(c);
+            }
+          }
+        }
+      }
+    } catch {
+      // Transient OKX poll error; keep last live prices and retry on next interval
     }
   }
 
@@ -1027,6 +1344,10 @@ export class MarketDataService {
     if (this.fallbackTimer) {
       clearInterval(this.fallbackTimer);
       this.fallbackTimer = null;
+    }
+    if (this.okxPollTimer) {
+      clearInterval(this.okxPollTimer);
+      this.okxPollTimer = null;
     }
   }
 

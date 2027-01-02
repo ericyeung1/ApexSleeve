@@ -6,6 +6,13 @@ import type {
   SignalDirection,
 } from '../../../shared/schemas/trading';
 
+export interface OhlcBar {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
 export interface StrategyAction {
   action: 'OPEN_LONG' | 'OPEN_SHORT' | 'EXIT_TO_FLAT' | 'HOLD';
   reason: string;
@@ -15,8 +22,8 @@ export interface StrategyAction {
 
 /**
  * Computes Exponential Moving Average (EMA) strictly on a closed price series.
- * Uses SMA of the first `period` closes as the initial seed (index `period - 1`),
- * then standard multiplier `k = 2 / (period + 1)`.
+ * Uses SMA of the first `period` valid closes as the initial seed, then standard
+ * multiplier `k = 2 / (period + 1)`. NaN/gap-safe without altering finite series output.
  */
 export function calculateEMA(values: readonly number[], period: number): Array<number | null> {
   const result: Array<number | null> = new Array(values.length).fill(null);
@@ -24,17 +31,28 @@ export function calculateEMA(values: readonly number[], period: number): Array<n
     return result;
   }
 
-  let sum = 0;
-  for (let i = 0; i < period; i += 1) {
-    sum += values[i];
-  }
-  let prevEma = sum / period;
-  result[period - 1] = prevEma;
-
+  let warmupSum = 0;
+  let warmupCount = 0;
+  let prevEma: number | null = null;
   const multiplier = 2 / (period + 1);
-  for (let i = period; i < values.length; i += 1) {
-    prevEma = (values[i] - prevEma) * multiplier + prevEma;
-    result[i] = prevEma;
+
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Number.isFinite(v)) {
+      result[i] = null;
+      continue;
+    }
+    if (prevEma === null) {
+      warmupSum += v;
+      warmupCount += 1;
+      if (warmupCount === period) {
+        prevEma = warmupSum / period;
+        result[i] = prevEma;
+      }
+    } else {
+      prevEma = (v - prevEma) * multiplier + prevEma;
+      result[i] = prevEma;
+    }
   }
 
   return result;
@@ -44,7 +62,7 @@ function isFinitePositive(value: number): boolean {
   return Number.isFinite(value) && value > 0;
 }
 
-function isValidCandle(c: Candle): boolean {
+function isValidCandle(c: OhlcBar): boolean {
   return (
     isFinitePositive(c.open) &&
     isFinitePositive(c.high) &&
@@ -59,7 +77,7 @@ function isValidCandle(c: Candle): boolean {
  * NaN/gap-safe: corrupt/non-finite candles emit null without poisoning subsequent bars.
  */
 export function calculateWilderATR(
-  candles: readonly Candle[],
+  candles: readonly OhlcBar[],
   period: number = 14
 ): Array<number | null> {
   const result: Array<number | null> = new Array(candles.length).fill(null);
@@ -117,7 +135,7 @@ export interface DonchianPoint {
  * explicitly excluding bar `i` to guarantee zero look-ahead bias.
  */
 export function calculateDonchianCausal(
-  candles: readonly Candle[],
+  candles: readonly OhlcBar[],
   period: number = 34
 ): DonchianPoint[] {
   const result: DonchianPoint[] = new Array(candles.length);
@@ -183,6 +201,7 @@ export function calculateKeltner(
 }
 
 export interface SupertrendPoint {
+  atr: number | null;
   value: number | null;
   direction: SignalDirection;
   finalUpper: number | null;
@@ -195,7 +214,7 @@ export interface SupertrendPoint {
  * subsequent bars' trailing band state.
  */
 export function calculateSupertrend(
-  candles: readonly Candle[],
+  candles: readonly OhlcBar[],
   period: number = 14,
   multiplier: number = 4.0
 ): SupertrendPoint[] {
@@ -213,6 +232,7 @@ export function calculateSupertrend(
 
     if (atr === null || !Number.isFinite(atr) || !isValidCandle(c)) {
       result.push({
+        atr,
         value: null,
         direction: 0,
         finalUpper: null,
@@ -237,6 +257,7 @@ export function calculateSupertrend(
       prevDirection = initialDir;
       prevValidClose = c.close;
       result.push({
+        atr,
         value: initialDir === 1 ? basicLower : basicUpper,
         direction: initialDir,
         finalUpper: basicUpper,
@@ -265,6 +286,7 @@ export function calculateSupertrend(
     prevValidClose = c.close;
 
     result.push({
+      atr,
       value,
       direction,
       finalUpper,

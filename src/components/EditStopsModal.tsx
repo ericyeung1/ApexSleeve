@@ -87,14 +87,22 @@ export const EditStopsModal: React.FC<EditStopsModalProps> = ({
       aria-labelledby="edit-stops-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
     >
-      <div className="w-full max-w-md rounded-lg border border-border-strong bg-surface-elevated p-5 space-y-4">
+      <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-lg border border-border-strong bg-surface-elevated p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="edit-stops-title" className="text-sm font-semibold text-text-primary">
               Edit SL / TP — {position.symbol} ({position.side})
             </h2>
             <p className="text-xs text-text-muted mt-0.5">
-              {position.engine === 'KELTNER_BREAKOUT' ? 'Engine A · Keltner' : 'Engine B · Supertrend'}
+              {position.engine === 'KELTNER_BREAKOUT'
+                ? 'Engine A · Keltner'
+                : position.engine === 'DONCHIAN_SUPERTREND'
+                  ? 'Donchian · Supertrend'
+                  : position.engine === 'CUSTOM_SPEC'
+                    ? 'Custom Spec'
+                    : position.engine === 'EXCHANGE_SYNC'
+                      ? 'Exchange Sync'
+                      : 'Engine B · Supertrend'}
               {position.accountName ? ` · ${position.accountName}` : ''}
             </p>
           </div>
@@ -102,7 +110,7 @@ export const EditStopsModal: React.FC<EditStopsModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close edit stops dialog"
-            className="rounded p-1 text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors"
+            className="inline-flex items-center justify-center rounded-md p-1.5 text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -189,14 +197,14 @@ export const EditStopsModal: React.FC<EditStopsModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[40px]"
+              className="rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-text-secondary hover:text-text-primary min-h-[44px] sm:min-h-[40px]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[40px]"
+              className="rounded-md bg-accent-primary px-4 py-2 text-xs font-semibold text-text-primary hover:bg-accent-primary-hover disabled:opacity-50 min-h-[44px] sm:min-h-[40px]"
             >
               {saving ? 'Updating...' : 'Save SL / TP'}
             </button>

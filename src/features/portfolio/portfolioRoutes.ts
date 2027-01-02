@@ -2,9 +2,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import {
   CreateAlertRuleInputSchema,
+  ExitReasonSchema,
   ManualOrderInputSchema,
+  NotificationSeveritySchema,
+  NotificationSourceSchema,
   PartialCloseInputSchema,
   PositionSideSchema,
+  SelectMarketFeedInputSchema,
   StrategyActionCategorySchema,
   StrategyActionOutcomeSchema,
   SwitchModeInputSchema,
@@ -13,7 +17,9 @@ import {
   ToggleSleeveInputSchema,
   UpdateAlertRuleInputSchema,
   UpdateBotConfigInputSchema,
+  UpdateNotificationSettingsInputSchema,
   UpdatePositionStopsInputSchema,
+  UpdateTradeJournalInputSchema,
 } from '../../../shared/schemas/trading';
 import type { AuthService } from '../../middleware/auth';
 import { CONSOLIDATED_ACCOUNT_ID, type AccountManager } from '../accounts/accountManager';
@@ -28,6 +34,21 @@ const TradesQuerySchema = z.object({
   accountId: z.string().trim().max(64).optional(),
   symbol: SymbolSchema.optional(),
   side: PositionSideSchema.optional(),
+  exitReason: ExitReasonSchema.optional(),
+  startTs: z.coerce.number().int().positive().optional(),
+  endTs: z.coerce.number().int().positive().optional(),
+  tag: z.string().trim().max(32).optional(),
+  reviewed: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .pipe(z.enum(['ALL', 'REVIEWED', 'UNREVIEWED']))
+    .optional(),
+  search: z.string().trim().max(120).optional(),
+  includeUta: z
+    .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+    .transform((v) => v === true || v === 'true' || v === '1')
+    .optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
 });
 
@@ -116,9 +137,42 @@ export function createPortfolioRoutes(deps: {
       return;
     }
     try {
-      res.json({ trades: accountManager.getTrades(parsed.data) });
+      const trades = accountManager.getTrades(parsed.data);
+      res.json({
+        trades,
+        total: trades.length,
+        journalTags: accountManager.listJournalTags(),
+      });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Account not found' });
+    }
+  });
+
+  router.get('/trades/journal-tags', (_req, res) => {
+    res.json({ tags: accountManager.listJournalTags() });
+  });
+
+  router.put('/trades/:tradeId/journal', auth.requireAuth, (req, res) => {
+    const tradeId = String(req.params.tradeId ?? '').trim();
+    if (!tradeId || tradeId.length > 100) {
+      res.status(400).json({ error: 'Invalid trade ID' });
+      return;
+    }
+    const parsed = UpdateTradeJournalInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid trade journal payload' });
+      return;
+    }
+    try {
+      const journal = accountManager.upsertTradeJournal(tradeId, parsed.data);
+      const viewScope = readViewScope(req);
+      res.json({
+        journal,
+        journalTags: accountManager.listJournalTags(),
+        state: accountManager.getDashboardState(viewScope),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save trade journal' });
     }
   });
 
@@ -161,6 +215,9 @@ export function createPortfolioRoutes(deps: {
     try {
       const rt = accountManager.getRuntime(readAccountId(req));
       const config = rt.portfolioService.updateConfig(parsed.data);
+      if (parsed.data.preset && parsed.data.preset !== 'CUSTOM_STRATEGY') {
+        accountManager.syncCustomStrategyActiveFlags();
+      }
       const viewScope = readViewScope(req);
       res.json({ config, state: accountManager.getDashboardState(viewScope) });
     } catch (err) {
@@ -273,6 +330,29 @@ export function createPortfolioRoutes(deps: {
     }
   });
 
+  router.post('/market-data/feed', auth.requireAuth, async (req, res) => {
+    const parsed = SelectMarketFeedInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid market feed selection' });
+      return;
+    }
+    try {
+      const wsHealth = await marketData.setPreferredFeed(parsed.data.preferredFeed);
+      for (const rt of accountManager.getAllRuntimes()) {
+        rt.portfolioService.refreshAllSleeveIndicators();
+      }
+      const viewScope = readViewScope(req);
+      res.json({
+        wsHealth,
+        state: accountManager.getDashboardState(viewScope),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to switch public market feed',
+      });
+    }
+  });
+
   router.post('/risk/reset-breaker', auth.requireAuth, (req, res) => {
     try {
       const rt = accountManager.getRuntime(readAccountId(req));
@@ -293,7 +373,7 @@ export function createPortfolioRoutes(deps: {
           : [accountManager.getRuntime(reqAcct)];
       let latestConfig = targets[0]?.portfolioService.getConfig();
       for (const rt of targets) {
-        latestConfig = rt.portfolioService.updateConfig({ botPaused: false });
+        latestConfig = rt.portfolioService.setPaused(false);
         rt.execRepo.setAllSleevesEnabled(true);
       }
       const viewScope = readViewScope(req);
@@ -389,6 +469,74 @@ export function createPortfolioRoutes(deps: {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Manual order failed' });
     }
+  });
+
+  router.get('/notifications/settings', (_req, res) => {
+    res.json({ settings: accountManager.getNotificationSettings() });
+  });
+
+  router.put('/notifications/settings', auth.requireAuth, (req, res) => {
+    const parsed = UpdateNotificationSettingsInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message ?? 'Invalid notification settings payload',
+      });
+      return;
+    }
+    try {
+      const settings = accountManager.updateNotificationSettings(parsed.data);
+      res.json({ settings });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update notification settings',
+      });
+    }
+  });
+
+  router.get('/notifications', (req, res) => {
+    const rawSource = typeof req.query.source === 'string' ? req.query.source.trim().toUpperCase() : '';
+    const rawSeverity = typeof req.query.severity === 'string' ? req.query.severity.trim().toUpperCase() : '';
+    const unreadOnly = req.query.unreadOnly === 'true' || req.query.unreadOnly === '1';
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 80));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+
+    const sourceParsed = rawSource ? NotificationSourceSchema.safeParse(rawSource) : null;
+    if (sourceParsed && !sourceParsed.success) {
+      res.status(400).json({ error: 'Invalid notification source filter' });
+      return;
+    }
+    const severityParsed = rawSeverity ? NotificationSeveritySchema.safeParse(rawSeverity) : null;
+    if (severityParsed && !severityParsed.success) {
+      res.status(400).json({ error: 'Invalid notification severity filter' });
+      return;
+    }
+
+    res.json(
+      accountManager.listNotifications({
+        source: sourceParsed?.success ? sourceParsed.data : undefined,
+        severity: severityParsed?.success ? severityParsed.data : undefined,
+        unreadOnly,
+        limit,
+        offset,
+      })
+    );
+  });
+
+  router.post('/notifications/read-all', auth.requireAuth, (_req, res) => {
+    res.json(accountManager.markAllNotificationsRead());
+  });
+
+  router.post('/notifications/:id/read', auth.requireAuth, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!id || id.length > 100) {
+      res.status(400).json({ error: 'Invalid notification ID' });
+      return;
+    }
+    res.json(accountManager.markNotificationRead(id));
+  });
+
+  router.delete('/notifications', auth.requireAuth, (_req, res) => {
+    res.json(accountManager.clearAllNotifications());
   });
 
   router.post('/alerts/test', auth.requireAuth, async (req, res) => {
@@ -510,7 +658,12 @@ export function createPortfolioRoutes(deps: {
     try {
       const scope = readAccountId(req) ?? CONSOLIDATED_ACCOUNT_ID;
       const records = await accountManager.runStrategyScanSnapshot(scope);
-      res.json({ ok: true, count: records.length, actions: records });
+      res.json({
+        ok: true,
+        count: records.length,
+        actions: records,
+        action: records[0] ?? null,
+      });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to run strategy scan snapshot',

@@ -13,7 +13,7 @@ import {
   SymbolSchema,
   type TradingSymbol,
 } from '../../../shared/schemas/trading';
-import type { AccountManager } from '../accounts/accountManager';
+import { CONSOLIDATED_ACCOUNT_ID, type AccountManager } from '../accounts/accountManager';
 import type { AuthService } from '../../middleware/auth';
 import type { MarketDataService } from '../market-data/marketDataService';
 import { compileStrategySpec, evaluateCustomStrategySpec } from './specEngine';
@@ -377,12 +377,19 @@ export function createStrategyRoutes(deps: {
       const result = await accountManager.activateCustomStrategy(id, accountId, {
         executeInitialSpotRebalance,
       });
+      const rawViewScope =
+        typeof req.query.viewAccountId === 'string' ? req.query.viewAccountId.trim() : '';
+      const viewScope =
+        rawViewScope === CONSOLIDATED_ACCOUNT_ID ||
+        (rawViewScope.length > 0 && accountManager.hasAccount(rawViewScope))
+          ? rawViewScope
+          : result.accountId;
       res.json({
         ok: true,
         strategy: result.strategy,
         notices: result.notices,
         provisioning: result.provisioning,
-        state: accountManager.getDashboardState(result.accountId),
+        state: accountManager.getDashboardState(viewScope),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to activate strategy';
@@ -406,9 +413,16 @@ export function createStrategyRoutes(deps: {
 
     try {
       const targetAccountId = accountManager.deactivateCustomStrategy(id, accountId);
+      const rawViewScope =
+        typeof req.query.viewAccountId === 'string' ? req.query.viewAccountId.trim() : '';
+      const viewScope =
+        rawViewScope === CONSOLIDATED_ACCOUNT_ID ||
+        (rawViewScope.length > 0 && accountManager.hasAccount(rawViewScope))
+          ? rawViewScope
+          : targetAccountId;
       res.json({
         ok: true,
-        state: accountManager.getDashboardState(targetAccountId),
+        state: accountManager.getDashboardState(viewScope),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to deactivate strategy';

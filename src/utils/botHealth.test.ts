@@ -9,6 +9,7 @@ import {
   evaluateSingleStrategyHealth,
   evaluateUtaPortfolioHealth,
   formatRelativeAge,
+  getMarketFeedStatusDisplay,
 } from './botHealth';
 
 const NOW = Date.UTC(2026, 11, 30, 12, 0, 0);
@@ -139,6 +140,7 @@ function makeDashboardState(overrides?: Partial<DashboardState>): DashboardState
       publicWsConnected: true,
       privateWsConnected: true,
       privateWsAuthenticated: true,
+      preferredFeed: 'AUTO',
       feedSource: 'BYBIT_DEMO',
       lastTickAt: NOW - 5_000,
       lastPrivateEventAt: NOW - 20_000,
@@ -308,6 +310,71 @@ test('evaluateSingleStrategyHealth: reports ERROR on drawdown breaker, missing s
   const fallback = makeDashboardState();
   fallback.wsHealth.feedSource = 'SIMULATED_FALLBACK';
   assert.equal(evaluateSingleStrategyHealth(fallback, NOW).level, 'ERROR');
+
+  const okxPaper = makeDashboardState();
+  okxPaper.config.mode = 'PAPER';
+  if (okxPaper.activeAccount) okxPaper.activeAccount.mode = 'PAPER';
+  okxPaper.accounts[0].mode = 'PAPER';
+  okxPaper.wsHealth.feedSource = 'OKX_PUBLIC_FALLBACK';
+  const okxPaperHealth = evaluateSingleStrategyHealth(okxPaper, NOW);
+  assert.equal(okxPaperHealth.level, 'HEALTHY');
+  assert.ok(okxPaperHealth.checks.some((c) => c.id === 'public-ws' && c.value.includes('OKX Fallback')));
+  assert.ok(okxPaperHealth.subline.includes('OKX live fallback'));
+
+  const okxDemo = makeDashboardState();
+  okxDemo.wsHealth.feedSource = 'OKX_PUBLIC_FALLBACK';
+  assert.equal(evaluateSingleStrategyHealth(okxDemo, NOW).level, 'WARNING');
+});
+
+test('getMarketFeedStatusDisplay surfaces OKX Fallback Live, Bybit WS Live, Simulated, and Reconnecting states', () => {
+  const baseWs = makeDashboardState().wsHealth;
+
+  const bybitLive = getMarketFeedStatusDisplay(baseWs, true);
+  assert.equal(bybitLive.label, 'Bybit WS: Live');
+  assert.equal(bybitLive.isFallback, false);
+  assert.equal(bybitLive.dotTone, 'green');
+
+  const okxLive = getMarketFeedStatusDisplay(
+    { ...baseWs, preferredFeed: 'AUTO', feedSource: 'OKX_PUBLIC_FALLBACK', publicWsConnected: true },
+    true
+  );
+  assert.equal(okxLive.label, 'OKX Fallback: Live');
+  assert.equal(okxLive.isOkxFallback, true);
+  assert.equal(okxLive.isFallback, true);
+  assert.equal(okxLive.dotTone, 'green');
+  assert.equal(okxLive.textTone, 'amber');
+
+  const okxExplicit = getMarketFeedStatusDisplay(
+    { ...baseWs, preferredFeed: 'OKX', feedSource: 'OKX_PUBLIC_FALLBACK', publicWsConnected: true },
+    true
+  );
+  assert.equal(okxExplicit.label, 'OKX Feed: Live');
+  assert.equal(okxExplicit.isOkxFallback, true);
+  assert.equal(okxExplicit.isFallback, false);
+  assert.equal(okxExplicit.dotTone, 'green');
+  assert.equal(okxExplicit.textTone, 'green');
+
+  const bybitPinnedOffline = getMarketFeedStatusDisplay(
+    { ...baseWs, preferredFeed: 'BYBIT', feedSource: 'BYBIT_LIVE', publicWsConnected: false },
+    true
+  );
+  assert.equal(bybitPinnedOffline.label, 'Bybit WS: Offline');
+  assert.equal(bybitPinnedOffline.dotTone, 'red');
+
+  const sim = getMarketFeedStatusDisplay(
+    { ...baseWs, feedSource: 'SIMULATED_FALLBACK', publicWsConnected: true },
+    true
+  );
+  assert.equal(sim.label, 'Feed: Simulated');
+  assert.equal(sim.isSimulatedFallback, true);
+
+  const down = getMarketFeedStatusDisplay({ ...baseWs, publicWsConnected: false }, true);
+  assert.equal(down.label, 'Bybit WS: Reconnecting');
+  assert.equal(down.dotTone, 'red');
+
+  const socketDown = getMarketFeedStatusDisplay(baseWs, false);
+  assert.equal(socketDown.label, 'Stream: Reconnecting');
+  assert.equal(socketDown.dotTone, 'red');
 });
 
 test('evaluateSingleStrategyHealth: reports WARNING on unauthenticated private WS or recent error log', () => {

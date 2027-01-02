@@ -43,7 +43,7 @@ import {
   compileStrategySpec,
   createCausalSpecEvaluator,
 } from '../strategy-engine/specEngine';
-import { timeframeToMs } from './labDataService';
+import { timeframeBarsPerDay, timeframeToMs } from '../../../shared/utils/timeframes';
 import type { LabFundingRate } from './labRepository';
 
 const ISOLATED_MMR = 0.005;
@@ -1451,16 +1451,7 @@ export async function runIsolatedLabBacktest(input: LabRunnerInput): Promise<Lab
       const minQv = compiledCustom.spec.universe.minDailyQuoteVolumeUsdt ?? 0;
       const minAgeMs = (compiledCustom.spec.universe.minListingAgeDays ?? 0) * 24 * 60 * 60 * 1000;
       const minHistoryBars = compiledCustom.spec.universe.minHistoryBars ?? 0;
-      const barsPer24h =
-        config.timeframe === '1D'
-          ? 1
-          : config.timeframe === '12H'
-            ? 2
-            : config.timeframe === '4H'
-              ? 6
-              : config.timeframe === '2H'
-                ? 12
-                : 24;
+      const barsPer24h = timeframeBarsPerDay(config.timeframe);
       const ranked: Array<{ symbol: TradingSymbol; ret24h: number }> = [];
       const timelineStartTs = timeline[0];
       for (const sleeve of sleeveDefs) {

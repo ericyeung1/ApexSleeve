@@ -258,10 +258,36 @@ export const PositionSchema = z.object({
 });
 export type Position = z.infer<typeof PositionSchema>;
 
+export const TradeSourceSchema = z.enum(['ACCOUNT', 'UTA']);
+export type TradeSource = z.infer<typeof TradeSourceSchema>;
+
+export const TradeJournalSchema = z.object({
+  tradeSource: TradeSourceSchema,
+  tradeId: z.string(),
+  accountId: z.string(),
+  rating: z.number().int().min(1).max(5).nullable(),
+  tags: z.array(z.string().trim().min(1).max(32)).max(12),
+  notes: z.string().max(2000),
+  reviewedAt: z.number().int().nullable(),
+  updatedAt: z.number().int(),
+});
+export type TradeJournal = z.infer<typeof TradeJournalSchema>;
+
+export const UpdateTradeJournalInputSchema = z.object({
+  tradeSource: TradeSourceSchema.default('ACCOUNT'),
+  accountId: z.string().trim().max(64).optional(),
+  rating: z.coerce.number().int().min(1).max(5).nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(32)).max(12).default([]),
+  notes: z.string().trim().max(2000).default(''),
+  markReviewed: z.boolean().default(true),
+});
+export type UpdateTradeJournalInput = z.infer<typeof UpdateTradeJournalInputSchema>;
+
 export const TradeRecordSchema = z.object({
   id: z.string(),
   accountId: z.string().optional(),
   accountName: z.string().optional(),
+  tradeSource: TradeSourceSchema.optional(),
   sleeveId: z.string(),
   symbol: SymbolSchema,
   engine: EngineTypeSchema,
@@ -279,6 +305,7 @@ export const TradeRecordSchema = z.object({
   orderType: OrderModeSchema,
   openedAt: z.number().int(),
   closedAt: z.number().int(),
+  journal: TradeJournalSchema.nullable().optional(),
 });
 export type TradeRecord = z.infer<typeof TradeRecordSchema>;
 
@@ -427,6 +454,8 @@ export const AgentProposalActionTypeSchema = z.enum([
   'TOGGLE_SLEEVE',
   'REBALANCE_SLEEVES',
   'PAUSE_BOT',
+  'UTA_TOGGLE_SLEEVE',
+  'UTA_UPDATE_SLEEVE_WEIGHT',
 ]);
 export type AgentProposalActionType = z.infer<typeof AgentProposalActionTypeSchema>;
 
@@ -475,7 +504,7 @@ export type AgentProposal = z.infer<typeof AgentProposalSchema>;
 
 export const AgentRunSchema = z.object({
   id: z.string(),
-  trigger: z.enum(['MANUAL', 'CUSTOM_QUERY']),
+  trigger: z.enum(['MANUAL', 'CUSTOM_QUERY', 'SCHEDULED']),
   focusPrompt: z.string().nullable(),
   posture: DeskPostureSchema,
   executiveSummary: z.string(),
@@ -571,11 +600,26 @@ export const NetSymbolExposureSchema = z.object({
 });
 export type NetSymbolExposure = z.infer<typeof NetSymbolExposureSchema>;
 
+export const MarketFeedPreferenceSchema = z.enum(['AUTO', 'BYBIT', 'OKX']);
+export type MarketFeedPreference = z.infer<typeof MarketFeedPreferenceSchema>;
+
+export const SelectMarketFeedInputSchema = z.object({
+  preferredFeed: MarketFeedPreferenceSchema,
+});
+export type SelectMarketFeedInput = z.infer<typeof SelectMarketFeedInputSchema>;
+
 export const WsHealthSchema = z.object({
   publicWsConnected: z.boolean(),
   privateWsConnected: z.boolean(),
   privateWsAuthenticated: z.boolean(),
-  feedSource: z.enum(['BYBIT_LIVE', 'BYBIT_TESTNET', 'BYBIT_DEMO', 'SIMULATED_FALLBACK']),
+  preferredFeed: MarketFeedPreferenceSchema.optional().default('AUTO'),
+  feedSource: z.enum([
+    'BYBIT_LIVE',
+    'BYBIT_TESTNET',
+    'BYBIT_DEMO',
+    'OKX_PUBLIC_FALLBACK',
+    'SIMULATED_FALLBACK',
+  ]),
   lastTickAt: z.number().int().nullable(),
   lastPrivateEventAt: z.number().int().nullable(),
   clockSkewMs: z.number(),
@@ -812,6 +856,7 @@ export const DashboardStateSchema = z.object({
   pendingProposalCount: z.number().int(),
   alertRules: z.array(z.lazy(() => AlertRuleSchema)).default([]),
   customStrategies: z.array(CustomStrategySummarySchema).default([]),
+  unreadNotificationCount: z.number().int().nonnegative().optional(),
   serverTime: z.number().int(),
 });
 export type DashboardState = z.infer<typeof DashboardStateSchema>;
@@ -933,7 +978,16 @@ export const ManualOrderInputSchema = z.object({
 });
 export type ManualOrderInput = z.infer<typeof ManualOrderInputSchema>;
 
-export const AlertRuleTypeSchema = z.enum(['PRICE_ABOVE', 'PRICE_BELOW', 'DRAWDOWN_ABOVE']);
+export const AlertRuleTypeSchema = z.enum([
+  'PRICE_ABOVE',
+  'PRICE_BELOW',
+  'DRAWDOWN_ABOVE',
+  'FUNDING_ABS_ABOVE',
+  'MMR_ABOVE',
+  'WS_DISCONNECT',
+  'POSITION_PNL_PCT_ABOVE',
+  'POSITION_PNL_PCT_BELOW',
+]);
 export type AlertRuleType = z.infer<typeof AlertRuleTypeSchema>;
 
 export const AlertRuleSchema = z.object({
@@ -961,15 +1015,57 @@ export const CreateAlertRuleInputSchema = z
     note: z.string().trim().max(160).default(''),
     cooldownMin: z.coerce.number().int().min(1).max(1440).default(15),
   })
-  .refine(
-    (v) =>
-      v.ruleType === 'DRAWDOWN_ABOVE'
-        ? v.threshold <= 100
-        : v.symbol !== null && v.symbol !== undefined,
-    {
-      message: 'Price alerts require a symbol; drawdown alerts must be between 0 and 100%',
+  .superRefine((v, ctx) => {
+    if (v.ruleType === 'PRICE_ABOVE' || v.ruleType === 'PRICE_BELOW') {
+      if (!v.symbol) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['symbol'],
+          message: 'Price alerts require a symbol',
+        });
+      }
+      return;
     }
-  );
+    if (v.ruleType === 'DRAWDOWN_ABOVE' || v.ruleType === 'MMR_ABOVE') {
+      if (v.threshold > 100) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['threshold'],
+          message: 'Percentage threshold must be between 0 and 100%',
+        });
+      }
+      return;
+    }
+    if (v.ruleType === 'FUNDING_ABS_ABOVE') {
+      if (v.threshold > 10) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['threshold'],
+          message: 'Funding rate spike threshold must be <= 10% per interval',
+        });
+      }
+      return;
+    }
+    if (v.ruleType === 'WS_DISCONNECT') {
+      if (v.threshold > 3600) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['threshold'],
+          message: 'Disconnect threshold must be <= 3600 seconds',
+        });
+      }
+      return;
+    }
+    if (v.ruleType === 'POSITION_PNL_PCT_ABOVE' || v.ruleType === 'POSITION_PNL_PCT_BELOW') {
+      if (v.threshold > 1000) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['threshold'],
+          message: 'Position PnL % threshold must be <= 1000%',
+        });
+      }
+    }
+  });
 export type CreateAlertRuleInput = z.infer<typeof CreateAlertRuleInputSchema>;
 
 export const UpdateAlertRuleInputSchema = z.object({
@@ -1049,6 +1145,18 @@ export const WsBroadcastMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('action:append'),
     payload: z.lazy(() => StrategyActionRecordSchema),
+  }),
+  z.object({
+    type: z.literal('notification:append'),
+    payload: z.lazy(() => NotificationItemSchema),
+  }),
+  z.object({
+    type: z.literal('uta:update'),
+    payload: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    type: z.literal('uta:action'),
+    payload: z.record(z.string(), z.unknown()),
   }),
 ]);
 export type WsBroadcastMessage = z.infer<typeof WsBroadcastMessageSchema>;
@@ -1793,6 +1901,87 @@ export const StrategyActionHistoryResponseSchema = z.object({
   actions: z.array(StrategyActionRecordSchema),
 });
 export type StrategyActionHistoryResponse = z.infer<typeof StrategyActionHistoryResponseSchema>;
+
+// ============================================================================
+// Notification Center, Channel Settings & AI Desk Scheduling (v14)
+// ============================================================================
+
+export const NotificationSourceSchema = z.enum([
+  'ALERT_RULE',
+  'RISK',
+  'UTA',
+  'AI_DESK',
+  'SYSTEM',
+]);
+export type NotificationSource = z.infer<typeof NotificationSourceSchema>;
+
+export const NotificationSeveritySchema = z.enum(['INFO', 'WARN', 'CRITICAL']);
+export type NotificationSeverity = z.infer<typeof NotificationSeveritySchema>;
+
+export const NotificationItemSchema = z.object({
+  id: z.string(),
+  accountId: z.string(),
+  accountName: z.string(),
+  source: NotificationSourceSchema,
+  severity: NotificationSeveritySchema,
+  title: z.string(),
+  message: z.string(),
+  symbol: z.string().nullable(),
+  meta: z.record(z.string(), z.unknown()).nullable().optional(),
+  readAt: z.number().int().nullable(),
+  createdAt: z.number().int(),
+});
+export type NotificationItem = z.infer<typeof NotificationItemSchema>;
+
+export const NotificationSettingsSchema = z.object({
+  telegramConfigured: z.boolean(),
+  telegramSource: z.enum(['STORED', 'ENV', 'NONE']),
+  telegramBotTokenMasked: z.string(),
+  telegramChatIdMasked: z.string(),
+  telegramEnabled: z.boolean(),
+  utaDiscordWebhookUrl: z.string(),
+  shareWithUta: z.boolean(),
+  effectiveDiscordConfigured: z.boolean(),
+  updatedAt: z.number().int(),
+});
+export type NotificationSettings = z.infer<typeof NotificationSettingsSchema>;
+
+export const UpdateNotificationSettingsInputSchema = z.object({
+  telegramBotToken: z.string().trim().max(256).optional(),
+  telegramChatId: z.string().trim().max(128).optional(),
+  clearTelegramCredentials: z.boolean().optional(),
+  telegramEnabled: z.boolean().optional(),
+  utaDiscordWebhookUrl: z.string().trim().max(500).optional(),
+  shareWithUta: z.boolean().optional(),
+});
+export type UpdateNotificationSettingsInput = z.infer<typeof UpdateNotificationSettingsInputSchema>;
+
+export const AiDeskScheduleCadenceSchema = z.enum(['DAILY_UTC', 'EVERY_12H', 'EVERY_6H']);
+export type AiDeskScheduleCadence = z.infer<typeof AiDeskScheduleCadenceSchema>;
+
+export const AiDeskScheduleSchema = z.object({
+  accountId: z.string(),
+  enabled: z.boolean(),
+  cadence: AiDeskScheduleCadenceSchema,
+  utcHour: z.number().int().min(0).max(23),
+  includeUta: z.boolean(),
+  autoDispatchAlerts: z.boolean(),
+  lastRunAt: z.number().int().nullable(),
+  nextRunAt: z.number().int().nullable(),
+  updatedAt: z.number().int(),
+});
+export type AiDeskSchedule = z.infer<typeof AiDeskScheduleSchema>;
+
+export const UpdateAiDeskScheduleInputSchema = z.object({
+  accountId: z.string().trim().max(64).optional(),
+  enabled: z.boolean().optional(),
+  cadence: AiDeskScheduleCadenceSchema.optional(),
+  utcHour: z.coerce.number().int().min(0).max(23).optional(),
+  includeUta: z.boolean().optional(),
+  autoDispatchAlerts: z.boolean().optional(),
+});
+export type UpdateAiDeskScheduleInput = z.infer<typeof UpdateAiDeskScheduleInputSchema>;
+
 
 
 

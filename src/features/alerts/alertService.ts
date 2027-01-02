@@ -30,99 +30,83 @@ export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: s
   return { valid: true };
 }
 
+export interface ResolvedTelegramChannel {
+  botToken: string;
+  chatId: string;
+  enabled: boolean;
+}
+
+export type AlertCategory =
+  | 'TRADE_OPEN'
+  | 'SL_TP_HIT'
+  | 'ERROR'
+  | 'KILL_SWITCH'
+  | 'RISK'
+  | 'DAILY_DIGEST'
+  | 'AI_BRIEFING';
+
+export interface AlertNotificationHookPayload {
+  category: AlertCategory;
+  title: string;
+  details: string;
+}
+
 export class AlertService {
+  private readonly resolveTelegram: () => ResolvedTelegramChannel;
+  private onNotification?: (payload: AlertNotificationHookPayload) => void;
+
   constructor(
     private readonly getDiscordWebhookUrl: () => string,
-    private readonly telegramBotToken: string,
-    private readonly telegramChatId: string,
+    telegramBotTokenOrResolver: string | (() => ResolvedTelegramChannel),
+    telegramChatId: string,
     private readonly log: (
       level: 'INFO' | 'WARN' | 'ERROR',
       component: string,
       message: string
-    ) => void
-  ) {}
-
-  public async sendAlert(
-    category: 'TRADE_OPEN' | 'SL_TP_HIT' | 'ERROR' | 'KILL_SWITCH' | 'RISK' | 'DAILY_DIGEST',
-    title: string,
-    details: string
-  ): Promise<void> {
-    const discordUrl = this.getDiscordWebhookUrl().trim();
-    const formatted = `[${category}] ${title}\n${details}`;
-
-    if (discordUrl) {
-      const check = validateWebhookUrl(discordUrl);
-      if (!check.valid) {
-        this.log('WARN', 'AlertService', `Skipped Discord webhook: ${check.reason ?? 'invalid'}`);
-      } else {
-        try {
-          await fetch(discordUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: formatted }),
-            signal: AbortSignal.timeout(5000),
-          });
-        } catch (err) {
-          this.log(
-            'WARN',
-            'AlertService',
-            `Discord webhook failed: ${err instanceof Error ? err.message : 'unknown error'}`
-          );
-        }
-      }
+    ) => void,
+    onNotification?: (payload: AlertNotificationHookPayload) => void
+  ) {
+    if (typeof telegramBotTokenOrResolver === 'function') {
+      this.resolveTelegram = telegramBotTokenOrResolver;
+    } else {
+      const staticToken = telegramBotTokenOrResolver;
+      const staticChat = telegramChatId;
+      this.resolveTelegram = () => ({
+        botToken: staticToken,
+        chatId: staticChat,
+        enabled: Boolean(staticToken.trim() && staticChat.trim()),
+      });
     }
-
-    if (this.telegramBotToken.trim() && this.telegramChatId.trim()) {
-      const telegramUrl = `https://api.telegram.org/bot${encodeURIComponent(
-        this.telegramBotToken
-      )}/sendMessage`;
-      try {
-        await fetch(telegramUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: this.telegramChatId,
-            text: formatted,
-          }),
-          signal: AbortSignal.timeout(5000),
-        });
-      } catch (err) {
-        this.log(
-          'WARN',
-          'AlertService',
-          `Telegram alert failed: ${err instanceof Error ? err.message : 'unknown error'}`
-        );
-      }
-    }
+    this.onNotification = onNotification;
   }
 
-  public async sendTestAlert(
-    accountName: string,
+  public setNotificationHook(hook: (payload: AlertNotificationHookPayload) => void): void {
+    this.onNotification = hook;
+  }
+
+  private async dispatchToChannels(
+    formatted: string,
     overrideDiscordUrl?: string
-  ): Promise<{
-    ok: boolean;
-    message: string;
-    channels: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>;
-  }> {
-    const discordUrl = (overrideDiscordUrl !== undefined ? overrideDiscordUrl : this.getDiscordWebhookUrl()).trim();
-    const hasTelegram = Boolean(this.telegramBotToken.trim() && this.telegramChatId.trim());
+  ): Promise<Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>> {
+    const discordUrl = (
+      overrideDiscordUrl !== undefined ? overrideDiscordUrl : this.getDiscordWebhookUrl()
+    ).trim();
+    const tg = this.resolveTelegram();
+    const hasTelegram = Boolean(tg.enabled && tg.botToken.trim() && tg.chatId.trim());
     const channels: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }> = [];
-    const payloadText = `[TEST] ApexSleeve Alert Check (${accountName})\nWebhook notification channel verified at ${new Date().toISOString()}.`;
 
     if (discordUrl) {
       const check = validateWebhookUrl(discordUrl);
       if (!check.valid) {
-        channels.push({
-          channel: 'DISCORD',
-          sent: false,
-          message: check.reason ?? 'Invalid Discord webhook URL',
-        });
+        const msg = check.reason ?? 'Invalid Discord webhook URL';
+        this.log('WARN', 'AlertService', `Skipped Discord webhook: ${msg}`);
+        channels.push({ channel: 'DISCORD', sent: false, message: msg });
       } else {
         try {
           const res = await fetch(discordUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: payloadText }),
+            body: JSON.stringify({ content: formatted.slice(0, 1950) }),
             signal: AbortSignal.timeout(5000),
           });
           if (res.ok) {
@@ -139,26 +123,24 @@ export class AlertService {
             });
           }
         } catch (err) {
-          channels.push({
-            channel: 'DISCORD',
-            sent: false,
-            message: `Discord request failed: ${err instanceof Error ? err.message : 'network error'}`,
-          });
+          const msg = `Discord request failed: ${err instanceof Error ? err.message : 'network error'}`;
+          this.log('WARN', 'AlertService', msg);
+          channels.push({ channel: 'DISCORD', sent: false, message: msg });
         }
       }
     }
 
     if (hasTelegram) {
       const telegramUrl = `https://api.telegram.org/bot${encodeURIComponent(
-        this.telegramBotToken
+        tg.botToken.trim()
       )}/sendMessage`;
       try {
         const res = await fetch(telegramUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            chat_id: this.telegramChatId,
-            text: payloadText,
+            chat_id: tg.chatId.trim(),
+            text: formatted.slice(0, 4000),
           }),
           signal: AbortSignal.timeout(5000),
         });
@@ -176,18 +158,80 @@ export class AlertService {
           });
         }
       } catch (err) {
-        channels.push({
-          channel: 'TELEGRAM',
-          sent: false,
-          message: `Telegram request failed: ${err instanceof Error ? err.message : 'network error'}`,
-        });
+        const msg = `Telegram request failed: ${err instanceof Error ? err.message : 'network error'}`;
+        this.log('WARN', 'AlertService', msg);
+        channels.push({ channel: 'TELEGRAM', sent: false, message: msg });
       }
     }
+
+    return channels;
+  }
+
+  public async sendAlert(
+    category: AlertCategory,
+    title: string,
+    details: string,
+    options?: { recordLocalNotification?: boolean }
+  ): Promise<void> {
+    if (options?.recordLocalNotification !== false) {
+      try {
+        this.onNotification?.({ category, title, details });
+      } catch {
+        // Never block outbound alert delivery on local notification hook
+      }
+    }
+    const formatted = `[${category}] ${title}\n${details}`;
+    await this.dispatchToChannels(formatted);
+  }
+
+  public async sendBriefing(
+    title: string,
+    details: string,
+    options?: { recordLocalNotification?: boolean }
+  ): Promise<{
+    ok: boolean;
+    sent: boolean;
+    message: string;
+    channels: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>;
+  }> {
+    if (options?.recordLocalNotification !== false) {
+      try {
+        this.onNotification?.({ category: 'AI_BRIEFING', title, details });
+      } catch {
+        // Non-fatal
+      }
+    }
+    const formatted = `[AI_BRIEFING] ${title}\n${details}`;
+    const channels = await this.dispatchToChannels(formatted);
+    if (channels.length === 0) {
+      return {
+        ok: false,
+        sent: false,
+        message: 'No Discord webhook URL or enabled Telegram bot credentials configured.',
+        channels: [],
+      };
+    }
+    const anySent = channels.some((c) => c.sent);
+    const summary = channels.map((c) => `${c.channel}: ${c.message}`).join(' · ');
+    this.log(anySent ? 'INFO' : 'WARN', 'AlertService', `AI Briefing dispatch: ${summary}`);
+    return { ok: anySent, sent: anySent, message: summary, channels };
+  }
+
+  public async sendTestAlert(
+    accountName: string,
+    overrideDiscordUrl?: string
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    channels: Array<{ channel: 'DISCORD' | 'TELEGRAM'; sent: boolean; message: string }>;
+  }> {
+    const payloadText = `[TEST] ApexSleeve Alert Check (${accountName})\nWebhook notification channel verified at ${new Date().toISOString()}.`;
+    const channels = await this.dispatchToChannels(payloadText, overrideDiscordUrl);
 
     if (channels.length === 0) {
       return {
         ok: false,
-        message: 'No Discord webhook URL or Telegram bot credentials configured.',
+        message: 'No Discord webhook URL or enabled Telegram bot credentials configured.',
         channels: [],
       };
     }

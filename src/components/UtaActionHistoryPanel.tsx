@@ -16,6 +16,17 @@ import type {
   UtaSleeveId,
 } from '../../shared/schemas/utaPortfolioSpec';
 import type { MutationResult } from '../hooks/useTradingSocket';
+import {
+  formatActionCoinsPreview as formatCoinsPreview,
+  formatActionTypeLabel as formatActionLabel,
+  formatActionUtcTimestamp as formatUtc,
+  formatCompactMoney,
+  formatSmartCoinPrice as formatPrice,
+  getActionCategoryClass as getCategoryClass,
+  getActionDecisionClass as getDecisionClass,
+  getActionOutcomeClass as getOutcomeClass,
+} from '../utils/activityFormat';
+import { escapeCsvCell as csvSafeCell } from '../utils/csvExport';
 
 interface UtaActionHistoryPanelProps {
   onRunPaperEval: () => Promise<void>;
@@ -59,103 +70,7 @@ const OUTCOME_FILTERS: Array<{ id: UtaActionOutcome | 'ALL'; label: string }> = 
   { id: 'FAILED', label: 'Failed' },
 ];
 
-function formatUtc(ts: number): string {
-  const d = new Date(ts);
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const min = String(d.getUTCMinutes()).padStart(2, '0');
-  const sec = String(d.getUTCSeconds()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${min}:${sec}`;
-}
 
-function formatCompactMoney(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `$${(value / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `$${(value / 1_000).toFixed(0)}k`;
-  return `$${value.toFixed(0)}`;
-}
-
-function formatPrice(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  if (value >= 1000) return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
-  if (value >= 1) return `$${value.toFixed(4)}`;
-  return `$${value.toFixed(6)}`;
-}
-
-function getCategoryClass(category: UtaActionCategory): string {
-  switch (category) {
-    case 'ENTRY':
-    case 'PYRAMID_ADD':
-      return 'text-semantic-green';
-    case 'EXIT':
-      return 'text-semantic-amber';
-    case 'RISK':
-      return 'text-semantic-red';
-    case 'SCAN':
-    case 'REBALANCE':
-      return 'text-accent-primary';
-    default:
-      return 'text-text-secondary';
-  }
-}
-
-function getOutcomeClass(outcome: UtaActionRecord['outcome']): string {
-  switch (outcome) {
-    case 'EXECUTED':
-      return 'text-semantic-green';
-    case 'SCANNED':
-      return 'text-accent-primary';
-    case 'BLOCKED':
-      return 'text-semantic-amber';
-    case 'FAILED':
-      return 'text-semantic-red';
-    default:
-      return 'text-text-secondary';
-  }
-}
-
-function getDecisionClass(decision: string): string {
-  const upper = decision.toUpperCase();
-  if (upper.includes('ENTER') || upper.includes('ADD') || upper.includes('LONG') || upper.includes('SHORT')) {
-    return 'text-semantic-green';
-  }
-  if (upper.includes('EXIT') || upper.includes('CLOSE') || upper.includes('REBAL')) {
-    return 'text-semantic-amber';
-  }
-  if (upper.includes('SKIP') || upper.includes('REJECT') || upper.includes('BLOCK')) {
-    return 'text-semantic-red';
-  }
-  return 'text-text-secondary';
-}
-
-function formatActionLabel(actionType: string): string {
-  return actionType
-    .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-function csvSafeCell(value: unknown): string {
-  const raw = String(value ?? '');
-  const sanitized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return `"${sanitized.replace(/"/g, '""')}"`;
-}
-
-function formatCoinsPreview(action: UtaActionRecord): string {
-  if (action.scannedCount > 0) {
-    const sample = action.symbolsScanned.slice(0, 3).map((s) => s.replace(/USDT$/, ''));
-    const extra = action.symbolsScanned.length > 3 ? ` +${action.symbolsScanned.length - 3}` : '';
-    const passText = action.passedCount > 0 ? ` (${action.passedCount} pass)` : '';
-    return `${action.scannedCount} scanned${passText}${sample.length > 0 ? ` · ${sample.join(', ')}${extra}` : ''}`;
-  }
-  if (action.symbol) {
-    return action.side ? `${action.symbol} · ${action.side}` : action.symbol;
-  }
-  return '—';
-}
 
 const UtaScannedCoinsTable: React.FC<{ coins: UtaScannedCoinItem[] }> = ({ coins }) => {
   const [coinFilter, setCoinFilter] = useState('');

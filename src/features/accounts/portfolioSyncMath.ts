@@ -8,6 +8,7 @@ import type {
   WalletCoinHolding,
   WalletSnapshot,
 } from '../../../shared/schemas/trading';
+import { roundTo } from '../../../shared/utils/math';
 import type {
   BybitCoinWalletBalance,
   BybitPositionSnapshot,
@@ -23,11 +24,6 @@ export function buildBybitSyncSleeveId(symbol: string): string {
   return `${BYBIT_SYNC_SLEEVE_PREFIX}${symbol.trim().toUpperCase()}`;
 }
 
-function roundTo(value: number, decimals: number): number {
-  if (!Number.isFinite(value)) return 0;
-  const factor = 10 ** decimals;
-  return Math.round(value * factor) / factor;
-}
 
 /**
  * Normalizes Bybit V5 UTA per-coin wallet balances into a sorted, dust-free list

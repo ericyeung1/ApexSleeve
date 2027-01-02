@@ -1116,6 +1116,9 @@ export class ExecutionRepository {
       this.db.prepare('DELETE FROM positions WHERE account_id = ?').run(this.accountId);
       this.db.prepare('DELETE FROM orders WHERE account_id = ?').run(this.accountId);
       this.db.prepare('DELETE FROM fills WHERE account_id = ?').run(this.accountId);
+      this.db
+        .prepare("DELETE FROM trade_journals WHERE trade_source = 'ACCOUNT' AND account_id = ?")
+        .run(this.accountId);
       this.db.prepare('DELETE FROM trades WHERE account_id = ?').run(this.accountId);
       this.db.prepare('DELETE FROM funding_events WHERE account_id = ?').run(this.accountId);
       this.db.prepare('DELETE FROM account_wallet_snapshots WHERE account_id = ?').run(this.accountId);
